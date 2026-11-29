@@ -2165,7 +2165,6 @@ fn bind_shortcuts(cx: &mut App) {
 }
 
 #[cfg(all(test, windows))]
-#[path = "../../../work/gpui-auth-memory-probe.rs"]
 mod native_auth_memory_probe;
 
 fn main() {
