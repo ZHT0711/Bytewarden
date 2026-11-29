@@ -10,6 +10,8 @@ on:
       - 'crates/bytewarden-core/**'
       - 'scripts/package-gpui-desktop.sh'
       - 'vendor/**'
+      - 'LICENSE'
+      - 'THIRD_PARTY_NOTICES.md'
       - 'Cargo.toml'
       - 'rust-toolchain.toml'
   workflow_dispatch:

@@ -109,6 +109,13 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-x", Cut, Some("DesktopInput")),
         KeyBinding::new("ctrl-v", Paste, Some("DesktopInput")),
     ]);
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("cmd-a", SelectAll, Some("DesktopInput")),
+        KeyBinding::new("cmd-c", Copy, Some("DesktopInput")),
+        KeyBinding::new("cmd-x", Cut, Some("DesktopInput")),
+        KeyBinding::new("cmd-v", Paste, Some("DesktopInput")),
+    ]);
 }
 
 pub struct Input {

@@ -6,7 +6,7 @@
 
 **简体中文（默认）** · [![Switch to English](https://img.shields.io/badge/README-English-005AA4?style=flat-square)](README.en.md)
 
-以 Rust 为安全与业务核心的 Bitwarden 兼容客户端重写工程[[免责声明](#免责声明)]。现有功能由 WinUI 3 预览版提供；[GPUI 原生桌面预览](apps/Bytewarden.Gpui/README.md) 不使用 WebView，已接入 Rust 核心的登录、同步和浏览流程；[功能迁移与验收](docs/GPUI-MIGRATION.md) 仍在进行，尚未替代 WinUI 版。目标是逐项对照官方桌面端，之后再优化 Firefox 扩展联动。
+Bytewarden 是以 Rust 为核心的 Bitwarden 兼容客户端。桌面端以 GPUI 为开发主线，提供 Windows x64、macOS 和 Linux 预览包。登录、同步与保险库操作由三端共用的 Rust 核心提供。Windows 的 WinUI 3 预览资料仍可在下文查阅。 [GPUI 下载与平台说明](apps/Bytewarden.Gpui/README.md) · [功能迁移与验收](docs/GPUI-MIGRATION.md) · [免责声明](#免责声明)
 
 ---
 
@@ -25,8 +25,6 @@
 > **本项目仍处于早期开发预览阶段，请勿将其作为真实密码库的唯一客户端。**
 
 <br>
-
-macOS 和 Linux 安装包由 GPUI 工作流构建，下载方式见 [GPUI 桌面预览](apps/Bytewarden.Gpui/README.md#macos-和-linux-桌面预览)。
 
 ## 架构概览
 

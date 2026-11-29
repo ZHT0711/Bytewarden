@@ -8,11 +8,7 @@ macro_rules! platforms {
             #[cfg(any($(target_os = $platform),*))]
             pub use self::$module::*;
 
-            #[cfg(any($(target_os = $platform),*))]
-            // Linux and Android report missing extended attributes as ENODATA.
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            pub const ENOATTR: ::libc::c_int = ::libc::ENODATA;
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            #[cfg(all(any($(target_os = $platform),*), not(any(target_os = "linux", target_os = "android"))))]
             pub const ENOATTR: ::libc::c_int = ::libc::ENOATTR;
         )*
 
@@ -42,3 +38,7 @@ platforms! {
     "android"; "linux"; "macos" => linux_macos,
     "freebsd"; "netbsd" => bsd
 }
+
+// Linux and Android report missing extended attributes as ENODATA.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub const ENOATTR: ::libc::c_int = ::libc::ENODATA;
