@@ -13,5 +13,4 @@
 
 1. 打开 Bytewarden 桌面端 → **设置 → 安全与超时 → Firefox 浏览器扩展联动**，点击 **注册到 Firefox**。
 2. 在 Firefox 地址栏打开 `about:debugging#/runtime/this-firefox`。
-3. 点击 **临时载入附加组件…（Load Temporary Add-on…）**，选择本目录下的 `manifest.json`（或打包生成的 `bytewarden-firefox.zip`）。
-   - 若使用 **Firefox Developer Edition / Nightly**，可在 `about:config` 将 `xpinstall.signatures.required` 设为 `false`，直接拖入同目录下的 `bytewarden-firefox.xpi` 永久安装。
+3. 点击 **临时载入附加组件…（Load Temporary Add-on…）**，选择安装包附带的 `Extension/manifest.json` 或源码目录里的 `manifest.json`。Firefox 重启后需要重新载入这个未签名的预览扩展。

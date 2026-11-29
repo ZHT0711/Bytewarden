@@ -7,7 +7,7 @@ fi
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo"
-work=$(mktemp -d)
+work=$(mktemp -d /tmp/bytewarden-gpui.XXXXXXXX)
 server_pid=
 original_keychain=
 original_search_list=()
@@ -31,10 +31,11 @@ trap cleanup EXIT
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 export BYTEWARDEN_TEST_AUTH_CACHE="$work/cache"
-mkdir -m 700 "$BYTEWARDEN_TEST_AUTH_CACHE"
+export XDG_RUNTIME_DIR="$work/runtime"
+mkdir -m 700 "$BYTEWARDEN_TEST_AUTH_CACHE" "$XDG_RUNTIME_DIR"
 if [[ "$(uname -s)" == Linux ]]; then
-  export HOME="$work/home" XDG_DATA_HOME="$work/data" XDG_RUNTIME_DIR="$work/runtime"
-  mkdir -m 700 "$HOME" "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR"
+  export HOME="$work/home" XDG_DATA_HOME="$work/data"
+  mkdir -m 700 "$HOME" "$XDG_DATA_HOME"
   printf '%s' 'synthetic-test-keyring' | gnome-keyring-daemon --unlock --components=secrets >/dev/null
 else
   original_keychain=$(security default-keychain -d user | sed -E 's/^[[:space:]]*"(.+)"[[:space:]]*$/\1/')
@@ -49,6 +50,24 @@ else
   security list-keychains -d user -s "$keychain"
   security default-keychain -d user -s "$keychain"
 fi
+
+# Exercise Firefox's stdio protocol before loading a desktop or vault.
+python3 - apps/Bytewarden.Gpui/target/release/bytewarden-gpui-preview <<'PY'
+import json
+import struct
+import subprocess
+import sys
+
+request = b'{"id":1,"type":"get_status","payload":{}}'
+message = struct.pack("<I", len(request)) + request
+response = subprocess.run(
+    [sys.argv[1], "--native-messaging"], input=message, capture_output=True, check=True, timeout=10
+).stdout
+size, = struct.unpack("<I", response[:4])
+assert size == len(response[4:]), response
+reply = json.loads(response[4:])
+assert reply["id"] == 1 and reply["ok"] and reply["data"]["session"] == "offline", reply
+PY
 
 # Use the same pinned public SDK state and loopback server as the Windows suite.
 BYTEWARDEN_FIXTURE_OUTPUT="$work/fixture.json" \
@@ -66,7 +85,7 @@ done
 test -s "$work/port"
 export BYTEWARDEN_TEST_FIXTURE_PORT=$(cat "$work/port")
 manifest=apps/Bytewarden.Gpui/Cargo.toml
-cargo test --locked --release --manifest-path "$manifest" browser_bridge::unix_socket::tests
+cargo test --locked --release --manifest-path "$manifest"
 BYTEWARDEN_TEST_PHASE=seed \
   cargo test --locked --release --manifest-path "$manifest" unix_restart_offline_vault -- --ignored
 

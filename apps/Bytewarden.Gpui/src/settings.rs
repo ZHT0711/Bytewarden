@@ -1489,7 +1489,8 @@ mod tests {
     fn application_preferences_default_and_roundtrip() {
         let defaults = Settings::default();
         assert!(defaults.website_icons);
-        assert!(defaults.keep_in_tray);
+        assert_eq!(defaults.keep_in_tray, cfg!(windows));
+        assert_eq!(defaults.browser_integration, cfg!(windows));
         assert!(defaults.start_hidden);
         assert!(!defaults.minimize_after_copy);
         let parsed = Settings::parse(
