@@ -37,6 +37,12 @@ internal static class LocalCacheChecks
                 .All(value => !bytes.AsSpan().ContainsBytes(Encoding.UTF8.GetBytes(value)))),
                 "the Windows cache exposes neither fixture identity nor vault names or password on disk");
 
+            var sessionTokens = Directory.GetFiles(cache, "*.tokens");
+            check(sessionTokens.Length == 2, "each server has its own persisted session tokens");
+            await RunChild("restored-session");
+
+            // Exercise the snapshot-only path for accounts without a saved server session.
+            foreach (var file in sessionTokens) File.Delete(file);
             await RunChild("offline");
             await RunChild("reconnect");
             await RunChild("journal");
@@ -136,6 +142,23 @@ internal static class LocalCacheChecks
                 CreateNote(SecondaryNote);
                 RustCore.Shutdown();
                 Require(RustCore.SessionState == VaultSessionState.SignedOut, "graceful exit clears in-memory sessions");
+                break;
+            case "restored-session":
+                Require(accounts.Length == 2 && accounts.All(account => account is { State: VaultSessionState.Locked, NeedsSignIn: false }),
+                    "both previously synced accounts restart locked with a saved server session");
+                foreach (var (serverUrl, fixture, note) in new[] { (primary, http, PrimaryNote), (peer, other, SecondaryNote) })
+                {
+                    Select(serverUrl);
+                    var passwordRequests = await PasswordCount(fixture);
+                    var syncRequests = await SyncCount(fixture);
+                    RustCore.Unlock(Password, token);
+                    var synced = RustCore.SyncVault(token);
+                    Require(!synced.ReadOnly && synced.Items.Any(item => item.Name == note),
+                        "the restored session syncs its own server's vault after unlock");
+                    Require(await PasswordCount(fixture) == passwordRequests && await SyncCount(fixture) == syncRequests + 1,
+                        "sync uses the restored session without another password grant");
+                }
+                RustCore.Shutdown();
                 break;
             case "offline":
                 Require(accounts.Length == 2 && accounts.All(account => account is { State: VaultSessionState.Locked, NeedsSignIn: true }),
