@@ -20,7 +20,7 @@ pub(super) struct AuthAccounts {
     pub(super) active: Option<AuthSession>,
     pub(super) pending: Option<AuthSession>,
     inactive: Vec<AuthSession>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     local_cache_loaded: bool,
 }
 
@@ -236,9 +236,12 @@ fn revoke_and_clear(session: &mut AuthSession) -> bool {
     {
         session.restored_tokens = None;
         super::pin::clear_session(session);
+    }
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    {
         super::remove_cached_vault(session)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     true
 }
 
@@ -255,7 +258,7 @@ pub(super) fn sessions() -> MutexGuard<'static, AuthAccounts> {
     let mut accounts = auth_client()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     if !accounts.local_cache_loaded && crate::local_cache::is_configured() {
         accounts.local_cache_loaded = true;
         let mut restored =

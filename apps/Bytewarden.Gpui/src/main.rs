@@ -2,6 +2,8 @@
 
 mod backup;
 mod browser_bridge;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod cache_key;
 mod client;
 mod clipboard;
 mod detail_tools;

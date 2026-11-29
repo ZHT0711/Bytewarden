@@ -1,15 +1,16 @@
-//! Windows per-user protection for locally persisted, server-encrypted vault snapshots.
+//! Per-user protection and journaling for locally persisted vault snapshots.
 use std::{
-    ffi::c_void,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{OnceLock, RwLock},
 };
 
 use sha2::{Digest, Sha256};
+#[cfg(windows)]
+use std::{ffi::c_void, os::windows::fs::OpenOptionsExt};
 use tempfile::NamedTempFile;
+#[cfg(windows)]
 use windows::{
     core::PCWSTR,
     Win32::{
@@ -19,17 +20,24 @@ use windows::{
         },
     },
 };
-use zeroize::{Zeroize, Zeroizing};
+#[cfg(windows)]
+use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 const MAX_STATE_BYTES: u64 = 512 * 1024 * 1024;
 const CACHE_DIRECTORY: &str = "vault-cache";
+#[cfg(windows)]
 const ENTROPY_PREFIX: &[u8] = b"Bytewarden/WindowsVaultCache/v1/";
+#[cfg(not(windows))]
+const ENTROPY_PREFIX: &[u8] = b"Bytewarden/UnixVaultCache/v1/";
 static STORAGE_ROOT: OnceLock<RwLock<Option<CacheRoot>>> = OnceLock::new();
 
 struct CacheRoot {
     path: PathBuf,
     // A single process owns the cache and journal for the lifetime of the native core.
     _writer: File,
+    #[cfg(not(windows))]
+    key: Option<Zeroizing<[u8; 32]>>,
 }
 
 fn root() -> &'static RwLock<Option<CacheRoot>> {
@@ -38,44 +46,102 @@ fn root() -> &'static RwLock<Option<CacheRoot>> {
 
 fn acquire_writer(root: &Path) -> std::io::Result<File> {
     let directory = root.join(CACHE_DIRECTORY);
+    #[cfg(windows)]
     fs::create_dir_all(&directory)?;
-    // FILE_SHARE_READ | FILE_SHARE_WRITE, but no deletion of the lock file while open.
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(0x3)
-        .open(directory.join("writer.lock"))?;
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        match fs::DirBuilder::new().mode(0o700).create(&directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let metadata = fs::symlink_metadata(&directory)?;
+        if !metadata.is_dir() || metadata.mode() & 0o077 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "insecure cache directory",
+            ));
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    // On Windows, deny deletion of the lock file while it is open.
+    #[cfg(windows)]
+    options.share_mode(0x3);
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(directory.join("writer.lock"))?;
     file.try_lock().map_err(std::io::Error::from)?;
     Ok(file)
 }
 
+#[cfg(windows)]
 pub(crate) fn set_root(path: &str) -> bool {
-    if path.is_empty() || path.len() > 32_768 {
-        return false;
+    !path.is_empty() && path.len() <= 32_768 && set_root_impl(Path::new(path)).unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn set_root_with_key(
+    path: &Path,
+    key_provider: impl FnOnce(&Path, bool) -> Option<Zeroizing<[u8; 32]>>,
+) -> Option<bool> {
+    set_root_impl(path, key_provider)
+}
+
+fn set_root_impl(
+    path: &Path,
+    #[cfg(not(windows))] key_provider: impl FnOnce(&Path, bool) -> Option<Zeroizing<[u8; 32]>>,
+) -> Option<bool> {
+    if !path.is_absolute() || !path.is_dir() {
+        return None;
     }
-    let candidate = PathBuf::from(path);
-    if !candidate.is_absolute() || !candidate.is_dir() {
-        return false;
-    }
-    let Ok(candidate) = fs::canonicalize(candidate) else {
-        return false;
-    };
+    let candidate = fs::canonicalize(path).ok()?;
     let mut current = root()
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match current.as_ref() {
-        Some(existing) => existing.path == candidate,
+        Some(existing) if existing.path == candidate => Some(existing.is_protected()),
+        Some(_) => None,
         None => {
-            let Ok(writer) = acquire_writer(&candidate) else {
-                return false;
+            let writer = acquire_writer(&candidate).ok()?;
+            #[cfg(not(windows))]
+            let key = {
+                // A missing key must not be replaced while protected records remain.
+                let empty = fs::read_dir(candidate.join(CACHE_DIRECTORY))
+                    .ok()
+                    .is_some_and(|mut entries| {
+                        entries.all(|entry| {
+                            entry.is_ok_and(|entry| entry.file_name() == "writer.lock")
+                        })
+                    });
+                key_provider(&candidate, empty)
             };
-            *current = Some(CacheRoot {
+            let cache = CacheRoot {
                 path: candidate,
                 _writer: writer,
-            });
+                #[cfg(not(windows))]
+                key,
+            };
+            let protected = cache.is_protected();
+            *current = Some(cache);
+            Some(protected)
+        }
+    }
+}
+
+impl CacheRoot {
+    fn is_protected(&self) -> bool {
+        #[cfg(windows)]
+        {
             true
+        }
+        #[cfg(not(windows))]
+        {
+            self.key.is_some()
         }
     }
 }
@@ -85,6 +151,7 @@ fn configured_root() -> Option<PathBuf> {
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
+        .filter(|root| root.is_protected())
         .map(|root| root.path.clone())
 }
 
@@ -114,11 +181,13 @@ fn cache_path(root: &Path, digest: &[u8; 32]) -> PathBuf {
     root.join(CACHE_DIRECTORY).join(format!("{filename}.bin"))
 }
 
+#[cfg(windows)]
 struct DpapiBuffer {
     pointer: *mut u8,
     length: u32,
 }
 
+#[cfg(windows)]
 impl DpapiBuffer {
     fn bytes(&self) -> Result<&[u8], ()> {
         if self.pointer.is_null() || self.length == 0 || u64::from(self.length) > MAX_STATE_BYTES {
@@ -128,6 +197,7 @@ impl DpapiBuffer {
     }
 }
 
+#[cfg(windows)]
 impl Drop for DpapiBuffer {
     fn drop(&mut self) {
         if !self.pointer.is_null() {
@@ -139,6 +209,7 @@ impl Drop for DpapiBuffer {
     }
 }
 
+#[cfg(windows)]
 fn dpapi(
     input_bytes: &[u8],
     entropy_bytes: &[u8],
@@ -187,12 +258,92 @@ fn dpapi(
     Ok(Zeroizing::new(output.bytes()?.to_vec()))
 }
 
+#[cfg(windows)]
+fn protect(
+    _: &Path,
+    digest: &[u8; 32],
+    bytes: &[u8],
+    encrypt: bool,
+) -> Result<Zeroizing<Vec<u8>>, ()> {
+    dpapi(bytes, &account_entropy(digest), encrypt)
+}
+
+#[cfg(not(windows))]
+fn protect(
+    path: &Path,
+    digest: &[u8; 32],
+    bytes: &[u8],
+    encrypt: bool,
+) -> Result<Zeroizing<Vec<u8>>, ()> {
+    use aes_gcm::{
+        aead::{Aead, KeyInit, Payload},
+        Aes256Gcm, Nonce,
+    };
+    use rand::{rngs::OsRng, RngCore};
+
+    const FORMAT: &[u8] = b"BWUC";
+    const NONCE_LEN: usize = 12;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_STATE_BYTES {
+        return Err(());
+    }
+    let mut context = account_entropy(digest);
+    context.push(0);
+    context.extend_from_slice(
+        path.extension()
+            .and_then(|value| value.to_str())
+            .ok_or(())?
+            .as_bytes(),
+    );
+    let guard = root()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = guard
+        .as_ref()
+        .and_then(|cache| cache.key.as_ref())
+        .ok_or(())?;
+    let cipher = Aes256Gcm::new_from_slice(&key[..]).map_err(|_| ())?;
+
+    if encrypt {
+        let mut nonce = [0; NONCE_LEN];
+        OsRng.try_fill_bytes(&mut nonce).map_err(|_| ())?;
+        let encrypted = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: bytes,
+                    aad: &context,
+                },
+            )
+            .map_err(|_| ())?;
+        let mut record = Zeroizing::new(Vec::with_capacity(
+            FORMAT.len() + NONCE_LEN + encrypted.len(),
+        ));
+        record.extend_from_slice(FORMAT);
+        record.extend_from_slice(&nonce);
+        record.extend_from_slice(&encrypted);
+        Ok(record)
+    } else {
+        let record = bytes.strip_prefix(FORMAT).ok_or(())?;
+        let (nonce, encrypted) = record.split_at_checked(NONCE_LEN).ok_or(())?;
+        cipher
+            .decrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: encrypted,
+                    aad: &context,
+                },
+            )
+            .map(Zeroizing::new)
+            .map_err(|_| ())
+    }
+}
+
 fn pending_path(root: &Path, digest: &[u8; 32]) -> PathBuf {
     cache_path(root, digest).with_extension("pending")
 }
 
 fn save_protected_at(path: &Path, digest: &[u8; 32], plaintext: &[u8]) -> Result<(), ()> {
-    let encrypted = dpapi(plaintext, &account_entropy(digest), true)?;
+    let encrypted = protect(path, digest, plaintext, true)?;
     let directory = path.parent().ok_or(())?;
     fs::create_dir_all(directory).map_err(|_| ())?;
     let mut temporary = NamedTempFile::new_in(directory).map_err(|_| ())?;
@@ -316,9 +467,10 @@ fn load_protected_bounded(
         let _ = fs::remove_file(path);
         return Ok(None);
     }
-    match dpapi(&encrypted, &account_entropy(digest), false) {
+    match protect(path, digest, &encrypted, false) {
         Ok(plaintext) => Ok(Some(plaintext)),
         Err(()) => {
+            #[cfg(windows)]
             let _ = fs::remove_file(path);
             Ok(None)
         }
@@ -361,13 +513,19 @@ pub(crate) fn entries() -> impl Iterator<Item = ([u8; 32], Zeroizing<Vec<u8>>)> 
 pub(crate) fn remove(identity: &str) -> bool {
     configured_root().is_none_or(|root| {
         let snapshot_revoked = revoke_at(&root, &account_digest(identity));
-        let hello_revoked = remove_hello_at(&root, identity);
-        let pin_revoked = remove_pin_at(&root, identity);
-        let tokens_revoked = remove_session_tokens_at(&root, identity);
-        hello_revoked && pin_revoked && tokens_revoked && snapshot_revoked
+        #[cfg(windows)]
+        {
+            let hello_revoked = remove_hello_at(&root, identity);
+            let pin_revoked = remove_pin_at(&root, identity);
+            let tokens_revoked = remove_session_tokens_at(&root, identity);
+            hello_revoked && pin_revoked && tokens_revoked && snapshot_revoked
+        }
+        #[cfg(not(windows))]
+        snapshot_revoked
     })
 }
 
+#[cfg(windows)]
 fn session_token_paths(root: &Path, identity: &str) -> (PathBuf, PathBuf, [u8; 32]) {
     let digest = account_digest(&format!("SessionTokens/v1\n{identity}"));
     let path = cache_path(root, &digest);
@@ -378,6 +536,7 @@ fn session_token_paths(root: &Path, identity: &str) -> (PathBuf, PathBuf, [u8; 3
     )
 }
 
+#[cfg(windows)]
 pub(crate) fn load_session_tokens(identity: &str) -> Option<Zeroizing<Vec<u8>>> {
     let root = configured_root()?;
     let (path, marker, digest) = session_token_paths(&root, identity);
@@ -386,6 +545,7 @@ pub(crate) fn load_session_tokens(identity: &str) -> Option<Zeroizing<Vec<u8>>> 
         .flatten()
 }
 
+#[cfg(windows)]
 pub(crate) fn save_session_tokens(identity: &str, record: &[u8]) -> bool {
     configured_root().is_some_and(|root| {
         let (path, marker, digest) = session_token_paths(&root, identity);
@@ -393,6 +553,7 @@ pub(crate) fn save_session_tokens(identity: &str, record: &[u8]) -> bool {
     })
 }
 
+#[cfg(windows)]
 fn remove_session_tokens_at(root: &Path, identity: &str) -> bool {
     let (path, marker, digest) = session_token_paths(root, identity);
     if remove_if_present(&path).is_ok() {
@@ -403,10 +564,12 @@ fn remove_session_tokens_at(root: &Path, identity: &str) -> bool {
         || save_protected_at(&marker, &digest, b"Bytewarden/revoked-session-tokens/v1").is_ok()
 }
 
+#[cfg(windows)]
 pub(crate) fn remove_session_tokens(identity: &str) -> bool {
     configured_root().is_none_or(|root| remove_session_tokens_at(&root, identity))
 }
 
+#[cfg(windows)]
 fn two_factor_paths(root: &Path, identity: &str) -> (PathBuf, PathBuf, [u8; 32]) {
     let digest = account_digest(&format!("RememberedTwoFactor/v1\n{identity}"));
     let path = cache_path(root, &digest);
@@ -419,6 +582,7 @@ fn two_factor_paths(root: &Path, identity: &str) -> (PathBuf, PathBuf, [u8; 32])
 
 // Independent of the vault snapshot: logout removes keys/Hello, not the user's
 // explicit remembered-2FA choice. These records are not restored as accounts.
+#[cfg(windows)]
 pub(crate) fn load_two_factor(identity: &str) -> Option<Zeroizing<Vec<u8>>> {
     let root = configured_root()?;
     let (path, marker, digest) = two_factor_paths(&root, identity);
@@ -427,6 +591,7 @@ pub(crate) fn load_two_factor(identity: &str) -> Option<Zeroizing<Vec<u8>>> {
         .flatten()
 }
 
+#[cfg(windows)]
 pub(crate) fn save_two_factor(identity: &str, record: &[u8]) -> bool {
     configured_root().is_some_and(|root| {
         let (path, marker, digest) = two_factor_paths(&root, identity);
@@ -434,6 +599,7 @@ pub(crate) fn save_two_factor(identity: &str, record: &[u8]) -> bool {
     })
 }
 
+#[cfg(windows)]
 pub(crate) fn remove_two_factor(identity: &str) -> bool {
     configured_root().is_none_or(|root| {
         let (path, marker, digest) = two_factor_paths(&root, identity);
@@ -446,6 +612,7 @@ pub(crate) fn remove_two_factor(identity: &str) -> bool {
     })
 }
 
+#[cfg(windows)]
 fn hello_paths(root: &Path, identity: &str) -> (PathBuf, PathBuf, [u8; 32]) {
     let digest = account_digest(&format!("WindowsHello/v1\n{identity}"));
     let path = cache_path(root, &digest);
@@ -456,6 +623,7 @@ fn hello_paths(root: &Path, identity: &str) -> (PathBuf, PathBuf, [u8; 32]) {
     )
 }
 
+#[cfg(windows)]
 pub(crate) fn has_persisted_snapshot(identity: &str) -> bool {
     configured_root().is_some_and(|root| {
         let digest = account_digest(identity);
@@ -464,6 +632,7 @@ pub(crate) fn has_persisted_snapshot(identity: &str) -> bool {
     })
 }
 
+#[cfg(windows)]
 pub(crate) fn load_hello(identity: &str) -> Option<Zeroizing<Vec<u8>>> {
     let root = configured_root()?;
     let (path, marker, digest) = hello_paths(&root, identity);
@@ -472,6 +641,7 @@ pub(crate) fn load_hello(identity: &str) -> Option<Zeroizing<Vec<u8>>> {
         .flatten()
 }
 
+#[cfg(windows)]
 pub(crate) fn save_hello(identity: &str, enrollment: &[u8]) -> bool {
     configured_root().is_some_and(|root| {
         let (path, marker, digest) = hello_paths(&root, identity);
@@ -479,6 +649,7 @@ pub(crate) fn save_hello(identity: &str, enrollment: &[u8]) -> bool {
     })
 }
 
+#[cfg(windows)]
 fn remove_hello_at(root: &Path, identity: &str) -> bool {
     let (path, marker, digest) = hello_paths(root, identity);
     if remove_if_present(&path).is_ok() {
@@ -489,10 +660,12 @@ fn remove_hello_at(root: &Path, identity: &str) -> bool {
         || save_protected_at(&marker, &digest, b"Bytewarden/revoked-hello/v1").is_ok()
 }
 
+#[cfg(windows)]
 pub(crate) fn remove_hello(identity: &str) -> bool {
     configured_root().is_some_and(|root| remove_hello_at(&root, identity))
 }
 
+#[cfg(windows)]
 fn pin_paths(root: &Path, identity: &str) -> (PathBuf, PathBuf, [u8; 32]) {
     let digest = account_digest(&format!("PinUnlock/v1\n{identity}"));
     let path = cache_path(root, &digest);
@@ -503,6 +676,7 @@ fn pin_paths(root: &Path, identity: &str) -> (PathBuf, PathBuf, [u8; 32]) {
     )
 }
 
+#[cfg(windows)]
 pub(crate) fn load_pin(identity: &str) -> Option<Zeroizing<Vec<u8>>> {
     let root = configured_root()?;
     let (path, marker, digest) = pin_paths(&root, identity);
@@ -511,6 +685,7 @@ pub(crate) fn load_pin(identity: &str) -> Option<Zeroizing<Vec<u8>>> {
         .flatten()
 }
 
+#[cfg(windows)]
 pub(crate) fn save_pin(identity: &str, enrollment: &[u8]) -> bool {
     configured_root().is_some_and(|root| {
         let (path, marker, digest) = pin_paths(&root, identity);
@@ -518,6 +693,7 @@ pub(crate) fn save_pin(identity: &str, enrollment: &[u8]) -> bool {
     })
 }
 
+#[cfg(windows)]
 fn remove_pin_at(root: &Path, identity: &str) -> bool {
     let (path, marker, digest) = pin_paths(root, identity);
     if remove_if_present(&path).is_ok() {
@@ -528,10 +704,12 @@ fn remove_pin_at(root: &Path, identity: &str) -> bool {
         || save_protected_at(&marker, &digest, b"Bytewarden/revoked-pin/v1").is_ok()
 }
 
+#[cfg(windows)]
 pub(crate) fn remove_pin(identity: &str) -> bool {
     configured_root().is_none_or(|root| remove_pin_at(&root, identity))
 }
 
+#[cfg(windows)]
 #[no_mangle]
 pub unsafe extern "C" fn bw_local_cache_set_root(path: *const std::ffi::c_char) -> u8 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -546,7 +724,7 @@ pub unsafe extern "C" fn bw_local_cache_set_root(path: *const std::ffi::c_char) 
     .unwrap_or(0)
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

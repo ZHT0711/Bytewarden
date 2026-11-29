@@ -751,7 +751,9 @@ impl VaultPreview {
                                 true,
                             )),
                     )
-                    .child(
+                })
+                .when(cfg!(any(windows, target_os = "macos", target_os = "linux")), |view| {
+                    view.child(
                         card_group("Firefox 浏览器扩展联动", Some(glyph::GLOBE))
                             .child(setting_row(
                                 "启用浏览器原生通信联动",
@@ -808,7 +810,7 @@ impl VaultPreview {
                                     .into_any_element(),
                                 false,
                             ))
-                            .child(setting_row(
+                            .when(cfg!(windows), |card| card.child(setting_row(
                                 "填充前要求生物识别或手动授权",
                                 "开启后，Firefox 请求自动填充或复制密码前需通过 Windows Hello 验证（或在桌面端确认）。",
                                 toggle_switch_animated(
@@ -834,10 +836,10 @@ impl VaultPreview {
                                 }))
                                 .into_any_element(),
                                 false,
-                            ))
+                            )))
                             .child(setting_row(
                                 "Firefox 原生通信清单与扩展包",
-                                "一键写入 Mozilla NativeMessagingHosts 清单，并打开配套轻量级 Bytewarden Firefox 扩展目录。",
+                                "注册当前桌面应用。macOS / Linux 的凭据填充和保存需要在桌面端确认。",
                                 div()
                                     .flex()
                                     .items_center()
@@ -883,9 +885,7 @@ impl VaultPreview {
                                             .child("扩展目录")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 let dir = crate::browser_bridge::locate_extension_directory();
-                                                let _ = std::process::Command::new("explorer.exe")
-                                                    .arg(&dir)
-                                                    .spawn();
+                                                cx.reveal_path(&dir.join("manifest.json"));
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     "about:debugging#/runtime/this-firefox".into(),
                                                 ));
@@ -902,7 +902,9 @@ impl VaultPreview {
                                 true,
                             )),
                     )
-                    .child(
+                })
+                .when(cfg!(windows), |view| {
+                    view.child(
                         card_group("屏幕隐私保护", Some(glyph::SHIELD)).child(setting_row(
                             "防止截图与录屏捕获",
                             "开启后调用 Windows 原生保护，截图工具、录屏与远程屏幕共享将无法捕获本窗口内容。",
@@ -935,7 +937,7 @@ impl VaultPreview {
                         )),
                     )
                 })
-                .child({
+                .when(cfg!(windows), |view| view.child({
                     let pin_enabled = self
                         .client
                         .active()
@@ -961,7 +963,7 @@ impl VaultPreview {
                             .into_any_element(),
                         true,
                     ))
-                })
+                }))
                 .child(
                     card_group("保险库超时策略", Some(glyph::LOCK)).child(
                         div()

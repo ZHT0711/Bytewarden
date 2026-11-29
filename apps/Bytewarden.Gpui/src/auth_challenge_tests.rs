@@ -368,3 +368,84 @@ fn advertised_provider_selection_preserves_previous_choice_and_cloud_has_no_fall
         assert_eq!(unsupported.selected(Provider::Authenticator), None);
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "requires an isolated OS keychain and synthetic loopback server"]
+fn unix_restart_offline_vault() {
+    let root = std::env::var_os("BYTEWARDEN_TEST_AUTH_CACHE")
+        .map(PathBuf::from)
+        .unwrap();
+    let phase = std::env::var("BYTEWARDEN_TEST_PHASE").unwrap();
+    assert!(
+        desktop::configure_cache_with_key(&root, crate::cache_key::load_or_create).unwrap(),
+        "the isolated system key store opened the encrypted cache"
+    );
+    let password = "asdfasdfasdf"; // Public synthetic SDK fixture.
+    let read_cache = || {
+        std::fs::read_dir(root.join("vault-cache"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|value| value == "bin"))
+            .collect::<Vec<_>>()
+    };
+
+    if phase == "seed" {
+        assert!(desktop::accounts().unwrap().is_empty());
+        let port: u16 = std::env::var("BYTEWARDEN_TEST_FIXTURE_PORT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let server = format!("http://127.0.0.1:{port}");
+        let result = Request::begin()
+            .login(desktop::Login {
+                email: "test@bitwarden.com",
+                password,
+                server: Server::SelfHosted(&server),
+                device: Uuid::new_v4(),
+                two_factor: None,
+                device_code: "",
+                remember_2fa: false,
+            })
+            .unwrap();
+        assert_eq!(result, AuthStatus::Authenticated);
+        assert!(Request::begin().sync().unwrap().items.len() >= 2);
+        let files = read_cache();
+        assert_eq!(files.len(), 1);
+        let bytes = std::fs::read(&files[0]).unwrap();
+        assert!(bytes.starts_with(b"BWUC\x01"));
+        assert!(
+            !bytes
+                .windows(b"test@bitwarden.com".len())
+                .any(|bytes| bytes == b"test@bitwarden.com")
+        );
+        assert!(
+            !bytes
+                .windows(password.len())
+                .any(|bytes| bytes == password.as_bytes())
+        );
+    } else {
+        assert_eq!(phase, "offline");
+        let accounts = desktop::accounts().unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].session(), Session::Locked);
+        assert!(accounts[0].needs_sign_in);
+        assert!(
+            Request::begin()
+                .unlock("incorrect public fixture credential")
+                .is_err()
+        );
+        assert_eq!(desktop::accounts().unwrap()[0].session(), Session::Locked);
+        Request::begin().unlock(password).unwrap();
+        let overview = desktop::overview().unwrap();
+        assert!(overview.read_only && overview.items.len() >= 2);
+        assert_eq!(
+            Request::begin().sync().unwrap_err().code(),
+            "signInRequired"
+        );
+        desktop::logout().unwrap();
+        assert!(desktop::accounts().unwrap().is_empty());
+        assert!(read_cache().is_empty());
+    }
+    desktop::shutdown();
+}

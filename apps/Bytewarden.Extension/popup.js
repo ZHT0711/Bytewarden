@@ -63,7 +63,7 @@ function renderState(state, rawError = null) {
     $("locked-desc").textContent =
       state.session === "signedOut"
         ? "请先在 Bytewarden 桌面端登录账户。"
-        : `账户 ${state.accountEmail || ""} 已锁定，支持 PIN 码或 Windows Hello 直接解锁。`;
+        : `账户 ${state.accountEmail || ""} 已锁定，请在桌面端解锁或使用下方可用的解锁方式。`;
     const showPin = state.session === "locked" && Boolean(state.pinEnabled);
     $("pin-unlock-box").classList.toggle("hidden", !showPin);
     $("btn-hello-unlock").classList.toggle("hidden", !state.helloEnabled);

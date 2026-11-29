@@ -34,6 +34,13 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{VaultPreview, input::Input, theme, ui};
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod unix_socket;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use unix_socket as bridge_transport;
+#[cfg(windows)]
+use win_pipe as bridge_transport;
+
 pub const NATIVE_HOST_NAME: &str = "com.bytewarden.desktop";
 pub const FIREFOX_EXTENSION_ID: &str = "bytewarden@zht0711.github.io";
 const MAX_FRAME_BYTES: usize = 256 * 1024;
@@ -70,10 +77,12 @@ pub fn write_native_frame(writer: &mut impl Write, payload: &[u8]) -> io::Result
     writer.flush()
 }
 
+#[cfg(windows)]
 pub fn pipe_name_for_scope(scope_tag: &str) -> String {
     format!(r"\\.\pipe\LOCAL\Bytewarden.BrowserBridge.{scope_tag}")
 }
 
+#[cfg(windows)]
 fn default_pipe_name() -> String {
     pipe_name_for_scope(&crate::tray::current_scope_tag())
 }
@@ -219,6 +228,7 @@ impl BridgeItemSummary {
     }
 }
 
+#[derive(Default)]
 struct SecretPayload {
     username: Zeroizing<String>,
     password: Zeroizing<String>,
@@ -228,7 +238,9 @@ struct SecretPayload {
 }
 
 pub struct PendingBrowserApproval {
-    pub item_id: String,
+    request_id: uuid::Uuid,
+    account_id: String,
+    item_id: Option<String>,
     pub item_name: String,
     pub username: String,
     pub origin_host: String,
@@ -244,8 +256,8 @@ pub struct BrowserBridgeState {
     pub host_registered: bool,
     pub connected_clients: usize,
     pub pending_approval: Option<PendingBrowserApproval>,
-    #[cfg(windows)]
-    server: Option<win_pipe::BridgeServer>,
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    server: Option<bridge_transport::BridgeServer>,
     task: Option<Task<()>>,
 }
 
@@ -255,7 +267,7 @@ impl Default for BrowserBridgeState {
             host_registered: is_firefox_host_registered(),
             connected_clients: 0,
             pending_approval: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             server: None,
             task: None,
         }
@@ -272,9 +284,16 @@ pub fn locate_extension_directory() -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let bundled = dir.join("Extension");
-        if bundled.join("manifest.json").is_file() {
-            return bundled;
+        let candidates = [
+            dir.join("Extension"),
+            dir.join("../Resources/Extension"),
+            dir.join("../share/bytewarden-gpui/Extension"),
+        ];
+        if let Some(path) = candidates
+            .into_iter()
+            .find(|path| path.join("manifest.json").is_file())
+        {
+            return path;
         }
     }
     let workspace = PathBuf::from(r"e:\Bytewarden\apps\Bytewarden.Extension");
@@ -288,6 +307,7 @@ pub fn locate_extension_directory() -> PathBuf {
         .join("firefox-extension")
 }
 
+#[cfg(windows)]
 pub fn native_manifest_path() -> Option<PathBuf> {
     let home = std::env::var_os("USERPROFILE").map(PathBuf::from)?;
     Some(
@@ -305,7 +325,12 @@ pub fn is_firefox_host_registered() -> bool {
     manifest.is_file() && win_pipe::registry_points_to(&manifest)
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn is_firefox_host_registered() -> bool {
+    unix_socket::is_registered()
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn is_firefox_host_registered() -> bool {
     false
 }
@@ -337,7 +362,12 @@ pub fn register_firefox_native_host() -> Result<PathBuf, String> {
     Ok(manifest_path)
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn register_firefox_native_host() -> Result<PathBuf, String> {
+    unix_socket::register().map_err(|error| format!("注册 Firefox 原生通信清单失败：{error}"))
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn register_firefox_native_host() -> Result<PathBuf, String> {
     Err("当前平台暂不支持注册 Windows Firefox 原生通信清单".into())
 }
@@ -379,6 +409,8 @@ pub fn maybe_run_native_messaging_cli() -> bool {
     {
         let _ = win_pipe::run_stdio_relay(&default_pipe_name());
     }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let _ = unix_socket::run_stdio_relay();
     true
 }
 
@@ -397,19 +429,23 @@ impl VaultPreview {
             self.stop_browser_bridge(cx);
             return;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         if self.browser_bridge.server.is_some() {
             self.broadcast_browser_state();
             return;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         {
-            // Keep `bytewarden-native-host.exe` in sync silently if already registered.
+            #[cfg(windows)]
             if self.browser_bridge.host_registered {
                 let _ = register_firefox_native_host();
             }
             let (tx, mut rx) = mpsc::unbounded::<InboundBridgeEvent>();
-            match win_pipe::BridgeServer::start(&default_pipe_name(), tx) {
+            #[cfg(windows)]
+            let result = bridge_transport::BridgeServer::start(&default_pipe_name(), tx);
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let result = bridge_transport::BridgeServer::start(tx);
+            match result {
                 Ok(server) => {
                     self.browser_bridge.server = Some(server);
                     self.browser_bridge.task = Some(cx.spawn_in(window, async move |weak, app| {
@@ -443,7 +479,7 @@ impl VaultPreview {
         self.cancel_browser_approval(cx);
         self.browser_bridge.task = None;
         self.browser_bridge.connected_clients = 0;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         {
             if let Some(server) = self.browser_bridge.server.take() {
                 let locked = Self::serialize_event(
@@ -454,7 +490,7 @@ impl VaultPreview {
                         "session": "locked",
                         "accountEmail": Value::Null,
                         "helloEnabled": false,
-                        "biometricGate": self.settings.browser_biometric_gate,
+                        "biometricGate": self.approve_browser_secrets_each_time(),
                         "itemCount": 0,
                     }),
                 );
@@ -465,7 +501,7 @@ impl VaultPreview {
     }
 
     pub(crate) fn broadcast_browser_state(&self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         if let Some(server) = &self.browser_bridge.server {
             if server.client_count() == 0 {
                 return;
@@ -474,6 +510,10 @@ impl VaultPreview {
             let frame = Self::serialize_event("state_changed", payload);
             server.broadcast(&frame);
         }
+    }
+
+    fn approve_browser_secrets_each_time(&self) -> bool {
+        cfg!(any(target_os = "macos", target_os = "linux")) || self.settings.browser_biometric_gate
     }
 
     fn current_browser_status_json(&self) -> Value {
@@ -500,7 +540,7 @@ impl VaultPreview {
             "accountEmail": email,
             "helloEnabled": hello_enabled,
             "pinEnabled": pin_enabled,
-            "biometricGate": self.settings.browser_biometric_gate,
+            "biometricGate": self.approve_browser_secrets_each_time(),
             "itemCount": item_count,
         })
     }
@@ -549,7 +589,7 @@ impl VaultPreview {
                     .unwrap_or_else(|_| Self::serialize_err(id, "closed", "桌面端已关闭"));
                 let _ = responder.send(reply);
             }
-            "focus_desktop" => {
+            "focus_desktop" | "launch_desktop" => {
                 let reply = weak
                     .update_in(app, |this, window, cx| {
                         crate::tray::restore_window_to_front(window);
@@ -1036,7 +1076,7 @@ impl VaultPreview {
                 }
 
                 let needs_reprompt = item.reprompt;
-                let needs_gate = this.settings.browser_biometric_gate || needs_reprompt;
+                let needs_gate = this.approve_browser_secrets_each_time() || needs_reprompt;
                 if !needs_gate {
                     return Ok((
                         item,
@@ -1078,8 +1118,18 @@ impl VaultPreview {
                     "copy_totp" => "复制动态验证码",
                     _ => "自动填充登录凭据",
                 };
+                if this.browser_bridge.pending_approval.is_some() {
+                    return Err(("busy", "请先处理当前 Firefox 授权"));
+                }
                 this.browser_bridge.pending_approval = Some(PendingBrowserApproval {
-                    item_id: item.id.clone(),
+                    request_id: uuid::Uuid::new_v4(),
+                    account_id: this
+                        .client
+                        .active()
+                        .ok_or(("locked", "请先解锁保险库"))?
+                        .id
+                        .clone(),
+                    item_id: Some(item.id.clone()),
                     item_name: item.name.clone(),
                     username: item.subtitle.clone(),
                     origin_host,
@@ -1219,7 +1269,7 @@ impl VaultPreview {
         }
 
         let prep = weak
-            .update(app, |this, cx| {
+            .update_in(app, |this, window, cx| {
                 if !this.settings.browser_integration {
                     return Err(("disabled", "浏览器联动已关闭"));
                 }
@@ -1229,16 +1279,66 @@ impl VaultPreview {
                 if this.client.overview.as_ref().is_none_or(|ov| ov.read_only) {
                     return Err(("readOnly", "当前离线只读快照不可写入，请先在桌面端同步"));
                 }
-                Ok(cx.background_executor().clone())
+                let account = this
+                    .client
+                    .active()
+                    .ok_or(("locked", "请先解锁保险库"))?
+                    .id
+                    .clone();
+                let mut approval = None;
+                if cfg!(any(target_os = "macos", target_os = "linux")) {
+                    if this.browser_bridge.pending_approval.is_some() {
+                        return Err(("busy", "请先处理当前 Firefox 授权"));
+                    }
+                    let (tx, rx) = oneshot::channel();
+                    window.activate_window();
+                    let password_input = cx.new(|cx| Input::new("", true, cx));
+                    this.browser_bridge.pending_approval = Some(PendingBrowserApproval {
+                        request_id: uuid::Uuid::new_v4(),
+                        account_id: account.clone(),
+                        item_id: None,
+                        item_name: name.clone(),
+                        username: username.as_str().to_owned(),
+                        origin_host: extract_url_host(&uri).unwrap_or_else(|| "当前网页".into()),
+                        action_label: "保存登录项",
+                        needs_password: false,
+                        password_input,
+                        error: None,
+                        busy: false,
+                        reply: Some(tx),
+                    });
+                    approval = Some(rx);
+                    cx.notify();
+                }
+                Ok((account, approval))
             })
             .unwrap_or(Err(("closed", "桌面端已关闭")));
 
-        let bg = match prep {
-            Ok(bg) => bg,
+        let (account, approval) = match prep {
+            Ok(prepared) => prepared,
             Err((code, msg)) => {
                 let _ = responder.send(Self::serialize_err(req_id, code, msg));
                 return;
             }
+        };
+        if let Some(approval) = approval
+            && !matches!(approval.await, Ok(Ok(_)))
+        {
+            let _ = responder.send(Self::serialize_err(req_id, "denied", "已取消保存授权"));
+            return;
+        }
+        let request = weak.update(app, |this, cx| {
+            (this.settings.browser_integration
+                && this.client.state() == Session::Unlocked
+                && this
+                    .client
+                    .active()
+                    .is_some_and(|active| active.id == account))
+            .then(|| (Request::begin(), cx.background_executor().clone()))
+        });
+        let Ok(Some((request, bg))) = request else {
+            let _ = responder.send(Self::serialize_err(req_id, "cancelled", "保险库状态已改变"));
+            return;
         };
 
         let saved = bg
@@ -1265,7 +1365,7 @@ impl VaultPreview {
                         r#match: None,
                     });
                 }
-                Request::begin().save_item(&draft, "")
+                request.save_item(&draft, "")
             })
             .await;
 
@@ -1312,6 +1412,25 @@ impl VaultPreview {
         if modal.busy {
             return;
         }
+        if !self.settings.browser_integration
+            || self.client.state() != Session::Unlocked
+            || self
+                .client
+                .active()
+                .is_none_or(|account| account.id != modal.account_id)
+        {
+            self.cancel_browser_approval(cx);
+            return;
+        }
+        if modal.item_id.is_none() {
+            if let Some(mut approved) = self.browser_bridge.pending_approval.take()
+                && let Some(reply) = approved.reply.take()
+            {
+                let _ = reply.send(Ok(SecretPayload::default()));
+            }
+            cx.notify();
+            return;
+        }
         let password = if modal.needs_password {
             let val = Zeroizing::new(modal.password_input.read(cx).value().to_owned());
             if val.is_empty() {
@@ -1325,16 +1444,25 @@ impl VaultPreview {
         };
         modal.busy = true;
         modal.error = None;
-        let item_id = modal.item_id.clone();
+        let Some(item_id) = modal.item_id.clone() else {
+            return;
+        };
+        let modal_id = modal.request_id;
+        let request = Request::begin();
         let bg = cx.background_executor().clone();
         cx.notify();
 
         cx.spawn(async move |weak, app| {
             let res = bg
-                .spawn(async move { decrypt_secret_payload(&item_id, &password) })
+                .spawn(async move { decrypt_secret_with_request(request, &item_id, &password) })
                 .await;
             let _ = weak.update(app, |this, cx| {
-                let Some(modal) = this.browser_bridge.pending_approval.as_mut() else {
+                let Some(modal) = this
+                    .browser_bridge
+                    .pending_approval
+                    .as_mut()
+                    .filter(|modal| modal.request_id == modal_id)
+                else {
                     return;
                 };
                 modal.busy = false;
@@ -1502,7 +1630,14 @@ impl VaultPreview {
 }
 
 fn decrypt_secret_payload(item_id: &str, master_password: &str) -> Result<SecretPayload, String> {
-    let req = Request::begin();
+    decrypt_secret_with_request(Request::begin(), item_id, master_password)
+}
+
+fn decrypt_secret_with_request(
+    req: Request,
+    item_id: &str,
+    master_password: &str,
+) -> Result<SecretPayload, String> {
     let mut detail = req
         .detail(item_id, master_password)
         .map_err(|e| crate::client::status_text(&e))?;
@@ -1721,7 +1856,7 @@ impl VaultPreview {
                 };
 
                 let needs_reprompt = item.reprompt;
-                let needs_gate = this.settings.browser_biometric_gate || needs_reprompt;
+                let needs_gate = this.approve_browser_secrets_each_time() || needs_reprompt;
                 if !needs_gate {
                     return Ok((item, ProfilePlan::Direct(cx.background_executor().clone())));
                 }
@@ -1748,8 +1883,18 @@ impl VaultPreview {
                     password_input.read(cx).focus(window);
                 }
                 let origin_host = extract_url_host(&tab_url).unwrap_or_else(|| "当前网页".into());
+                if this.browser_bridge.pending_approval.is_some() {
+                    return Err(("busy", "请先处理当前 Firefox 授权"));
+                }
                 this.browser_bridge.pending_approval = Some(PendingBrowserApproval {
-                    item_id: item.id.clone(),
+                    request_id: uuid::Uuid::new_v4(),
+                    account_id: this
+                        .client
+                        .active()
+                        .ok_or(("locked", "请先解锁保险库"))?
+                        .id
+                        .clone(),
+                    item_id: Some(item.id.clone()),
                     item_name: item.name.clone(),
                     username: item.subtitle.clone(),
                     origin_host,

@@ -23,7 +23,7 @@ use bw_sdk_core::{
     key_management::MasterPasswordAuthenticationData,
     Client, ClientBuilder,
 };
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 use serde::Deserialize;
 use serde::Serialize;
 use url::Url;
@@ -49,7 +49,7 @@ mod sends;
 
 use crate::auth_request::{self, RequestError};
 use crate::protocol_compat::{self, ResponseKind, SyncCompatibility};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 use crate::vault::EncryptedVaultState;
 use crate::vault::{
     VaultCache, VaultEditorData, VaultError, VaultMutationResult, VaultOverview, VaultTotp,
@@ -121,7 +121,7 @@ struct OpenDetail {
     has_attachments: bool,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 #[derive(PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedUnlockData {
@@ -130,7 +130,7 @@ struct PersistedUnlockData {
         bw_sdk_core::key_management::account_cryptographic_state::WrappedAccountCryptographicState,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 impl From<&PasswordLoginUnlockData> for PersistedUnlockData {
     fn from(value: &PasswordLoginUnlockData) -> Self {
         Self {
@@ -140,7 +140,7 @@ impl From<&PasswordLoginUnlockData> for PersistedUnlockData {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 impl From<PersistedUnlockData> for PasswordLoginUnlockData {
     fn from(value: PersistedUnlockData) -> Self {
         Self {
@@ -150,7 +150,7 @@ impl From<PersistedUnlockData> for PasswordLoginUnlockData {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedVaultEnvelope {
@@ -191,7 +191,7 @@ impl AuthSession {
         .is_ok()
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     fn restore_local_vault(&mut self, runtime: &tokio::runtime::Runtime) {
         let identity = local_cache_identity(self);
         let Some(encoded) = crate::local_cache::load(&identity) else {
@@ -239,7 +239,7 @@ impl AuthSession {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub(super) fn restore_persisted_sessions(limit: usize) -> Vec<AuthSession> {
     let mut sessions = crate::local_cache::entries()
         .filter_map(|(digest, encoded)| {
@@ -263,12 +263,16 @@ pub(super) fn restore_persisted_sessions(limit: usize) -> Vec<AuthSession> {
             if !vault.has_cached_snapshot() {
                 return None;
             }
+            #[cfg(windows)]
             let restored_tokens = crate::local_cache::load_session_tokens(&identity)
                 .and_then(|bytes| serde_json::from_slice::<PersistedSessionTokens>(&bytes).ok())
                 .filter(|t| {
                     t.version == 1 && !t.access_token.is_empty() && !t.refresh_token.is_empty()
                 });
+            #[cfg(windows)]
             let offline_only = restored_tokens.is_none();
+            #[cfg(not(windows))]
+            let offline_only = true;
             let middleware = Arc::new(DeviceLoginMiddleware::new(
                 envelope.device_identifier.clone(),
             ));
@@ -287,7 +291,9 @@ pub(super) fn restore_persisted_sessions(limit: usize) -> Vec<AuthSession> {
                 open_detail: None,
                 offline_only,
                 send_write_uncertain: false,
+                #[cfg(windows)]
                 pin_enrollment: None,
+                #[cfg(windows)]
                 restored_tokens,
             })
         })
@@ -301,12 +307,12 @@ pub(super) fn restore_persisted_sessions(limit: usize) -> Vec<AuthSession> {
     sessions
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn local_cache_identity(session: &AuthSession) -> String {
     format!("{}\n{}", session.server.api_url, session.email)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn remove_cached_vault(session: &AuthSession) -> bool {
     crate::local_cache::remove(&local_cache_identity(session))
 }
@@ -355,7 +361,7 @@ fn persist_session_tokens(session: &AuthSession) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn persist_cached_vault(session: &AuthSession) {
     if !crate::local_cache::is_configured() || !session.vault.has_cached_snapshot() {
         return;
@@ -383,15 +389,16 @@ fn persist_cached_vault(session: &AuthSession) {
     if crate::local_cache::save(&identity, &encoded) {
         crate::local_cache::clear_pending(&identity);
     }
+    #[cfg(windows)]
     persist_session_tokens(session);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 struct CacheWrite {
     new_marker: bool,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 impl CacheWrite {
     fn begin(session: &AuthSession) -> Result<Self, VaultError> {
         use crate::local_cache;
@@ -1166,7 +1173,7 @@ pub unsafe extern "C" fn bw_auth_login_with_remember(
                             .expect("successful login has a client");
                         authenticated.unlock_data = unlock_data;
                         authenticated.state = SESSION_UNLOCKED;
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                         authenticated.restore_local_vault(runtime);
                         #[cfg(windows)]
                         persist_session_tokens_with_runtime(&authenticated, runtime);
@@ -1441,8 +1448,10 @@ fn complete_vault_unlock_raw(
         runtime.block_on(auth_request::run(request_id, async {
             let keys = session.unlock_data.as_ref().ok_or("unlockUnavailable")?;
             initialize(session, keys)?;
+            let restore_login_method = session.offline_only;
             #[cfg(windows)]
-            if session.offline_only || session.restored_tokens.is_some() {
+            let restore_login_method = restore_login_method || session.restored_tokens.is_some();
+            if restore_login_method {
                 session
                     .client
                     .platform()
@@ -1603,8 +1612,9 @@ fn vault_sync<T>(request_id: u64, project: impl FnOnce(&VaultOverview) -> T) -> 
         }));
         // Sync can discover key rotation before rejecting other data or being cancelled.
         // Revocation must not depend on installing the replacement overview.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         if session.unlock_data.is_none() {
+            #[cfg(windows)]
             pin::clear_session(session);
             if !remove_cached_vault(session) {
                 return Err("cacheRevocationFailed".into());
@@ -1615,7 +1625,7 @@ fn vault_sync<T>(request_id: u64, project: impl FnOnce(&VaultOverview) -> T) -> 
                 cache.activate(&session.client);
                 session.vault = cache;
                 session.open_detail = None;
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                 persist_cached_vault(session);
                 #[cfg(windows)]
                 runtime.block_on(crate::passkey_provider::sync_metadata(
@@ -1919,7 +1929,7 @@ fn write_vault(command: VaultWriteCommand, request_id: u64) -> Result<VaultMutat
         }
         let importing = matches!(&command, VaultWriteCommand::Import { .. });
         session.vault.reset_write_attempt();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         let cache_write = match CacheWrite::begin(session) {
             Ok(write) => write,
             Err(error) => return Err(error.to_string()),
@@ -2027,7 +2037,7 @@ fn write_vault(command: VaultWriteCommand, request_id: u64) -> Result<VaultMutat
                 runtime.block_on(auth_request::run(request_id, write))
             }
         }));
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         let rolled_back_upload = pending_upload.is_some();
         if let Some(pending) = pending_upload {
             // Once the upload future stops, rollback only the slot created by this request.
@@ -2047,14 +2057,15 @@ fn write_vault(command: VaultWriteCommand, request_id: u64) -> Result<VaultMutat
         if interrupted {
             session.vault.mark_write_uncertain();
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         if importing && session.unlock_data.is_none() {
+            #[cfg(windows)]
             pin::clear_session(session);
             if !remove_cached_vault(session) {
                 return Err("cacheRevocationFailed".into());
             }
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         cache_write.finish(
             session,
             rolled_back_upload || matches!(result, Ok(Ok(Ok(_)))),

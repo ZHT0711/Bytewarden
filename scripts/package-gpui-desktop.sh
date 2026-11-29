@@ -5,7 +5,8 @@ platform=$1
 arch=$2
 root=$(cd "$(dirname "$0")/.." && pwd)
 binary="$root/apps/Bytewarden.Gpui/target/release/bytewarden-gpui-preview"
-icon="$root/apps/Bytewarden.Extension/icons/icon-128.png"
+extension="$root/apps/Bytewarden.Extension"
+icon="$extension/icons/icon-128.png"
 version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$root/apps/Bytewarden.Gpui/Cargo.toml")
 output="$root/dist/gpui"
 font_license="$root/apps/Bytewarden.Gpui/assets/fonts/LICENSE-Font-Awesome.txt"
@@ -21,19 +22,24 @@ case "$platform" in
     package="$work/$name"
     mkdir -p "$package"
     install -m 755 "$binary" "$package/bytewarden"
+    cp -R "$extension" "$package/Extension"
     install -m 644 "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$font_license" "${xattr_licenses[@]}" "$package/"
     ldd "$package/bytewarden" | tee "$work/libraries"
     if grep -q 'not found' "$work/libraries"; then
       exit 1
     fi
     tar -czf "$output/$name.tar.gz" -C "$work" "$name"
-    tar -tzf "$output/$name.tar.gz" | grep -Fx "$name/bytewarden"
+    tar -tzf "$output/$name.tar.gz" > "$work/tar-files"
+    grep -Fx "$name/bytewarden" "$work/tar-files"
+    grep -Fx "$name/Extension/manifest.json" "$work/tar-files"
 
     deb="$work/deb"
     deb_arch=$(dpkg --print-architecture)
     mkdir -p "$deb/DEBIAN" "$deb/usr/bin" "$deb/usr/share/applications" \
       "$deb/usr/share/icons/hicolor/128x128/apps" "$deb/usr/share/doc/bytewarden-gpui"
     install -m 755 "$binary" "$deb/usr/bin/bytewarden"
+    mkdir -p "$deb/usr/share/bytewarden-gpui"
+    cp -R "$extension" "$deb/usr/share/bytewarden-gpui/Extension"
     install -m 644 "$icon" "$deb/usr/share/icons/hicolor/128x128/apps/$app_id.png"
     install -m 644 "$root/LICENSE" "$deb/usr/share/doc/bytewarden-gpui/copyright"
     install -m 644 "$root/THIRD_PARTY_NOTICES.md" "$font_license" "${xattr_licenses[@]}" "$deb/usr/share/doc/bytewarden-gpui/"
@@ -62,11 +68,13 @@ EOF
     dpkg-deb --root-owner-group --build "$deb" "$output/$name.deb"
     dpkg-deb -x "$output/$name.deb" "$work/deb-check"
     cmp "$binary" "$work/deb-check/usr/bin/bytewarden"
+    cmp "$extension/manifest.json" "$work/deb-check/usr/share/bytewarden-gpui/Extension/manifest.json"
     ;;
   macos)
     bundle="$work/Bytewarden.app"
     mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
     install -m 755 "$binary" "$bundle/Contents/MacOS/bytewarden"
+    cp -R "$extension" "$bundle/Contents/Resources/Extension"
     install -m 644 "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$font_license" "${xattr_licenses[@]}" "$bundle/Contents/Resources/"
     mkdir -p "$work/Bytewarden.iconset"
     for size in 16 32 128 256 512; do
@@ -100,6 +108,7 @@ EOF
     ditto -c -k --keepParent "$bundle" "$output/$name.zip"
     ditto -x -k "$output/$name.zip" "$work/zip-check"
     codesign --verify --strict "$work/zip-check/Bytewarden.app"
+    cmp "$extension/manifest.json" "$work/zip-check/Bytewarden.app/Contents/Resources/Extension/manifest.json"
     ;;
   *)
     printf 'Unsupported package platform: %s\n' "$platform" >&2

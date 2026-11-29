@@ -497,21 +497,30 @@ impl VaultPreview {
             move || -> Result<_, String> {
                 #[cfg(all(test, feature = "test-support"))]
                 if let Some(result) = fixture {
-                    return result;
+                    return result.map(|(device, snapshot)| (device, snapshot, true));
                 }
                 let root = profile_directory().map_err(|_| "找不到用户数据目录。")?;
                 fs::create_dir_all(&root).map_err(|_| "无法创建 GPUI 配置目录。")?;
-                desktop::configure_cache(&root)
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                let protected =
+                    desktop::configure_cache_with_key(&root, crate::cache_key::load_or_create);
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                let protected = desktop::configure_cache(&root).map(|()| true);
+                let protected = protected
                     .map_err(|_| "无法打开 GPUI 保险库缓存，可能已有另一个 GPUI 实例正在运行。")?;
                 let device = device_id(&root).map_err(|_| "无法读取设备标识。")?;
-                Ok((device, snapshot().map_err(|e| status_text(&e))?))
+                Ok((device, snapshot().map_err(|e| status_text(&e))?, protected))
             },
             move |this, result, cx| match result {
-                Ok((device, snapshot)) => {
+                Ok((device, snapshot, protected)) => {
                     this.client.initialized = true;
                     this.client.device = Some(device);
                     this.apply_snapshot(snapshot, cx);
                     this.session_notice();
+                    if !protected {
+                        this.client.notice =
+                            "系统密钥存储不可用。本次可联网使用，离线快照保持原状。".into();
+                    }
                     #[cfg(not(test))]
                     if !this.started_hidden && this.client.state() == Session::Locked {
                         let handle = this.window_handle;

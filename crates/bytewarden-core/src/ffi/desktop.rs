@@ -990,6 +990,15 @@ fn normalized_icon_host(value: &str) -> Option<String> {
     Some(host)
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn configure_cache_with_key(
+    path: &Path,
+    key_provider: impl FnOnce(&Path, bool) -> Option<Zeroizing<[u8; 32]>>,
+) -> Result<bool, Error> {
+    crate::local_cache::set_root_with_key(path, key_provider)
+        .ok_or_else(|| Error::from_code("localStorage"))
+}
+
 pub fn configure_cache(path: &Path) -> Result<(), Error> {
     #[cfg(windows)]
     {

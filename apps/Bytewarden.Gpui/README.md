@@ -11,7 +11,15 @@
 - macOS 13 及以上使用 `.zip` 中的 `Bytewarden.app`。预览包使用临时签名，尚无 Developer ID 签名与 Apple 公证。
 - Ubuntu 24.04 和兼容的 Linux 发行版可安装 `.deb`，也可直接运行 `.tar.gz` 中的 `bytewarden`。图形界面支持 Wayland 和 X11，需要 Vulkan 驱动。中文显示依赖系统具备中文字体。
 
-两种平台均复用 GPUI 界面和 Rust 保险库核心，支持在线登录、同步、本次进程内的锁定和主密码解锁。跨重启离线缓存、Windows Hello、PIN、原生通行密钥提供程序、Firefox 桌面联动和托盘自启仍由 Windows 版提供。
+两种平台均复用 GPUI 界面和 Rust 保险库核心，支持在线登录、同步和重启后的主密码离线解锁。首次在线同步后，macOS 用钥匙串保护本地快照密钥，Linux 用桌面会话的 Secret Service（如 GNOME Keyring）。系统密钥存储不可用时可继续联网使用。本机快照跨进程启动时保持锁定，离线解锁后只读，写入前需重新登录并同步。显式登出会撤销该账户的本机快照。
+
+### Firefox 桌面联动
+
+1. 在桌面端「设置 → 安全与超时」开启 Firefox 浏览器扩展联动，然后点击「注册到 Firefox」。
+2. 点击「扩展目录」找到随安装包提供的文件。在 Firefox 的 about:debugging#/runtime/this-firefox 页面临时载入该目录的 manifest.json。
+3. 在 Firefox 打开需要登录的网站，再从扩展选择对应条目。macOS 和 Linux 在填充密码、验证码、银行卡、身份信息或保存登录项前会在桌面端请求确认。
+
+该预览适用于可直接访问系统原生通信清单的 Firefox 安装。扩展当前提供未签名的源目录。移动便携包或 macOS 应用后，在桌面设置里重新注册清单。
 
 ## 在 Windows x64 运行
 
