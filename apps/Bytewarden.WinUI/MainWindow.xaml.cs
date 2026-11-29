@@ -652,8 +652,7 @@ public sealed partial class MainWindow : Window
                 {
                     AuthStatus.Authenticated => "验证码发送请求已成功。请检查邮箱。",
                     AuthStatus.TimedOut => "服务器响应超时，请检查服务器地址和网络连接后重试。",
-                    AuthStatus.NetworkError => AuthStatusMessages.LoginStatusMessage(result.Status),
-                    AuthStatus.ServerError => AuthStatusMessages.LoginStatusMessage(result.Status),
+                    AuthStatus.NetworkError or AuthStatus.ServerError => AuthStatusMessages.LoginStatusMessage(result),
                     AuthStatus.Cancelled => "请求已取消。",
                     _ => "无法发送验证码。请检查账户信息与网络连接后重试。",
                 };
@@ -680,8 +679,7 @@ public sealed partial class MainWindow : Window
                 {
                     AuthStatus.Authenticated => "已请求重新发送验证码。请检查账户邮箱。",
                     AuthStatus.TimedOut => "服务器响应超时，请检查网络后重试。",
-                    AuthStatus.NetworkError => AuthStatusMessages.LoginStatusMessage(result.Status),
-                    AuthStatus.ServerError => AuthStatusMessages.LoginStatusMessage(result.Status),
+                    AuthStatus.NetworkError or AuthStatus.ServerError => AuthStatusMessages.LoginStatusMessage(result),
                     AuthStatus.Cancelled => "请求已取消。",
                     _ => "无法重新发送验证码。请确认登录信息后重试。",
                 };
