@@ -354,12 +354,19 @@ fn snapshot() -> Result<Snapshot, Error> {
 
 pub(crate) fn profile_directory() -> io::Result<PathBuf> {
     #[cfg(windows)]
-    let home = std::env::var_os("LOCALAPPDATA");
-    #[cfg(not(windows))]
-    let home = std::env::var_os("HOME");
-    let home =
-        home.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing profile directory"))?;
-    Ok(PathBuf::from(home).join("Bytewarden.GPUI"))
+    let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let root = std::env::home_dir().map(|home| home.join("Library/Application Support"));
+    #[cfg(target_os = "linux")]
+    let root = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::home_dir().map(|home| home.join(".local/share")));
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    let root = std::env::home_dir();
+
+    root.map(|root| root.join("Bytewarden.GPUI"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing profile directory"))
 }
 
 fn device_id(root: &Path) -> io::Result<Uuid> {

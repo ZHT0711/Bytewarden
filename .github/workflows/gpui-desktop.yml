@@ -1,0 +1,95 @@
+name: GPUI desktop packages
+
+on:
+  push:
+    paths:
+      - '.github/workflows/gpui-desktop.yml'
+      - 'apps/Bytewarden.Gpui/**'
+      - 'apps/Bytewarden.Extension/icons/**'
+      - 'apps/Bytewarden.WinUI/Assets/**'
+      - 'crates/bytewarden-core/**'
+      - 'scripts/package-gpui-desktop.sh'
+      - 'vendor/**'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpui-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: GPUI ${{ matrix.platform }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux, arch: x86_64, runner: ubuntu-24.04 }
+          - { platform: linux, arch: aarch64, runner: ubuntu-24.04-arm }
+          - { platform: macos, arch: x86_64, runner: macos-15-intel }
+          - { platform: macos, arch: aarch64, runner: macos-15 }
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build and smoke-test dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang pkg-config desktop-file-utils xauth xvfb \
+            libfontconfig1-dev libfreetype6-dev libssl-dev libvulkan1 mesa-vulkan-drivers \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb-shape0-dev libxcb-xfixes0-dev
+
+      - name: Prepare Rust
+        run: |
+          rustup update stable --no-self-update
+          rustc --version
+
+      - name: Restore Cargo downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: gpui-desktop-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/Bytewarden.Gpui/Cargo.lock') }}
+
+      - name: Build GPUI
+        run: cargo build --locked --release --manifest-path apps/Bytewarden.Gpui/Cargo.toml
+
+      - name: Package and verify desktop archives
+        run: bash scripts/package-gpui-desktop.sh "${{ matrix.platform }}" "${{ matrix.arch }}"
+
+      - name: Smoke-test the Linux desktop window
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          smoke_home=$(mktemp -d)
+          mkdir -p "$smoke_home/data" "$smoke_home/runtime"
+          chmod 700 "$smoke_home/runtime"
+          export HOME="$smoke_home" XDG_DATA_HOME="$smoke_home/data" XDG_RUNTIME_DIR="$smoke_home/runtime"
+          export WAYLAND_DISPLAY= LIBGL_ALWAYS_SOFTWARE=1
+          status=0
+          timeout 15s xvfb-run -a -s '-screen 0 1280x900x24' \
+            apps/Bytewarden.Gpui/target/release/bytewarden-gpui-preview || status=$?
+          if [ "$status" -ne 124 ]; then
+            echo "Bytewarden did not keep its desktop window open (exit $status)." >&2
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Bytewarden-GPUI-${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist/gpui/*
+          if-no-files-found: error

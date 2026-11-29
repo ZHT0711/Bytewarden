@@ -2171,8 +2171,8 @@ fn main() {
     if browser_bridge::maybe_run_native_messaging_cli() {
         return;
     }
-    let startup_requested =
-        std::env::args_os().any(|argument| argument == std::ffi::OsStr::new("--start-in-tray"));
+    let startup_requested = cfg!(windows)
+        && std::env::args_os().any(|argument| argument == std::ffi::OsStr::new("--start-in-tray"));
     let Some(single_instance) = tray::SingleInstance::acquire_or_activate(startup_requested) else {
         return;
     };
@@ -2192,9 +2192,12 @@ fn main() {
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Bytewarden".into()),
-                    appears_transparent: true,
+                    appears_transparent: cfg!(windows),
                     ..Default::default()
                 }),
+                app_id: Some("io.github.zht0711.Bytewarden".into()),
+                #[cfg(target_os = "linux")]
+                window_decorations: Some(gpui::WindowDecorations::Server),
                 window_bounds: Some(initial_bounds),
                 window_min_size: Some(size(px(420.), px(410.))),
                 show: !startup_requested,

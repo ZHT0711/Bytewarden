@@ -1,4 +1,5 @@
 /target/
+/dist/gpui/
 /work/
 /apps/Bytewarden.WinUI/AppPackages/
 /apps/Bytewarden.WinUI/Properties/PublishProfiles/

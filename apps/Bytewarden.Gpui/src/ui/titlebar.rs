@@ -489,6 +489,6 @@ impl VaultPreview {
             .child(left)
             .child(center)
             .child(actions)
-            .child(caption_buttons)
+            .when(cfg!(windows), |titlebar| titlebar.child(caption_buttons))
     }
 }
