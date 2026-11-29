@@ -237,7 +237,7 @@ internal static class LocalCacheChecks
                 break;
             case "journal":
                 Select(primary);
-                Login(primary);
+                RustCore.Unlock(Password, token);
                 RustCore.SyncVault(token);
                 var directory = Path.Combine(root, "vault-cache");
                 var cache = CacheFile(primary);
@@ -258,15 +258,15 @@ internal static class LocalCacheChecks
                 break;
             case "interrupted":
                 Select(primary);
-                Login(primary);
+                RustCore.Unlock(Password, token);
                 RustCore.SyncVault(token);
                 CreateNote(InterruptedNote);
                 throw new Exception("Test client was not terminated during the pending write.");
             case "reconcile":
                 var id = Select(primary).Id;
                 Expect("locked", () => RustCore.GetVaultOverview());
-                Login(primary);
-                Require(RustCore.GetAccounts().Single(account => account.Active).Id == id, "server reauthentication keeps the local account id");
+                RustCore.Unlock(Password, token);
+                Require(RustCore.GetAccounts().Single(account => account.Active).Id == id, "unlocking the restored session keeps the local account id");
                 Expect("notSynced", () => RustCore.GetVaultOverview());
                 Expect("notSynced", () => CreateNote("Do not duplicate an interrupted write"));
                 var server = RustCore.SyncVault(token);
@@ -278,7 +278,8 @@ internal static class LocalCacheChecks
                 break;
             case "rotate":
                 Require(accounts.Length == 1 && accounts[0].ServerUrl == peer, "signed-out account does not return after restart");
-                Login(peer);
+                Select(peer);
+                RustCore.Unlock(Password, token);
                 await Control(other, "change-master-password-wrapper");
                 await Control(other, "duplicate-next-sync-cipher");
                 Expect("invalidResponse", () => RustCore.SyncVault(token));
