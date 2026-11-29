@@ -1,24 +1,18 @@
 //! Firefox WebExtension <-> Bytewarden Desktop Native Messaging bridge.
 //!
-//! Architecture (zero duplicate vault core in browser, < 2 MB relay footprint):
-//! 1. Firefox spawns `Bytewarden-GPUI-Preview.exe --native-messaging` via standard
-//!    WebExtension Native Messaging (`com.bytewarden.desktop`).
-//! 2. `maybe_run_native_messaging_cli()` runs at line 1 of `main()` before GPUI,
-//!    DirectX, or `bytewarden-core` initialize, forwarding 4-byte LE length-prefixed
-//!    JSON frames over a session-scoped Win32 Named Pipe (`\\.\pipe\LOCAL\Bytewarden.BrowserBridge.<tag>`).
-//! 3. Inside Bytewarden Desktop, `BrowserBridgeState` listens on the Named Pipe on a
-//!    single OS thread (0 polling, 0 idle CPU), verifies client session ownership,
-//!    broadcasts real-time `state_changed` events whenever Desktop locks/unlocks/syncs,
-//!    and gates credential autofill/copy behind Windows Hello or an in-app approval modal
-//!    when configured or when an item requires master-password reprompt.
+//! Firefox launches the native host with `--native-messaging`. It forwards
+//! framed JSON before GPUI initializes, using a named pipe on Windows and a
+//! private Unix socket on macOS and Linux. The desktop verifies the local peer,
+//! publishes vault state changes, and handles approval before releasing secrets.
 
+#[cfg(windows)]
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{
     io::{self, Read, Write},
     path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
     time::Duration,
 };
 
@@ -1121,26 +1115,28 @@ impl VaultPreview {
                 if this.browser_bridge.pending_approval.is_some() {
                     return Err(("busy", "请先处理当前 Firefox 授权"));
                 }
-                this.browser_bridge.pending_approval = Some(PendingBrowserApproval {
-                    request_id: uuid::Uuid::new_v4(),
-                    account_id: this
-                        .client
-                        .active()
-                        .ok_or(("locked", "请先解锁保险库"))?
-                        .id
-                        .clone(),
-                    item_id: Some(item.id.clone()),
-                    item_name: item.name.clone(),
-                    username: item.subtitle.clone(),
-                    origin_host,
-                    action_label,
-                    needs_password: needs_reprompt,
-                    password_input,
-                    error: None,
-                    busy: false,
-                    reply: Some(tx),
-                });
-                cx.notify();
+                this.show_browser_approval(
+                    PendingBrowserApproval {
+                        request_id: uuid::Uuid::new_v4(),
+                        account_id: this
+                            .client
+                            .active()
+                            .ok_or(("locked", "请先解锁保险库"))?
+                            .id
+                            .clone(),
+                        item_id: Some(item.id.clone()),
+                        item_name: item.name.clone(),
+                        username: item.subtitle.clone(),
+                        origin_host,
+                        action_label,
+                        needs_password: needs_reprompt,
+                        password_input,
+                        error: None,
+                        busy: false,
+                        reply: Some(tx),
+                    },
+                    cx,
+                );
                 Ok((item, AuthPlan::Modal(rx)))
             })
             .unwrap_or(Err(("closed", "桌面端已关闭")));
@@ -1293,22 +1289,25 @@ impl VaultPreview {
                     let (tx, rx) = oneshot::channel();
                     window.activate_window();
                     let password_input = cx.new(|cx| Input::new("", true, cx));
-                    this.browser_bridge.pending_approval = Some(PendingBrowserApproval {
-                        request_id: uuid::Uuid::new_v4(),
-                        account_id: account.clone(),
-                        item_id: None,
-                        item_name: name.clone(),
-                        username: username.as_str().to_owned(),
-                        origin_host: extract_url_host(&uri).unwrap_or_else(|| "当前网页".into()),
-                        action_label: "保存登录项",
-                        needs_password: false,
-                        password_input,
-                        error: None,
-                        busy: false,
-                        reply: Some(tx),
-                    });
+                    this.show_browser_approval(
+                        PendingBrowserApproval {
+                            request_id: uuid::Uuid::new_v4(),
+                            account_id: account.clone(),
+                            item_id: None,
+                            item_name: name.clone(),
+                            username: username.as_str().to_owned(),
+                            origin_host: extract_url_host(&uri)
+                                .unwrap_or_else(|| "当前网页".into()),
+                            action_label: "保存登录项",
+                            needs_password: false,
+                            password_input,
+                            error: None,
+                            busy: false,
+                            reply: Some(tx),
+                        },
+                        cx,
+                    );
                     approval = Some(rx);
-                    cx.notify();
                 }
                 Ok((account, approval))
             })
@@ -1391,6 +1390,28 @@ impl VaultPreview {
             })
             .unwrap_or_else(|_| Self::serialize_err(req_id, "closed", "桌面端已关闭"));
         let _ = responder.send(reply);
+    }
+
+    fn show_browser_approval(&mut self, approval: PendingBrowserApproval, cx: &mut Context<Self>) {
+        let approval_id = approval.request_id;
+        self.browser_bridge.pending_approval = Some(approval);
+        // Expire before the extension's 45-second native messaging deadline.
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |weak, app| {
+            executor.timer(Duration::from_secs(35)).await;
+            let _ = weak.update(app, |this, cx| {
+                if this
+                    .browser_bridge
+                    .pending_approval
+                    .as_ref()
+                    .is_some_and(|approval| approval.request_id == approval_id)
+                {
+                    this.cancel_browser_approval(cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(crate) fn cancel_browser_approval(&mut self, cx: &mut Context<Self>) {
@@ -1886,30 +1907,32 @@ impl VaultPreview {
                 if this.browser_bridge.pending_approval.is_some() {
                     return Err(("busy", "请先处理当前 Firefox 授权"));
                 }
-                this.browser_bridge.pending_approval = Some(PendingBrowserApproval {
-                    request_id: uuid::Uuid::new_v4(),
-                    account_id: this
-                        .client
-                        .active()
-                        .ok_or(("locked", "请先解锁保险库"))?
-                        .id
-                        .clone(),
-                    item_id: Some(item.id.clone()),
-                    item_name: item.name.clone(),
-                    username: item.subtitle.clone(),
-                    origin_host,
-                    action_label: if item.item_type == 3 {
-                        "填充银行卡信息"
-                    } else {
-                        "填充身份信息"
+                this.show_browser_approval(
+                    PendingBrowserApproval {
+                        request_id: uuid::Uuid::new_v4(),
+                        account_id: this
+                            .client
+                            .active()
+                            .ok_or(("locked", "请先解锁保险库"))?
+                            .id
+                            .clone(),
+                        item_id: Some(item.id.clone()),
+                        item_name: item.name.clone(),
+                        username: item.subtitle.clone(),
+                        origin_host,
+                        action_label: if item.item_type == 3 {
+                            "填充银行卡信息"
+                        } else {
+                            "填充身份信息"
+                        },
+                        needs_password: needs_reprompt,
+                        password_input,
+                        error: None,
+                        busy: false,
+                        reply: Some(tx),
                     },
-                    needs_password: needs_reprompt,
-                    password_input,
-                    error: None,
-                    busy: false,
-                    reply: Some(tx),
-                });
-                cx.notify();
+                    cx,
+                );
                 Ok((item, ProfilePlan::Modal(rx)))
             })
             .unwrap_or(Err(("closed", "桌面端已关闭")));

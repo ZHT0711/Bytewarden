@@ -10,6 +10,7 @@ cd "$repo"
 work=$(mktemp -d)
 server_pid=
 original_keychain=
+original_search_list=()
 keychain=
 cleanup() {
   if [[ -n "$server_pid" ]]; then
@@ -20,6 +21,7 @@ cleanup() {
     if [[ -n "$original_keychain" ]]; then
       security default-keychain -d user -s "$original_keychain" >/dev/null 2>&1 || true
     fi
+    security list-keychains -d user -s "${original_search_list[@]}" >/dev/null 2>&1 || true
     security delete-keychain "$keychain" >/dev/null 2>&1 || true
   fi
   rm -rf -- "$work"
@@ -36,10 +38,15 @@ if [[ "$(uname -s)" == Linux ]]; then
   printf '%s' 'synthetic-test-keyring' | gnome-keyring-daemon --unlock --components=secrets >/dev/null
 else
   original_keychain=$(security default-keychain -d user | sed -E 's/^[[:space:]]*"(.+)"[[:space:]]*$/\1/')
+  keychain_search_list=$(security list-keychains -d user)
+  while IFS= read -r entry; do
+    [[ -z "$entry" ]] || original_search_list+=("$entry")
+  done < <(printf '%s\n' "$keychain_search_list" | sed -E 's/^[[:space:]]*"(.+)"[[:space:]]*$/\1/')
   keychain="$work/bytewarden-test.keychain-db"
   security create-keychain -p synthetic-test-keyring "$keychain"
   security set-keychain-settings "$keychain"
   security unlock-keychain -p synthetic-test-keyring "$keychain"
+  security list-keychains -d user -s "$keychain"
   security default-keychain -d user -s "$keychain"
 fi
 

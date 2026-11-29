@@ -440,7 +440,11 @@ fn unix_restart_offline_vault() {
         let overview = desktop::overview().unwrap();
         assert!(overview.read_only && overview.items.len() >= 2);
         assert_eq!(
-            Request::begin().sync().unwrap_err().code(),
+            Request::begin()
+                .sync()
+                .err()
+                .expect("offline sync must require sign-in")
+                .code(),
             "signInRequired"
         );
         desktop::logout().unwrap();

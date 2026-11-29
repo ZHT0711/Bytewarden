@@ -6,6 +6,7 @@
   if (window.__bytewardenInjected) return;
   window.__bytewardenInjected = true;
 
+  const documentToken = crypto.getRandomValues(new Uint32Array(4)).join("-");
   let activeInput = null;
   let hostEl = null;
   let shadow = null;
@@ -520,7 +521,7 @@
             await browser.runtime.sendMessage({
               type: "bw:fill_item",
               itemId: item.id,
-              tabUrl: location.href,
+              documentToken,
             });
           });
           pop.appendChild(row);
@@ -601,6 +602,16 @@
     if (msg.type === "bw:show_save_banner") {
       renderSaveBanner(msg.host || location.hostname, msg.username || "");
       return undefined;
+    }
+
+    if (msg.type === "bw:identify_fill_target") {
+      return Promise.resolve({ origin: self.origin, documentToken });
+    }
+
+    if (msg.type === "bw:perform_fill" || msg.type === "bw:perform_profile_fill") {
+      if (msg.expectedOrigin !== self.origin || msg.documentToken !== documentToken) {
+        return Promise.resolve({ ok: false, message: "页面已变化，请重新选择填充" });
+      }
     }
 
     if (msg.type === "bw:perform_fill") {

@@ -210,7 +210,41 @@ async function updateBadgeForActiveTab() {
   } catch (_e) {}
 }
 
-async function fillCredentialsInTab(tabId, frameId, itemId, tabUrl) {
+async function identifyFillTarget(tabId, frameId, tabUrl, requestingDocument) {
+  let url;
+  try {
+    url = new URL(tabUrl);
+  } catch (_e) {
+    return null;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+
+  const options = { frameId: Number.isInteger(frameId) ? frameId : 0 };
+  const target = await browser.tabs
+    .sendMessage(tabId, { type: "bw:identify_fill_target" }, options)
+    .catch(() => null);
+  if (!target?.documentToken || target.origin !== url.origin ||
+      (requestingDocument && requestingDocument !== target.documentToken)) {
+    return null;
+  }
+  return { options, expectedOrigin: url.origin, documentToken: target.documentToken };
+}
+
+function fillTargetUnavailable() {
+  return { ok: false, message: "无法填充当前页面，请重新选择填充" };
+}
+
+async function sendFillToTarget(tabId, target, message) {
+  const { options, expectedOrigin, documentToken } = target;
+  const reply = await browser.tabs
+    .sendMessage(tabId, { ...message, expectedOrigin, documentToken }, options)
+    .catch(() => null);
+  return reply ?? fillTargetUnavailable();
+}
+
+async function fillCredentialsInTab(tabId, frameId, itemId, tabUrl, requestingDocument) {
+  const target = await identifyFillTarget(tabId, frameId, tabUrl, requestingDocument);
+  if (!target) return fillTargetUnavailable();
   const res = await sendNative("get_credentials", {
     id: itemId,
     tabUrl: tabUrl || "",
@@ -220,29 +254,26 @@ async function fillCredentialsInTab(tabId, frameId, itemId, tabUrl) {
     return res || { ok: false, message: "获取凭据失败" };
   }
   const { username, password, totp } = res.data;
-  const opts = typeof frameId === "number" ? { frameId } : {};
-  await browser.tabs
-    .sendMessage(
-      tabId,
-      {
-        type: "bw:perform_fill",
-        username: username || "",
-        password: password || "",
-        totp: totp || "",
-      },
-      opts
-    )
-    .catch(() => {});
-
+  const filled = await sendFillToTarget(tabId, target, {
+    type: "bw:perform_fill",
+    username: username || "",
+    password: password || "",
+    totp: totp || "",
+  });
+  if (!filled.ok) return filled;
+  let totpCopied = false;
   if (totp) {
     try {
       await navigator.clipboard.writeText(totp);
+      totpCopied = true;
     } catch (_e) {}
   }
-  return { ok: true, data: { totpCopied: Boolean(totp) } };
+  return { ok: true, data: { totpCopied } };
 }
 
 async function fillProfileInTab(tabId, frameId, itemId, tabUrl) {
+  const target = await identifyFillTarget(tabId, frameId, tabUrl);
+  if (!target) return fillTargetUnavailable();
   const res = await sendNative("get_autofill_profile", {
     id: itemId,
     tabUrl: tabUrl || "",
@@ -250,19 +281,11 @@ async function fillProfileInTab(tabId, frameId, itemId, tabUrl) {
   if (!res || !res.ok || !res.data) {
     return res || { ok: false, message: "获取填表信息失败" };
   }
-  const opts = typeof frameId === "number" ? { frameId } : {};
-  await browser.tabs
-    .sendMessage(
-      tabId,
-      {
-        type: "bw:perform_profile_fill",
-        kind: res.data.kind,
-        fields: res.data.fields || {},
-      },
-      opts
-    )
-    .catch(() => {});
-  return { ok: true };
+  return sendFillToTarget(tabId, target, {
+    type: "bw:perform_profile_fill",
+    kind: res.data.kind,
+    fields: res.data.fields || {},
+  });
 }
 
 function setupContextMenus() {
@@ -388,21 +411,23 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       });
 
     case "bw:fill_item": {
-      const targetTabId = msg.tabId != null ? msg.tabId : sender.tab && sender.tab.id;
-      const targetFrameId = msg.frameId != null ? msg.frameId : sender.frameId;
+      const targetTabId = sender.tab?.id ?? msg.tabId;
+      const targetFrameId = sender.tab ? sender.frameId : msg.frameId;
       if (targetTabId == null) {
         return Promise.resolve({ ok: false, message: "找不到活动标签页" });
       }
-      return fillCredentialsInTab(targetTabId, targetFrameId, msg.itemId, msg.tabUrl || "");
+      const targetUrl = sender.tab ? sender.url : msg.tabUrl;
+      return fillCredentialsInTab(targetTabId, targetFrameId, msg.itemId, targetUrl, msg.documentToken);
     }
 
     case "bw:fill_profile": {
-      const targetTabId = msg.tabId != null ? msg.tabId : sender.tab && sender.tab.id;
-      const targetFrameId = msg.frameId != null ? msg.frameId : sender.frameId;
+      const targetTabId = sender.tab?.id ?? msg.tabId;
+      const targetFrameId = sender.tab ? sender.frameId : msg.frameId;
       if (targetTabId == null) {
         return Promise.resolve({ ok: false, message: "找不到活动标签页" });
       }
-      return fillProfileInTab(targetTabId, targetFrameId, msg.itemId, msg.tabUrl || "");
+      const targetUrl = sender.tab ? sender.url : msg.tabUrl;
+      return fillProfileInTab(targetTabId, targetFrameId, msg.itemId, targetUrl);
     }
 
     case "bw:form_submitted": {
@@ -463,7 +488,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
         uri: entry.url,
       };
       clearPendingSaveForTab(tabId);
-      return sendNative("create_login", payload, 10000);
+      return sendNative("create_login", payload);
     }
 
     case "bw:dismiss_save_banner": {

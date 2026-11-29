@@ -390,19 +390,25 @@ pub(super) fn run_stdio_relay() -> io::Result<()> {
         let request = serde_json::from_slice::<WireRequest>(&frame)?;
         if request.kind == "launch_desktop" || request.kind == "focus_desktop" {
             if link.is_none() {
-                Command::new(std::env::current_exe()?)
+                if let Ok(mut desktop) = Command::new(std::env::current_exe()?)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .spawn()?;
-                for _ in 0..25 {
-                    thread::sleep(Duration::from_millis(200));
-                    link = Relay::connect(stdout.clone()).ok();
-                    if link.is_some() {
-                        break;
+                    .spawn()
+                {
+                    thread::spawn(move || {
+                        let _ = desktop.wait();
+                    });
+                    for _ in 0..25 {
+                        thread::sleep(Duration::from_millis(200));
+                        link = Relay::connect(stdout.clone()).ok();
+                        if link.is_some() {
+                            break;
+                        }
                     }
                 }
             }
+
             frame.zeroize();
             *frame = serde_json::to_vec(
                 &json!({"id": request.id, "type": "focus_desktop", "payload": {}}),
@@ -481,7 +487,14 @@ pub(super) fn register() -> io::Result<PathBuf> {
     let manifest =
         manifest_path().ok_or_else(|| io::Error::other("missing Firefox profile directory"))?;
     let launcher = host_launcher()?;
-    let executable = std::env::current_exe()?;
+    write_registration(&manifest, &launcher, &std::env::current_exe()?)?;
+    Ok(manifest)
+}
+
+fn write_registration(manifest: &Path, launcher: &Path, executable: &Path) -> io::Result<()> {
+    if !(manifest.is_absolute() && launcher.is_absolute() && executable.is_absolute()) {
+        return Err(io::Error::other("native messaging requires absolute paths"));
+    }
     let executable = executable
         .to_str()
         .ok_or_else(|| io::Error::other("invalid program path"))?;
@@ -489,7 +502,7 @@ pub(super) fn register() -> io::Result<PathBuf> {
         "#!/bin/sh\nexec '{}' --native-messaging \"$@\"\n",
         executable.replace('\'', "'\"'\"'")
     );
-    atomic_write(&launcher, script.as_bytes(), 0o700)?;
+    atomic_write(launcher, script.as_bytes(), 0o700)?;
     let launcher = launcher
         .to_str()
         .ok_or_else(|| io::Error::other("invalid native host path"))?;
@@ -497,8 +510,7 @@ pub(super) fn register() -> io::Result<PathBuf> {
         "name": super::NATIVE_HOST_NAME, "description": "Bytewarden Desktop Native Messaging Bridge",
         "path": launcher, "type": "stdio", "allowed_extensions": [FIREFOX_EXTENSION_ID]
     }))?;
-    atomic_write(&manifest, &content, 0o600)?;
-    Ok(manifest)
+    atomic_write(manifest, &content, 0o600)
 }
 
 #[cfg(test)]
@@ -550,6 +562,37 @@ mod tests {
         assert!(read_native_frame(&mut connection).unwrap().is_none());
         assert!(!path.exists());
         assert!(BridgeServer::start_at(dir.path(), tx).is_ok());
+    }
+
+    #[test]
+    fn registration_uses_fixed_extension_id_and_preserves_quoted_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("Bytewarden's desktop app");
+        let launcher = dir.path().join("native-messaging/host");
+        let manifest = dir.path().join("mozilla/host.json");
+        atomic_write(
+            &executable,
+            b"#!/bin/sh\nprintf '%s\\n' \"$1\" \"$2\"\n",
+            0o700,
+        )
+        .unwrap();
+        write_registration(&manifest, &launcher, &executable).unwrap();
+
+        let document: Value = serde_json::from_reader(File::open(&manifest).unwrap()).unwrap();
+        assert_eq!(
+            document["allowed_extensions"],
+            json!([FIREFOX_EXTENSION_ID])
+        );
+        assert_eq!(document["path"], launcher.to_str().unwrap());
+        let relay = Command::new(&launcher)
+            .arg("Firefox manifest argument")
+            .output()
+            .unwrap();
+        assert!(relay.status.success());
+        assert_eq!(
+            relay.stdout,
+            b"--native-messaging\nFirefox manifest argument\n"
+        );
     }
 
     #[test]
