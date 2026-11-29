@@ -39,11 +39,11 @@ impl Default for Settings {
             clipboard_seconds: 30,
             auto_prompt_hello: cfg!(all(windows, not(test))),
             prevent_screenshots: false,
-            browser_integration: true,
+            browser_integration: cfg!(windows),
             browser_biometric_gate: false,
             sort: Sort::default(),
             website_icons: true,
-            keep_in_tray: true,
+            keep_in_tray: cfg!(windows),
             start_hidden: true,
             start_at_login: false,
             minimize_after_copy: false,
@@ -387,55 +387,55 @@ impl VaultPreview {
                     .child(control)
             };
 
-        let tab_bar = segmented_track(SettingsTab::ALL.len(), tab_pos).children(
-            SettingsTab::ALL
-                .into_iter()
-                .enumerate()
-                .map(|(i, (tab, label, code))| {
-                    let selected = active_tab == tab;
-                    div()
-                        .id(("settings-tab", i))
-                        .relative()
-                        .cursor_pointer()
-                        .flex_1()
-                        .h(px(32.))
-                        .px(px(8.))
-                        .rounded(px(radius::CONTROL))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(6.))
-                        .text_size(px(13.))
-                        .font_weight(if selected {
-                            gpui::FontWeight::SEMIBOLD
-                        } else {
-                            gpui::FontWeight::NORMAL
-                        })
-                        .text_color(hex(if selected {
-                            pal.accent_text
-                        } else {
-                            pal.text_secondary
-                        }))
-                        .when(!selected, |el| {
-                            el.hover(move |s| s.text_color(hex(pal.text)))
-                        })
-                        .child(glyph_icon(code, 13.))
-                        .child(div().truncate().child(label))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.ui.settings_tab != tab {
-                                let prev = this.ui.settings_tab.index();
-                                this.ui.settings_tab = tab;
-                                this.ui.animate_segmented(
-                                    gpui::ElementId::Name("settings-tabs".into()),
-                                    prev,
-                                    tab.index(),
-                                    this.animate,
-                                );
-                                this.ui.trigger_page_motion(this.animate);
-                                cx.notify();
-                            }
-                        }))
-                }),
+        let tabs = SettingsTab::ALL
+            .into_iter()
+            .filter(|(tab, _, _)| cfg!(windows) || *tab != SettingsTab::Windows);
+        let tab_bar = segmented_track(tabs.clone().count(), tab_pos).children(
+            tabs.enumerate().map(|(i, (tab, label, code))| {
+                let selected = active_tab == tab;
+                div()
+                    .id(("settings-tab", i))
+                    .relative()
+                    .cursor_pointer()
+                    .flex_1()
+                    .h(px(32.))
+                    .px(px(8.))
+                    .rounded(px(radius::CONTROL))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .text_size(px(13.))
+                    .font_weight(if selected {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(hex(if selected {
+                        pal.accent_text
+                    } else {
+                        pal.text_secondary
+                    }))
+                    .when(!selected, |el| {
+                        el.hover(move |s| s.text_color(hex(pal.text)))
+                    })
+                    .child(glyph_icon(code, 13.))
+                    .child(div().truncate().child(label))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.ui.settings_tab != tab {
+                            let prev = this.ui.settings_tab.index();
+                            this.ui.settings_tab = tab;
+                            this.ui.animate_segmented(
+                                gpui::ElementId::Name("settings-tabs".into()),
+                                prev,
+                                tab.index(),
+                                this.animate,
+                            );
+                            this.ui.trigger_page_motion(this.animate);
+                            cx.notify();
+                        }
+                    }))
+            }),
         );
 
         let tab_body = match active_tab {

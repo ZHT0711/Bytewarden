@@ -437,26 +437,42 @@ impl Request {
         pin: &str,
         require_mp_on_restart: bool,
     ) -> Result<(), Error> {
-        let account = argument(account)?;
-        let password = argument(password)?;
-        let pin = argument(pin)?;
-        read::<bool>(unsafe {
-            super::pin::bw_pin_enable(
-                ptr(&account),
-                ptr(&password),
-                ptr(&pin),
-                u8::from(require_mp_on_restart),
-                self.0,
-            )
-        })
-        .map(|_| ())
+        #[cfg(windows)]
+        {
+            let account = argument(account)?;
+            let password = argument(password)?;
+            let pin = argument(pin)?;
+            read::<bool>(unsafe {
+                super::pin::bw_pin_enable(
+                    ptr(&account),
+                    ptr(&password),
+                    ptr(&pin),
+                    u8::from(require_mp_on_restart),
+                    self.0,
+                )
+            })
+            .map(|_| ())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (self, account, password, pin, require_mp_on_restart);
+            Err(Error::from_code("pinUnavailable"))
+        }
     }
 
     pub fn unlock_pin(self, account: &str, pin: &str) -> Result<(), Error> {
-        let account = argument(account)?;
-        let pin = argument(pin)?;
-        read::<bool>(unsafe { super::pin::bw_pin_unlock(ptr(&account), ptr(&pin), self.0) })
-            .map(|_| ())
+        #[cfg(windows)]
+        {
+            let account = argument(account)?;
+            let pin = argument(pin)?;
+            read::<bool>(unsafe { super::pin::bw_pin_unlock(ptr(&account), ptr(&pin), self.0) })
+                .map(|_| ())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (self, account, pin);
+            Err(Error::from_code("pinUnavailable"))
+        }
     }
 
     pub fn sync(self) -> Result<Overview, Error> {
@@ -1019,8 +1035,16 @@ pub fn disable_hello(account: &str) -> Result<(), Error> {
 }
 
 pub fn disable_pin(account: &str) -> Result<(), Error> {
-    let account = argument(account)?;
-    read::<bool>(unsafe { super::pin::bw_pin_disable(ptr(&account)) }).map(|_| ())
+    #[cfg(windows)]
+    {
+        let account = argument(account)?;
+        read::<bool>(unsafe { super::pin::bw_pin_disable(ptr(&account)) }).map(|_| ())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = account;
+        Err(Error::from_code("pinUnavailable"))
+    }
 }
 
 pub fn overview() -> Result<Overview, Error> {

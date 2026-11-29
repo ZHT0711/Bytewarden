@@ -417,7 +417,7 @@ impl VaultPreview {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 let cleared = view
-                    .update(app, |this, _| this.clipboard.clear())
+                    .update(app, |this, cx| this.clipboard.clear_in(cx))
                     .unwrap_or(true);
                 if !should_retry_clipboard_clear(cleared, Instant::now(), deadline) {
                     break;
@@ -1356,7 +1356,7 @@ impl VaultPreview {
         label: &str,
         cx: &mut Context<Self>,
     ) {
-        if !self.clipboard.copy(&text) {
+        if !self.clipboard.copy_in(&text, cx) {
             self.client.notice = "无法使用安全剪贴板。".into();
             self.ui.toast.show(
                 ui::toast::ToastKind::Error,
@@ -1382,7 +1382,7 @@ impl VaultPreview {
     }
 
     fn clear_clipboard(&mut self, cx: &mut Context<Self>) {
-        if !self.clipboard.clear() {
+        if !self.clipboard.clear_in(cx) {
             self.schedule_clipboard_clear(std::time::Duration::ZERO, cx);
         } else {
             self.clipboard_generation = self.clipboard_generation.wrapping_add(1);
@@ -1397,8 +1397,8 @@ impl VaultPreview {
             clock.timer(delay).await;
             let mut attempts = 0;
             while view
-                .update(app, |this, _| {
-                    this.clipboard_generation == generation && !this.clipboard.clear()
+                .update(app, |this, cx| {
+                    this.clipboard_generation == generation && !this.clipboard.clear_in(cx)
                 })
                 .unwrap_or(false)
             {
@@ -2179,6 +2179,17 @@ fn main() {
     let single_instance = std::rc::Rc::new(std::cell::RefCell::new(Some(single_instance)));
 
     Application::new().run(move |cx: &mut App| {
+        #[cfg(not(windows))]
+        if let Err(error) =
+            cx.text_system()
+                .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
+                    "../assets/fonts/FontAwesome6Free-Solid.ttf"
+                ))])
+        {
+            eprintln!("Could not load Bytewarden icons: {error}");
+            cx.quit();
+            return;
+        }
         bind_shortcuts(cx);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {

@@ -24,7 +24,8 @@ use bw_sdk_core::{
     Client, ClientBuilder,
 };
 #[cfg(windows)]
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde::Serialize;
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 

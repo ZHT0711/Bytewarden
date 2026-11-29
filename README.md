@@ -26,6 +26,8 @@
 
 <br>
 
+macOS 和 Linux 安装包由 GPUI 工作流构建，下载方式见 [GPUI 桌面预览](apps/Bytewarden.Gpui/README.md#macos-和-linux-桌面预览)。
+
 ## 架构概览
 
 - `crates/bytewarden-core`：安全与业务核心，通过 C ABI 供 WinUI 调用。

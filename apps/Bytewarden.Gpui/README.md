@@ -4,6 +4,15 @@
 
 **尚未达到 WinUI 功能完整度，不建议用于主要保险库。** 该版本已静态链接现有 Rust 核心，支持主密码登录、同步、加密缓存、离线解锁和真实保险库读取，不再使用内置演示条目。GPUI 数据目录独立，不覆盖或迁移 WinUI 安装和账户。已接入与已验证的区别见 [迁移验收矩阵](../../docs/GPUI-MIGRATION.md)。
 
+## macOS 和 Linux 桌面预览
+
+[GPUI desktop packages](https://github.com/ZHT0711/Bytewarden/actions/workflows/gpui-desktop.yml) 为 macOS 和 Linux 各构建两种架构（x86_64、ARM64）。从成功运行的 Artifacts 下载对应平台和架构的包。
+
+- macOS 13 及以上使用 `.zip` 中的 `Bytewarden.app`。预览包使用临时签名，尚无 Developer ID 签名与 Apple 公证。
+- Ubuntu 24.04 和兼容的 Linux 发行版可安装 `.deb`，也可直接运行 `.tar.gz` 中的 `bytewarden`。图形界面支持 Wayland 和 X11，需要 Vulkan 驱动。中文显示依赖系统具备中文字体。
+
+两种平台均复用 GPUI 界面和 Rust 保险库核心，支持在线登录、同步、本次进程内的锁定和主密码解锁。跨重启离线缓存、Windows Hello、PIN、原生通行密钥提供程序、Firefox 桌面联动和托盘自启仍由 Windows 版提供。
+
 ## 在 Windows x64 运行
 
 安装 Rust stable（MSVC x64）、MSVC x64 工具和 Windows SDK，从仓库根目录执行：

@@ -8,6 +8,8 @@ binary="$root/apps/Bytewarden.Gpui/target/release/bytewarden-gpui-preview"
 icon="$root/apps/Bytewarden.Extension/icons/icon-128.png"
 version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$root/apps/Bytewarden.Gpui/Cargo.toml")
 output="$root/dist/gpui"
+font_license="$root/apps/Bytewarden.Gpui/assets/fonts/LICENSE-Font-Awesome.txt"
+xattr_licenses=("$root/vendor/xattr-0.2.3/LICENSE-APACHE" "$root/vendor/xattr-0.2.3/LICENSE-MIT")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$output"
@@ -19,7 +21,7 @@ case "$platform" in
     package="$work/$name"
     mkdir -p "$package"
     install -m 755 "$binary" "$package/bytewarden"
-    install -m 644 "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$package/"
+    install -m 644 "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$font_license" "${xattr_licenses[@]}" "$package/"
     ldd "$package/bytewarden" | tee "$work/libraries"
     if grep -q 'not found' "$work/libraries"; then
       exit 1
@@ -34,7 +36,7 @@ case "$platform" in
     install -m 755 "$binary" "$deb/usr/bin/bytewarden"
     install -m 644 "$icon" "$deb/usr/share/icons/hicolor/128x128/apps/$app_id.png"
     install -m 644 "$root/LICENSE" "$deb/usr/share/doc/bytewarden-gpui/copyright"
-    install -m 644 "$root/THIRD_PARTY_NOTICES.md" "$deb/usr/share/doc/bytewarden-gpui/"
+    install -m 644 "$root/THIRD_PARTY_NOTICES.md" "$font_license" "${xattr_licenses[@]}" "$deb/usr/share/doc/bytewarden-gpui/"
     cat > "$deb/usr/share/applications/$app_id.desktop" <<EOF
 [Desktop Entry]
 Type=Application
@@ -51,6 +53,7 @@ Version: $version
 Architecture: $deb_arch
 Maintainer: Bytewarden contributors <189448288+ZHT0711@users.noreply.github.com>
 Depends: libc6 (>= 2.39), libfontconfig1, libfreetype6, libgcc-s1, libvulkan1, libwayland-client0, libxcb1, libxkbcommon0, libxkbcommon-x11-0
+Recommends: fonts-dejavu-core, fonts-noto-cjk, mesa-vulkan-drivers
 Section: utils
 Priority: optional
 Description: Bytewarden GPUI desktop preview
@@ -64,13 +67,13 @@ EOF
     bundle="$work/Bytewarden.app"
     mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
     install -m 755 "$binary" "$bundle/Contents/MacOS/bytewarden"
-    install -m 644 "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$bundle/Contents/Resources/"
+    install -m 644 "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$font_license" "${xattr_licenses[@]}" "$bundle/Contents/Resources/"
     mkdir -p "$work/Bytewarden.iconset"
-    cp "$icon" "$work/Bytewarden.iconset/icon_128x128.png"
-    sips -z 64 64 "$icon" --out "$work/Bytewarden.iconset/icon_32x32@2x.png" >/dev/null
-    sips -z 32 32 "$icon" --out "$work/Bytewarden.iconset/icon_32x32.png" >/dev/null
-    cp "$work/Bytewarden.iconset/icon_32x32.png" "$work/Bytewarden.iconset/icon_16x16@2x.png"
-    sips -z 16 16 "$icon" --out "$work/Bytewarden.iconset/icon_16x16.png" >/dev/null
+    for size in 16 32 128 256 512; do
+      sips -z "$size" "$size" "$icon" --out "$work/Bytewarden.iconset/icon_${size}x${size}.png" >/dev/null
+      retina=$((size * 2))
+      sips -z "$retina" "$retina" "$icon" --out "$work/Bytewarden.iconset/icon_${size}x${size}@2x.png" >/dev/null
+    done
     iconutil -c icns "$work/Bytewarden.iconset" -o "$bundle/Contents/Resources/Bytewarden.icns"
     cat > "$bundle/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

@@ -223,15 +223,57 @@ mod native {
 #[cfg(windows)]
 pub use native::Clipboard;
 
+#[cfg(windows)]
+impl Clipboard {
+    pub fn copy_in(&mut self, text: &str, _: &gpui::App) -> bool {
+        self.copy(text)
+    }
+
+    pub fn clear_in(&mut self, _: &gpui::App) -> bool {
+        self.clear()
+    }
+}
+
 #[cfg(not(windows))]
 #[derive(Default)]
-pub struct Clipboard;
+pub struct Clipboard {
+    marker: Option<String>,
+}
+
 #[cfg(not(windows))]
 impl Clipboard {
-    pub fn copy(&mut self, _: &str) -> bool {
-        false
+    pub fn copy_in(&mut self, text: &str, cx: &gpui::App) -> bool {
+        if cx.compositor_name() == "Wayland" && cx.active_window().is_none() {
+            return false;
+        }
+        let marker = uuid::Uuid::new_v4().to_string();
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string_with_metadata(
+            text.to_owned(),
+            marker.clone(),
+        ));
+        self.marker = Some(marker);
+        true
     }
-    pub fn clear(&mut self) -> bool {
+
+    pub fn clear_in(&mut self, cx: &gpui::App) -> bool {
+        let Some(marker) = &self.marker else {
+            return true;
+        };
+        if cx.compositor_name() == "Wayland" && cx.active_window().is_none() {
+            // Wayland requires a focused window to replace the selection.
+            return false;
+        }
+        let owns_selection = || {
+            cx.read_from_clipboard()
+                .is_some_and(|item| item.metadata() == Some(marker))
+        };
+        if owns_selection() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+            if owns_selection() {
+                return false;
+            }
+        }
+        self.marker = None;
         true
     }
 }

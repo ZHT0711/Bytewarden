@@ -7,3 +7,12 @@ This application links the Bitwarden `sdk-internal` Rust crates and their transi
 ## EFF long passphrase word list
 
 The SDK's passphrase generator uses the EFF long word list. The list is authored and maintained by the Electronic Frontier Foundation and is available from [EFF Dice-Generated Passphrases](https://www.eff.org/dice). This application consumes the list through the SDK and does not maintain a separate copy.
+
+
+## Font Awesome Free
+
+The macOS and Linux GPUI packages embed the unmodified Solid font from Font Awesome Free 6.7.2 by Fonticons, Inc. It is distributed under the SIL Open Font License 1.1. The license accompanies the packages and is available in [LICENSE-Font-Awesome.txt](apps/Bytewarden.Gpui/assets/fonts/LICENSE-Font-Awesome.txt).
+
+## xattr
+
+The vendored [xattr 0.2.3](https://crates.io/crates/xattr/0.2.3) preserves the upstream MIT or Apache-2.0 license. The local change uses the native ENODATA code for absent extended attributes on Linux and Android.

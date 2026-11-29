@@ -50,9 +50,22 @@ pub mod size {
 }
 
 pub mod family {
+    #[cfg(windows)]
     pub const UI: &str = "Segoe UI Variable Text";
+    #[cfg(target_os = "macos")]
+    pub const UI: &str = ".AppleSystemUIFont";
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub const UI: &str = "DejaVu Sans";
+    #[cfg(windows)]
     pub const MONO: &str = "Cascadia Mono";
+    #[cfg(target_os = "macos")]
+    pub const MONO: &str = "Menlo";
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub const MONO: &str = "DejaVu Sans Mono";
+    #[cfg(windows)]
     pub const ICONS: &str = "Segoe Fluent Icons";
+    #[cfg(not(windows))]
+    pub const ICONS: &str = "Font Awesome 6 Free";
 }
 
 /// Segoe Fluent Icons glyphs used across Bytewarden GPUI.
@@ -111,6 +124,72 @@ pub mod glyph {
     pub const DICE: &str = "\u{e895}";
     pub const PASSKEY: &str = "\u{e928}";
     pub const BUILDING: &str = "\u{e731}";
+}
+
+#[cfg(not(windows))]
+pub fn portable_icon(code: &str) -> &str {
+    match code {
+        "\u{e700}" => "\u{f0c9}",
+        "\u{e72b}" => "\u{f060}",
+        "\u{e711}" => "\u{f00d}",
+        "\u{e921}" => "\u{f068}",
+        "\u{e922}" => "\u{f0c8}",
+        "\u{e923}" => "\u{f2d2}",
+        "\u{e8bb}" => "\u{f00d}",
+        "\u{e721}" => "\u{f002}",
+        "\u{e710}" => "\u{2b}",
+        "\u{e70f}" => "\u{f304}",
+        "\u{e74d}" => "\u{f1f8}",
+        "\u{e895}" => "\u{f2f1}",
+        "\u{e72e}" => "\u{f023}",
+        "\u{e785}" => "\u{f09c}",
+        "\u{ea18}" => "\u{f3ed}",
+        "\u{e73e}" => "\u{f00c}",
+        "\u{e73a}" => "\u{f14a}",
+        "\u{e8c8}" => "\u{f0c5}",
+        "\u{e7b3}" => "\u{f06e}",
+        "\u{ed1a}" => "\u{f070}",
+        "\u{e8a7}" => "\u{f35d}",
+        "\u{e734}" => "\u{f005}",
+        "\u{e735}" => "\u{f005}",
+        "\u{e8b7}" => "\u{f07b}",
+        "\u{e838}" => "\u{f07c}",
+        "\u{e76c}" => "\u{f054}",
+        "\u{e70d}" => "\u{f078}",
+        "\u{e8cb}" => "\u{f0dc}",
+        "\u{e712}" => "\u{f141}",
+        "\u{e724}" => "\u{f1d8}",
+        "\u{e8d7}" => "\u{f084}",
+        "\u{e713}" => "\u{f013}",
+        "\u{e946}" => "\u{f05a}",
+        "\u{e7ba}" => "\u{f071}",
+        "\u{ea39}" => "\u{f057}",
+        "\u{e7b8}" => "\u{f187}",
+        "\u{e777}" => "\u{f2ea}",
+        "\u{e80f}" => "\u{f015}",
+        "\u{e77b}" => "\u{f007}",
+        "\u{e774}" => "\u{f0ac}",
+        "\u{e723}" => "\u{f0c6}",
+        "\u{e898}" => "\u{f093}",
+        "\u{e896}" => "\u{f019}",
+        "\u{e823}" => "\u{f017}",
+        "\u{e81c}" => "\u{f1da}",
+        "\u{e753}" => "\u{f0c2}",
+        "\u{e765}" => "\u{f11c}",
+        "\u{e790}" => "\u{f53f}",
+        "\u{e8b5}" => "\u{f56e}",
+        "\u{e928}" => "\u{f577}",
+        "\u{e731}" => "\u{f1ad}",
+        "\u{e7f4}" => "\u{f390}",
+        "\u{e8a5}" => "\u{f15c}",
+        "\u{e8c7}" => "\u{f09d}",
+        "\u{e8d4}" => "\u{f2bb}",
+        "\u{e756}" => "\u{f084}",
+        "\u{e825}" => "\u{f19c}",
+        "\u{e804}" => "\u{f2c2}",
+        "\u{e909}" => "\u{f5ab}",
+        _ => code,
+    }
 }
 
 /// Deterministic vibrant hues for monogram avatars and item badges.

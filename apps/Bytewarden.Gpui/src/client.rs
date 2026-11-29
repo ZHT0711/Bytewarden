@@ -499,7 +499,7 @@ impl VaultPreview {
                 if let Some(result) = fixture {
                     return result;
                 }
-                let root = profile_directory().map_err(|_| "找不到 Windows 用户数据目录。")?;
+                let root = profile_directory().map_err(|_| "找不到用户数据目录。")?;
                 fs::create_dir_all(&root).map_err(|_| "无法创建 GPUI 配置目录。")?;
                 desktop::configure_cache(&root)
                     .map_err(|_| "无法打开 GPUI 保险库缓存，可能已有另一个 GPUI 实例正在运行。")?;
