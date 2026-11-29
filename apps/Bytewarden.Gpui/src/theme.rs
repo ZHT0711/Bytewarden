@@ -1,4 +1,4 @@
-//! Application-wide Fluent 2 semantic palette and Windows 11 Mica backdrop.
+//! Application-wide Fluent 2 semantic palette and Windows 11 window chrome.
 //! GPUI renders this single-window application on its UI thread, including child
 //! inputs and tooltips. Thread-local values keep shared controls independent of
 //! the vault entity, without locks, timers, or per-row allocations.
@@ -52,7 +52,6 @@ impl Accents {
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub dark: bool,
-    pub mica: bool,
     pub shell: u32,
     pub layer: u32,
     pub card: u32,
@@ -77,7 +76,7 @@ pub struct Palette {
 }
 
 impl Palette {
-    fn for_mode(dark: bool, mica: bool, accents: Accents) -> Self {
+    fn for_mode(dark: bool, accents: Accents) -> Self {
         let (shell, layer, card, selected) = if dark {
             (SHELL, 0x252527, 0x2c2c2f, 0x3c3c42)
         } else {
@@ -94,7 +93,6 @@ impl Palette {
         if dark {
             Self {
                 dark: true,
-                mica,
                 shell,
                 layer,
                 card,
@@ -120,7 +118,6 @@ impl Palette {
         } else {
             Self {
                 dark: false,
-                mica,
                 shell,
                 layer,
                 card,
@@ -146,25 +143,16 @@ impl Palette {
         }
     }
 
-    /// Shell backdrop fill: softly translucent when Windows 11 Mica is active,
-    /// opaque Fluent shell otherwise.
+    /// Opaque Fluent shell fill. Keeping the DirectComposition root surface opaque
+    /// prevents DWM backdrop dropouts on `WS_EX_NOREDIRECTIONBITMAP` swapchains from
+    /// ever bleeding black during high-rate UI transitions.
     pub fn shell_bg(self) -> Hsla {
-        let base: Hsla = gpui::rgb(self.shell).into();
-        if self.mica {
-            base.opacity(if self.dark { 0.62 } else { 0.72 })
-        } else {
-            base
-        }
+        gpui::rgb(self.shell).into()
     }
 
-    /// Layer backdrop fill (content canvas).
+    /// Opaque Fluent content-canvas layer fill.
     pub fn layer_bg(self) -> Hsla {
-        let base: Hsla = gpui::rgb(self.layer).into();
-        if self.mica {
-            base.opacity(if self.dark { 0.88 } else { 0.92 })
-        } else {
-            base
-        }
+        gpui::rgb(self.layer).into()
     }
 
     /// Soft tinted surface from any semantic color (badges, selected pills, InfoBars).
@@ -389,7 +377,6 @@ impl Theme {
 
 thread_local! {
     static DARK: Cell<bool> = const { Cell::new(true) };
-    static MICA: Cell<bool> = const { Cell::new(false) };
     static ACCENTS: Cell<Accents> = const { Cell::new(Accents::FALLBACK) };
 }
 
@@ -399,12 +386,12 @@ pub fn apply(theme: Theme, window: &Window) {
     #[cfg(windows)]
     {
         ACCENTS.set(windows::accents(window.appearance()));
-        MICA.set(update_window_chrome(window, dark));
+        update_window_chrome(window, dark);
     }
 }
 
 pub fn palette() -> Palette {
-    Palette::for_mode(DARK.get(), MICA.get(), ACCENTS.get())
+    Palette::for_mode(DARK.get(), ACCENTS.get())
 }
 
 pub fn is_dark() -> bool {
@@ -412,31 +399,20 @@ pub fn is_dark() -> bool {
 }
 
 #[cfg(windows)]
-fn update_window_chrome(window: &Window, dark: bool) -> bool {
+fn update_window_chrome(window: &Window, dark: bool) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     thread_local! {
-        static CHROME: Cell<Option<(isize, bool, bool)>> = const { Cell::new(None) };
+        static CHROME: Cell<Option<(isize, bool)>> = const { Cell::new(None) };
     }
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return false;
+        return;
     };
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return false;
+        return;
     };
     let hwnd = handle.hwnd.get();
-    if let Some((cached_hwnd, cached_dark, cached_mica)) = CHROME.get()
-        && cached_hwnd == hwnd
-        && cached_dark == dark
-    {
-        return cached_mica;
-    }
-
-    #[repr(C)]
-    struct Margins {
-        left: i32,
-        right: i32,
-        top: i32,
-        bottom: i32,
+    if CHROME.get() == Some((hwnd, dark)) {
+        return;
     }
 
     #[link(name = "dwmapi")]
@@ -447,35 +423,18 @@ fn update_window_chrome(window: &Window, dark: bool) -> bool {
             value: *const std::ffi::c_void,
             size: u32,
         ) -> i32;
-        fn DwmExtendFrameIntoClientArea(
-            hwnd: *mut std::ffi::c_void,
-            margins: *const Margins,
-        ) -> i32;
     }
 
     let hwnd_ptr = hwnd as *mut std::ffi::c_void;
     let enabled = i32::from(dark);
-    // DWMWA_USE_IMMERSIVE_DARK_MODE (20) sets dark titlebar/Mica tinting.
-    // DWMWA_WINDOW_CORNER_PREFERENCE (33) = DWMWCP_ROUND (2) ensures Windows 11 rounded corners.
-    // DWMWA_SYSTEMBACKDROP_TYPE (38) = DWMSBT_MAINWINDOW (2) enables native Windows 11 Mica.
-    let corner_round = 2i32;
-    let backdrop_mica = 2i32;
-    let margins = Margins {
-        left: -1,
-        right: -1,
-        top: -1,
-        bottom: -1,
-    };
-    let mica = unsafe {
+    // DWMWA_USE_IMMERSIVE_DARK_MODE (20) sets dark/light window border tinting.
+    // Do not combine DwmExtendFrameIntoClientArea(-1) / translucent Mica with GPUI's
+    // WS_EX_NOREDIRECTIONBITMAP + WCA_ACCENT_POLICY=ACCENT_DISABLED window, which can
+    // intermittently drop the DWM backdrop and flash black during flip-model Present(0) bursts.
+    unsafe {
         DwmSetWindowAttribute(hwnd_ptr, 20, (&enabled as *const i32).cast(), 4);
-        DwmSetWindowAttribute(hwnd_ptr, 33, (&corner_round as *const i32).cast(), 4);
-        let extend_ok = DwmExtendFrameIntoClientArea(hwnd_ptr, &margins) >= 0;
-        let backdrop_ok =
-            DwmSetWindowAttribute(hwnd_ptr, 38, (&backdrop_mica as *const i32).cast(), 4) >= 0;
-        extend_ok && backdrop_ok
-    };
-    CHROME.set(Some((hwnd, dark, mica)));
-    mica
+    }
+    CHROME.set(Some((hwnd, dark)));
 }
 
 fn resolve(value: u32, dark: bool, accents: Accents) -> u32 {
@@ -561,7 +520,7 @@ mod tests {
                     contrast(resolve(background, dark, pink), resolve(ACCENT, dark, pink)) >= 4.5
                 );
             }
-            let pal = Palette::for_mode(dark, false, pink);
+            let pal = Palette::for_mode(dark, pink);
             assert!(contrast(pal.accent_fill, pal.on_accent) >= 4.5);
         }
     }
@@ -623,7 +582,7 @@ mod tests {
                     );
                 }
             }
-            let pal = Palette::for_mode(dark, false, Accents::FALLBACK);
+            let pal = Palette::for_mode(dark, Accents::FALLBACK);
             for bg in [pal.shell, pal.layer, pal.card, pal.selected] {
                 for fg in [
                     pal.text,
@@ -672,7 +631,7 @@ mod tests {
         ];
         for accents in vivid_cases {
             for dark in [false, true] {
-                let pal = Palette::for_mode(dark, false, accents);
+                let pal = Palette::for_mode(dark, accents);
                 let (_, raw_s, _) = rgb_to_hsl(accents.fill(dark));
                 let (_, soft_s, _) = rgb_to_hsl(pal.accent_fill);
                 assert!(

@@ -19,7 +19,7 @@ use smallvec::SmallVec;
 use windows::{
     Win32::{
         Foundation::*,
-        Graphics::Gdi::*,
+        Graphics::{Dwm::*, Gdi::*},
         System::{Com::*, LibraryLoader::*, Ole::*, SystemServices::*},
         UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
@@ -68,6 +68,7 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) system_settings: RefCell<WindowsSystemSettings>,
     pub(crate) handle: AnyWindowHandle,
     pub(crate) hide_title_bar: bool,
+    pub(crate) full_client_area: bool,
     pub(crate) is_movable: bool,
     pub(crate) executor: ForegroundExecutor,
     pub(crate) windows_version: WindowsVersion,
@@ -225,6 +226,7 @@ impl WindowsWindowInner {
             state,
             handle: context.handle,
             hide_title_bar: context.hide_title_bar,
+            full_client_area: context.full_client_area,
             is_movable: context.is_movable,
             executor: context.executor.clone(),
             windows_version: context.windows_version,
@@ -344,6 +346,7 @@ struct WindowCreateContext {
     inner: Option<Result<Rc<WindowsWindowInner>>>,
     handle: AnyWindowHandle,
     hide_title_bar: bool,
+    full_client_area: bool,
     display: WindowsDisplay,
     is_movable: bool,
     min_size: Option<Size<Pixels>>,
@@ -383,6 +386,9 @@ impl WindowsWindow {
             .as_ref()
             .map(|titlebar| titlebar.appears_transparent)
             .unwrap_or(true);
+        let full_client_area = hide_title_bar
+            && params.kind == WindowKind::Normal
+            && matches!(windows_version, WindowsVersion::Win11);
         let window_name = HSTRING::from(
             params
                 .titlebar
@@ -423,6 +429,7 @@ impl WindowsWindow {
             inner: None,
             handle,
             hide_title_bar,
+            full_client_area,
             display,
             is_movable: params.is_movable,
             min_size: params.window_min_size,
@@ -461,7 +468,26 @@ impl WindowsWindow {
 
         register_drag_drop(&this)?;
         configure_dwm_dark_mode(hwnd, appearance);
-        this.state.borrow_mut().border_offset.update(hwnd)?;
+        if full_client_area {
+            unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &DWMWCP_ROUND as *const _ as _,
+                    std::mem::size_of_val(&DWMWCP_ROUND) as u32,
+                )
+                .log_err();
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR,
+                    &DWMWA_COLOR_NONE as *const _ as _,
+                    std::mem::size_of_val(&DWMWA_COLOR_NONE) as u32,
+                )
+                .log_err();
+            }
+        } else {
+            this.state.borrow_mut().border_offset.update(hwnd)?;
+        }
         let placement = retrieve_window_placement(
             hwnd,
             display,

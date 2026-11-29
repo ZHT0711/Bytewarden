@@ -64,6 +64,12 @@ impl WindowsWindowInner {
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
             WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
+            // Resize edges overlap the client, so keep their presses out of GPUI input dispatch.
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK
+                if self.full_client_area && matches!(wparam.0 as u32, HTLEFT..=HTBOTTOMRIGHT) =>
+            {
+                None
+            }
             // Treat double click as a second single click, since we track the double clicks ourselves.
             // If you don't interact with any elements, this will fall through to the windows default
             // behavior of toggling whether the window is maximized.
@@ -716,6 +722,10 @@ impl WindowsWindowInner {
         }
 
         let is_maximized = self.state.borrow().is_maximized();
+        // Let GPUI paint up to the system-rounded edge in restored windows.
+        if self.full_client_area && !is_maximized {
+            return Some(0);
+        }
         let insets = get_client_area_insets(handle, is_maximized, self.windows_version);
         // wparam is TRUE so lparam points to an NCCALCSIZE_PARAMS structure
         let mut params = lparam.0 as *mut NCCALCSIZE_PARAMS;
@@ -792,7 +802,10 @@ impl WindowsWindowInner {
         let is_maximized = lock.is_maximized();
         let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
         lock.scale_factor = new_scale_factor;
-        lock.border_offset.update(handle).log_err();
+        // The offset is used for restored placement, even when currently maximized.
+        if !self.full_client_area {
+            lock.border_offset.update(handle).log_err();
+        }
         drop(lock);
 
         let rect = unsafe { &*(lparam.0 as *const RECT) };
@@ -869,7 +882,18 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        if !self.is_movable || self.state.borrow().is_fullscreen() {
+        if self.state.borrow().is_fullscreen() {
+            return None;
+        }
+
+        // DefWindowProc cannot find resize edges when the restored frame is all client area.
+        if self.full_client_area
+            && !self.state.borrow().is_maximized()
+            && let Some(hit) = client_resize_hit(handle, lparam)
+        {
+            return Some(hit as _);
+        }
+        if !self.is_movable {
             return None;
         }
 
@@ -907,6 +931,9 @@ impl WindowsWindowInner {
         if !self.hide_title_bar {
             // If the OS draws the title bar, we don't need to handle hit test messages.
             return None;
+        }
+        if self.full_client_area {
+            return Some(HTCLIENT as _);
         }
 
         // default handler for resize areas
@@ -1136,7 +1163,9 @@ impl WindowsWindowInner {
             let mut lock = self.state.borrow_mut();
             let display = lock.display;
             lock.click_state.system_update(wparam.0);
-            lock.border_offset.update(handle).log_err();
+            if !self.full_client_area {
+                lock.border_offset.update(handle).log_err();
+            }
             // system settings may emit a window message which wants to take the refcell lock, so drop it
             drop(lock);
             self.system_settings.borrow_mut().update(display, wparam.0);
@@ -1569,6 +1598,47 @@ fn get_frame_thickness(dpi: u32) -> i32 {
     let resize_frame_thickness = unsafe { GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) };
     let padding_thickness = unsafe { GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) };
     resize_frame_thickness + padding_thickness
+}
+
+fn client_resize_hit(handle: HWND, lparam: LPARAM) -> Option<u32> {
+    let style = unsafe { GetWindowLongW(handle, GWL_STYLE) } as u32;
+    if style & WS_THICKFRAME.0 == 0 {
+        return None;
+    }
+
+    let point = POINT {
+        x: lparam.signed_loword().into(),
+        y: lparam.signed_hiword().into(),
+    };
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(handle, &mut rect) }.ok()?;
+    if !unsafe { PtInRect(&rect, point) }.as_bool() {
+        return None;
+    }
+
+    let thickness = get_frame_thickness(unsafe { GetDpiForWindow(handle) });
+    let horizontal = if point.x < rect.left + thickness {
+        HTLEFT
+    } else if point.x >= rect.right - thickness {
+        HTRIGHT
+    } else {
+        HTCLIENT
+    };
+    let vertical = if point.y < rect.top + thickness {
+        HTTOP
+    } else if point.y >= rect.bottom - thickness {
+        HTBOTTOM
+    } else {
+        HTCLIENT
+    };
+    match (horizontal, vertical) {
+        (HTLEFT, HTTOP) => Some(HTTOPLEFT),
+        (HTRIGHT, HTTOP) => Some(HTTOPRIGHT),
+        (HTLEFT, HTBOTTOM) => Some(HTBOTTOMLEFT),
+        (HTRIGHT, HTBOTTOM) => Some(HTBOTTOMRIGHT),
+        (HTCLIENT, HTCLIENT) => None,
+        (HTCLIENT, edge) | (edge, _) => Some(edge),
+    }
 }
 
 fn notify_frame_changed(handle: HWND) {
