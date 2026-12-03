@@ -3385,17 +3385,15 @@ mod unix_pipe {
     use impl_drop_stop;
 
     fn spawn_desktop_app() {
-        if let Ok(cur) = std::env::current_exe() {
-            if let Some(dir) = cur.parent() {
-                for candidate in [dir.join("bytewarden-gpui-preview"), dir.join("bytewarden")] {
-                    if candidate.is_file() {
-                        let _ = std::process::Command::new(candidate).spawn();
-                        return;
-                    }
+        if let Ok(cur) = std::env::current_exe()
+            && let Some(dir) = cur.parent()
+        {
+            for candidate in [dir.join("bytewarden-gpui-preview"), dir.join("bytewarden")] {
+                if candidate.is_file() {
+                    let _ = std::process::Command::new(candidate).spawn();
+                    return;
                 }
             }
-            // If `bytewarden-native-host` is a hardlink/copy of the GPUI binary itself,
-            // invoking it via `exec_arg0` or spawning `bytewarden-gpui-preview` from PATH works cleanly!
         }
         let _ = std::process::Command::new("bytewarden-gpui-preview").spawn();
     }

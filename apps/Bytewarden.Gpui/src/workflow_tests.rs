@@ -47,23 +47,23 @@ fn titlebar_hit_test_uses_platform_controls_at_requested_coordinates_after_repai
             });
             cx.run_until_parked();
         }
+        // Windows draws caption buttons at the right edge. On other platforms
+        // that space belongs to the account button, which must not start a drag.
+        let titlebar_points: &[(f32, Option<WindowControlArea>)] = if cfg!(windows) {
+            &[
+                (40., Some(WindowControlArea::Drag)),
+                (1260. - 115., Some(WindowControlArea::Min)),
+                (1260. - 69., Some(WindowControlArea::Max)),
+                (1260. - 23., Some(WindowControlArea::Close)),
+            ]
+        } else {
+            &[(40., Some(WindowControlArea::Drag)), (1260. - 23., None)]
+        };
         for round in 0..3 {
-            for (x, expected) in [
-                (40., WindowControlArea::Drag),
-                (1260. - 115., WindowControlArea::Min),
-                (1260. - 69., WindowControlArea::Max),
-                (1260. - 23., WindowControlArea::Close),
-            ] {
-                // Windows draws client-side caption buttons. Other platforms
-                // leave this area draggable and use their system window controls.
-                let expected = if cfg!(windows) {
-                    expected
-                } else {
-                    WindowControlArea::Drag
-                };
+            for &(x, expected) in titlebar_points {
                 assert_eq!(
                     cx.window_control_area_at(gpui::point(px(x), px(20.))),
-                    Some(expected),
+                    expected,
                     "requested area at {x}, repaint {round}, unlocked {unlocked}"
                 );
             }

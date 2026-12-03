@@ -41,7 +41,7 @@ use gpui::{
     UniformListScrollHandle, Window, WindowOptions, actions, div, prelude::*, px, size,
     uniform_list,
 };
-#[cfg(test)]
+#[cfg(all(test, windows))]
 use gpui::{Bounds, WindowBounds};
 use motion::{CONTENT_TIME, RAIL, Sidebar, Tween};
 use vault_list::{Filter, Sort};
