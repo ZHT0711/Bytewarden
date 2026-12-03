@@ -431,7 +431,8 @@ function handleRuntimeMessage(msg, sender) {
   }
   const privileged = !sender.tab && sender.url === browser.runtime.getURL("popup.html");
   const sourceUrl = sender.url || "";
-  if (!privileged && !webOrigin(sourceUrl)) {
+  if (!privileged && (!webOrigin(sourceUrl) || sender.origin === "null" ||
+      (sender.origin && sender.origin !== webOrigin(sourceUrl)))) {
     return Promise.resolve({ ok: false, error: "untrustedOrigin" });
   }
 

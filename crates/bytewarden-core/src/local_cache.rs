@@ -21,7 +21,9 @@ use windows::{
         },
     },
 };
-use zeroize::{Zeroize, Zeroizing};
+#[cfg(windows)]
+use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 const MAX_STATE_BYTES: u64 = 512 * 1024 * 1024;
 const CACHE_DIRECTORY: &str = "vault-cache";

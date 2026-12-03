@@ -124,25 +124,30 @@ test('late fill, popup reads and save responses are discarded after switching ac
   }
 });
 
-function contentHarness() {
+function contentHarness({ protocol = 'https:', opaque = false, confirmed = false } = {}) {
   class Input {
     value = '';
     type = 'password';
     focus() {}
+    closest() { return null; }
     dispatchEvent() {}
     getAttribute() { return ''; }
     getBoundingClientRect() { return { width: 100, height: 30 }; }
   }
   const field = new Input();
   const onMessage = event();
+  let confirmations = 0;
+  const pageOrigin = `${protocol}//good.example`;
   const context = vm.createContext({
-    window: {}, document: { activeElement: field, addEventListener() {} },
+    origin: opaque ? 'null' : pageOrigin,
+    confirm() { confirmations++; return confirmed; },
+    window: {}, document: { activeElement: field, addEventListener() {}, querySelectorAll() { return []; } },
     browser: { runtime: { id: 'test-extension', onMessage } },
-    location: { origin: 'https://good.example', protocol: 'https:', href: 'https://good.example/login' },
+    location: { origin: pageOrigin, protocol, hostname: 'good.example', href: `${pageOrigin}/login` },
     HTMLInputElement: Input, HTMLSelectElement: class {}, Event: class {}, InputEvent: class {},
   });
   vm.runInContext(content, context);
-  return { field, send: msg => {
+  return { field, get confirmations() { return confirmations; }, send: msg => {
     let response;
     onMessage.listener(msg, { id: 'test-extension' }, value => { response = value; });
     return response;
@@ -157,6 +162,57 @@ test('content script rejects stale or missing origins before accessing the form'
       assert.equal(h.field.value, '');
     }
   }
+});
+
+test('opaque and inconsistent browser-reported origins cannot request vault RPC', async () => {
+  const h = await backgroundHarness();
+  vm.runInContext('bridgeState.desktopRunning = true;', h.context);
+  for (const origin of ['null', 'https://evil.example']) {
+    assert.equal((await h.send({ type: 'bw:inline_query' }, { ...h.sender, origin })).error, 'untrustedOrigin');
+  }
+  assert.equal(h.nativeCalls.length, 0);
+  await h.send({ type: 'bw:inline_query' }, { ...h.sender, origin: 'https://good.example' });
+  assert.equal(h.nativeCalls[0].type, 'query_logins');
+});
+
+test('HTTP pages require consent before any login, card or generated-password fill', () => {
+  const h = contentHarness({ protocol: 'http:' });
+  for (const type of ['bw:perform_fill', 'bw:perform_profile_fill', 'bw:fill_generated_password']) {
+    assert.equal(h.send({ type, expectedOrigin: 'http://good.example', password: 'synthetic' }).error, 'unsafePage');
+    assert.equal(h.field.value, '');
+  }
+  assert.equal(h.confirmations, 3);
+});
+
+test('explicit HTTP consent permits filling, while HTTPS never prompts', () => {
+  for (const protocol of ['http:', 'https:']) {
+    const h = contentHarness({ protocol, confirmed: true });
+    assert.equal(h.send({ type: 'bw:fill_generated_password', expectedOrigin: `${protocol}//good.example`, password: 'synthetic' }).ok, true);
+    assert.equal(h.field.value, 'synthetic');
+    assert.equal(h.confirmations, protocol === 'http:' ? 1 : 0);
+  }
+});
+
+test('opaque sandbox frames reject fills even if their visible URL matches', () => {
+  const h = contentHarness({ opaque: true, confirmed: true });
+  for (const type of ['bw:perform_fill', 'bw:perform_profile_fill', 'bw:fill_generated_password']) {
+    assert.equal(h.send({ type, expectedOrigin: 'https://good.example', password: 'synthetic' }).error, 'unsafePage');
+  }
+  assert.equal(h.field.value, '');
+  assert.equal(h.confirmations, 0);
+});
+
+test('unavailable and non-login inputs never report a successful credential fill', () => {
+  const h = contentHarness();
+  h.field.type = 'text';
+  h.field.name = 'search';
+  assert.equal(h.send({ type: 'bw:perform_fill', expectedOrigin: 'https://good.example', password: 'synthetic' }).ok, false);
+  assert.equal(h.field.value, '');
+  h.field.type = 'password';
+  h.field.disabled = true;
+  assert.equal(h.send({ type: 'bw:fill_generated_password', expectedOrigin: 'https://good.example', password: 'synthetic' }).ok, false);
+  assert.equal(h.field.value, '');
+  assert.equal(h.send({ type: 'bw:perform_profile_fill', expectedOrigin: 'https://good.example', kind: 'card', fields: { number: 'synthetic' } }).ok, false);
 });
 
 test('a same-origin generated password still reaches the selected input', () => {

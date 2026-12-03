@@ -5,7 +5,7 @@ use bitwarden_crypto::KeyStore;
 use bitwarden_crypto::KeyStoreContext;
 #[cfg(any(feature = "internal", feature = "secrets"))]
 use bitwarden_crypto::SymmetricCryptoKey;
-#[cfg(all(feature = "internal", windows))]
+#[cfg(all(feature = "internal", any(windows, unix)))]
 use bitwarden_crypto::safe::{
     HighEntropySecret, SecretProtectedKeyEnvelope, SecretProtectedKeyEnvelopeNamespace,
 };
@@ -339,8 +339,8 @@ impl InternalClient {
         }
     }
 
-    /// Restore the desktop account state from a Windows Hello protected user key.
-    #[cfg(all(feature = "internal", windows))]
+    /// Restore desktop account state from an OS-protected user-key envelope.
+    #[cfg(all(feature = "internal", any(windows, unix)))]
     pub fn initialize_user_crypto_from_desktop_envelope(
         &self,
         envelope: &SecretProtectedKeyEnvelope,

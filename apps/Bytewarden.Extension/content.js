@@ -25,6 +25,14 @@
   const MARK_LIGHT_URI =
     "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAP4SURBVFhH1Zfbq1VVFMbNbtDJ1AyjSMuME6lpYXV6NaGHeuuhjJSglwgjerHUN/EljKiX8A+IIqXSSkUo7SJYgUoXvKWmXdTKirQkTfiN+Jbf3I013ft0RAX7YLHnnvMblzXnmGOMNWzY/w0RcQFwmccTgBs11pzWav5ZAzDVv3cCO4FbgI3Apx5rbiBzzxgRMTwiLtQY2Aa8D7wTEQH8pd88BlYB7wE7kvzwWu+QAdwEbAeeA34pBpPhJ4G5XeZ/tYxk+2u9/4mIGAPcAdzVRflRYD1wKCIeBebIOc/92YU/AEwHrqrt9ITO0MK/J0U/AwuB8eZMkUE7dKvmImIcsAD4Kck1OoDbajunQOcFTNKbA38kJSuAa7vwr9dTzwPXAG8leTmqnZg0aExExMXAriJo4aU1b6gAXq507ZaNmteCgicJvFuvny6At5O+JfV6Bzp34AudtckHI+KKsu4E9CAwz+fc7XlGnJyQpAM4YJ2HgC8jYlrHcCLKiY9M3Ap8B4wu68p0uu9S4Hywzr/LgdcjYhnwOXA8IvqS3lHAt9Jp3Rtkq4WIuAiYAaxRRtOcr9WridMH/Kisl2V9DZ8AZgO3A/uBEWn9FeBDj5UX1gL3yGZHSUSMBL63h4eB17xdixNHDhxUKi5zMgT8bbljwP3A3sqBRdYlnYfN3a+dKZxCHJ8IO3QV83oPBy53rEjmAHAfsC87YJ7qx3bzjgA35HUR+iPiA+CESU+3CP8a0xFMr+aKA1prHMjBm7hPmXdCRxIRN+fFfgVgcSAinm1Jn+Rc4h1oKp7nsgM6+3sVcBFxaVu64c5LDnzcckBwGi1H8GJr0QA2AfPTfzlQrthS4HFgc1vqJIAXyhGckj1zEJrURG0N4CEFWwkgOWD+NjcnqoIP13KCblXS/0MrCHUlImImsNKEoxFxdUuDAbzhdN2sA8+7MGl3VtR8ARhbKqUz48zWNUzE7GVnq2v4bqsEPwY8oN3TNat5BcqQSa8CsKY0JKXir1znRVQDMqbmFTgt7/Ezq14vAK5MOpUPZKN3aa6Kkbar5IBOWi5Qzu/WiIrr+NC4OVbr612MhB7lWHVByeW30gEPBgejuJJp8n/SNXg5dkMy2c1D05AA3wDX6XoBj9QyNXQcwBbLyKB0qCG5W7oHbUgK1GJZUHVBVVFKdyvKlS9qfoGNvlniwlWwyS1dS3AvqIF0/h7IWyj4bVQpX1LG1KOx5zptXOLrzaVr6E1pgdtyfXAs6daW94ITkmQke/pteYE+SkrCcC3XW66yEWXEYrAZA6vdpDQ9heWbD5szRrm77ph3OVg/AT5zJ/21tjtzzwn8udW0XLqWwETP9w0pws83/AOJfhr/H4wopQAAAABJRU5ErkJggg==";
 
+  function confirmFillOnPage() {
+    // A sandbox without allow-same-origin keeps location.href but has an opaque origin.
+    if (globalThis.origin === "null") return false;
+    return location.protocol !== "http:" || globalThis.confirm(
+      `当前页面 ${location.hostname} 使用未加密的 HTTP，填入的信息可能被窃取。是否仍要填充？`
+    );
+  }
+
   function isVisibleControl(el) {
     if (!el || !(el instanceof HTMLInputElement || el instanceof HTMLSelectElement)) return false;
     if (el.disabled || el.readOnly || el.type === "hidden") return false;
@@ -74,7 +82,7 @@
   }
 
   function setNativeControlValue(control, value) {
-    if (!control || value == null || value === "") return;
+    if (!isVisibleControl(control) || value == null || value === "") return false;
     if (control instanceof HTMLSelectElement) {
       const norm = String(value).trim().toLowerCase();
       const padded = norm.length === 1 && /^\d$/.test(norm) ? `0${norm}` : norm;
@@ -87,7 +95,7 @@
         control.value = opt.value;
         control.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
       }
-      return;
+      return !!opt;
     }
     control.focus({ preventScroll: true });
     const proto = Object.getPrototypeOf(control);
@@ -101,6 +109,7 @@
     }
     control.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data: value }));
     control.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+    return true;
   }
 
   function findFormPair(seedInput) {
@@ -148,6 +157,7 @@
   }
 
   function fillCardOrIdentity(kind, fields) {
+    let filled = false;
     const controls = Array.from(document.querySelectorAll("input, select")).filter(isVisibleControl);
     const matchAndSet = (acList, regex, val) => {
       if (!val) return;
@@ -161,7 +171,7 @@
           return regex.test(meta);
         });
       }
-      if (target) setNativeControlValue(target, val);
+      if (target) filled = setNativeControlValue(target, val) || filled;
     };
 
     if (kind === "card") {
@@ -194,6 +204,7 @@
       matchAndSet(["postal-code"], /zip|postal|postcode|邮编/i, fields.postalCode);
       matchAndSet(["country", "country-name"], /country|国家/i, fields.country);
     }
+    return filled;
   }
 
   function ensureOverlay() {
@@ -411,7 +422,8 @@
     const saveBtn = document.createElement("button");
     saveBtn.className = "bw-action-btn";
     saveBtn.textContent = isUpdate ? "更新密码" : "保存登录项";
-    saveBtn.addEventListener("click", async () => {
+    saveBtn.addEventListener("click", async (e) => {
+      if (!e.isTrusted) return;
       saveBtn.textContent = isUpdate ? "更新中…" : "保存中…";
       await sendRuntimeMessage({ type: "bw:confirm_save_banner" });
       hideSaveBanner();
@@ -462,6 +474,7 @@
     iconImg.alt = "";
     btn.appendChild(iconImg);
     btn.addEventListener("mousedown", (e) => {
+      if (!e.isTrusted) return;
       e.preventDefault();
       e.stopPropagation();
       toggleInlineMenu();
@@ -501,7 +514,8 @@
       const launchBtn = document.createElement("button");
       launchBtn.className = "bw-action-btn";
       launchBtn.textContent = "启动 Bytewarden 桌面端";
-      launchBtn.addEventListener("click", async () => {
+      launchBtn.addEventListener("click", async (e) => {
+        if (!e.isTrusted) return;
         await sendRuntimeMessage({ type: "bw:native", command: "launch_desktop" });
         hideOverlay();
       });
@@ -514,11 +528,12 @@
       const unlockBtn = document.createElement("button");
       unlockBtn.className = "bw-action-btn";
       unlockBtn.textContent = state.helloEnabled ? "生物识别 / Hello 解锁" : "打开桌面端解锁";
-      unlockBtn.addEventListener("click", async () => {
+      unlockBtn.addEventListener("click", async (e) => {
+        if (!e.isTrusted) return;
         const cmd = state.helloEnabled ? "unlock_hello" : "focus_desktop";
         const r = await sendRuntimeMessage({ type: "bw:native", command: cmd });
         if (r && r.ok && cmd === "unlock_hello") {
-          existing && existing.remove();
+          if (existing) existing.remove();
           menuOpen = false;
           toggleInlineMenu();
         } else {
@@ -547,7 +562,8 @@
           sub.textContent = item.username || item.host || "";
           row.appendChild(title);
           row.appendChild(sub);
-          row.addEventListener("click", async () => {
+          row.addEventListener("click", async (e) => {
+            if (!e.isTrusted) return;
             hideOverlay();
             await sendRuntimeMessage({
               type: "bw:fill_item",
@@ -572,7 +588,8 @@
         gSub.textContent = "自动生成 20 位随机密码并复制到剪贴板";
         genRow.append(gTitle, gSub);
         const targetInput = activeInput;
-        genRow.addEventListener("click", async () => {
+        genRow.addEventListener("click", async (e) => {
+          if (!e.isTrusted || !confirmFillOnPage()) return;
           const gen = await sendRuntimeMessage({
             type: "bw:native",
             command: "generate_password",
@@ -659,6 +676,12 @@
       }
     }
 
+    if ((msg.type === "bw:perform_fill" || msg.type === "bw:perform_profile_fill" ||
+         msg.type === "bw:fill_generated_password") && !confirmFillOnPage()) {
+      sendResponse({ ok: false, error: "unsafePage", message: "已取消不安全页面填充" });
+      return false;
+    }
+
     if (msg.type === "bw:vault_locked") {
       hideOverlay();
       hideSaveBanner();
@@ -675,26 +698,27 @@
         (document.activeElement instanceof HTMLInputElement ? document.activeElement : null) ||
         activeInput;
       const { usernameEl, passwordEl, otpEl } = findFormPair(seed);
+      let filled = false;
       if (usernameEl && msg.username) {
-        setNativeControlValue(usernameEl, msg.username);
+        filled = setNativeControlValue(usernameEl, msg.username) || filled;
       }
       if (passwordEl && msg.password) {
-        setNativeControlValue(passwordEl, msg.password);
-      } else if (!usernameEl && !otpEl && seed && isVisibleControl(seed) && msg.password) {
-        setNativeControlValue(seed, msg.password);
+        filled = setNativeControlValue(passwordEl, msg.password) || filled;
+      } else if (!usernameEl && !otpEl && seed && isPasswordField(seed) && msg.password) {
+        filled = setNativeControlValue(seed, msg.password) || filled;
       }
       if (otpEl && msg.totp) {
-        setNativeControlValue(otpEl, msg.totp);
+        filled = setNativeControlValue(otpEl, msg.totp) || filled;
       }
       hideOverlay();
-      sendResponse({ ok: true });
+      sendResponse({ ok: filled });
       return false;
     }
 
     if (msg.type === "bw:perform_profile_fill") {
-      fillCardOrIdentity(msg.kind, msg.fields || {});
+      const filled = fillCardOrIdentity(msg.kind, msg.fields || {});
       hideOverlay();
-      sendResponse({ ok: true });
+      sendResponse({ ok: filled });
       return false;
     }
 
@@ -702,10 +726,8 @@
       const target =
         (document.activeElement instanceof HTMLInputElement ? document.activeElement : null) ||
         activeInput;
-      if (target && isVisibleControl(target) && msg.password) {
-        setNativeControlValue(target, msg.password);
-      }
-      sendResponse({ ok: true });
+      const filled = !!(target && setNativeControlValue(target, msg.password));
+      sendResponse({ ok: filled });
       return false;
     }
 
