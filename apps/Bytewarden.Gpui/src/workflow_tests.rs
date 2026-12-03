@@ -33,7 +33,9 @@ fn native_titlebar_presses_do_not_cancel_windows_default_actions(cx: &mut TestAp
 }
 
 #[gpui::test]
-fn native_titlebar_hit_test_uses_requested_coordinates_after_repaint(cx: &mut TestAppContext) {
+fn titlebar_hit_test_uses_platform_controls_at_requested_coordinates_after_repaint(
+    cx: &mut TestAppContext,
+) {
     let (view, cx) = window(cx);
     cx.simulate_resize(size(px(1260.), px(780.)));
     cx.run_until_parked();
@@ -52,6 +54,13 @@ fn native_titlebar_hit_test_uses_requested_coordinates_after_repaint(cx: &mut Te
                 (1260. - 69., WindowControlArea::Max),
                 (1260. - 23., WindowControlArea::Close),
             ] {
+                // Windows draws client-side caption buttons. Other platforms
+                // leave this area draggable and use their system window controls.
+                let expected = if cfg!(windows) {
+                    expected
+                } else {
+                    WindowControlArea::Drag
+                };
                 assert_eq!(
                     cx.window_control_area_at(gpui::point(px(x), px(20.))),
                     Some(expected),

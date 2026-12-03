@@ -60,8 +60,10 @@ jobs:
       - name: GPUI Linux formatting, tests and Clippy
         run: |
           cargo fmt --manifest-path apps/Bytewarden.Gpui/Cargo.toml --all -- --check
-          cargo test --locked --manifest-path apps/Bytewarden.Gpui/Cargo.toml --features test-support
-          cargo clippy --locked --manifest-path apps/Bytewarden.Gpui/Cargo.toml --all-targets --features test-support -- -D warnings
+          status=0
+          cargo test --locked --manifest-path apps/Bytewarden.Gpui/Cargo.toml --features test-support || status=$?
+          cargo clippy --locked --manifest-path apps/Bytewarden.Gpui/Cargo.toml --all-targets --features test-support -- -D warnings || status=$?
+          exit "$status"
       - name: Browser extension security regressions
         run: |
           node --check apps/Bytewarden.Extension/background.js
