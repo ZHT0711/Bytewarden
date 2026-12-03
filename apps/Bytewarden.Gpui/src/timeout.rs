@@ -66,6 +66,13 @@ pub struct Capabilities {
     pub sleep: bool,
     pub idle: bool,
 }
+#[cfg_attr(
+    all(not(windows), not(test)),
+    expect(
+        dead_code,
+        reason = "native lock/sleep notifications currently originate on Windows"
+    )
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Event {
     Lock,

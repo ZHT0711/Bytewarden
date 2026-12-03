@@ -5,6 +5,13 @@ pub(crate) enum CloseDecision {
     KeepOpen,
 }
 
+#[cfg_attr(
+    not(windows),
+    expect(
+        dead_code,
+        reason = "native tray menus currently emit actions only on Windows"
+    )
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrayAction {
     Lock,
@@ -27,6 +34,7 @@ pub(crate) fn close_decision(
     }
 }
 
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TrayEvent {
     Restore,
@@ -34,6 +42,7 @@ enum TrayEvent {
     Ignore,
 }
 
+#[cfg(any(windows, test))]
 fn tray_event(event: u16) -> TrayEvent {
     match event as u32 {
         NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONDBLCLK => TrayEvent::Restore,
@@ -42,9 +51,13 @@ fn tray_event(event: u16) -> TrayEvent {
     }
 }
 
+#[cfg(any(windows, test))]
 const NIN_SELECT: u32 = 0x0400;
+#[cfg(any(windows, test))]
 const NIN_KEYSELECT: u32 = 0x0401;
+#[cfg(any(windows, test))]
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
+#[cfg(any(windows, test))]
 const WM_CONTEXTMENU: u32 = 0x007b;
 
 #[cfg(windows)]

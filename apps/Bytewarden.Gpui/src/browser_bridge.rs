@@ -339,6 +339,7 @@ pub fn open_directory_in_file_manager(dir: &std::path::Path) {
     }
 }
 
+#[cfg(windows)]
 pub fn native_manifest_path() -> Option<PathBuf> {
     let home = user_home_dir()?;
     Some(
@@ -348,6 +349,7 @@ pub fn native_manifest_path() -> Option<PathBuf> {
     )
 }
 
+#[cfg(windows)]
 pub fn chromium_native_manifest_path() -> Option<PathBuf> {
     let home = user_home_dir()?;
     Some(

@@ -249,7 +249,7 @@ mod unix_seal {
             let text = Zeroizing::new(String::from_utf8_lossy(&lookup.stdout).trim().to_owned());
             if text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
                 let mut key = Zeroizing::new([0u8; 32]);
-                for (dst, pair) in key.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+                for (dst, pair) in key.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
                     *dst = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
                 }
                 return Some(key);
@@ -676,6 +676,7 @@ pub(crate) fn has_persisted_snapshot(identity: &str) -> bool {
     })
 }
 
+#[cfg(windows)]
 pub(crate) fn load_hello(identity: &str) -> Option<Zeroizing<Vec<u8>>> {
     let root = configured_root()?;
     let (path, marker, digest) = hello_paths(&root, identity);
@@ -684,6 +685,7 @@ pub(crate) fn load_hello(identity: &str) -> Option<Zeroizing<Vec<u8>>> {
         .flatten()
 }
 
+#[cfg(windows)]
 pub(crate) fn save_hello(identity: &str, enrollment: &[u8]) -> bool {
     configured_root().is_some_and(|root| {
         let (path, marker, digest) = hello_paths(&root, identity);
@@ -701,6 +703,7 @@ fn remove_hello_at(root: &Path, identity: &str) -> bool {
         || save_protected_at(&marker, &digest, b"Bytewarden/revoked-hello/v1").is_ok()
 }
 
+#[cfg(windows)]
 pub(crate) fn remove_hello(identity: &str) -> bool {
     configured_root().is_some_and(|root| remove_hello_at(&root, identity))
 }

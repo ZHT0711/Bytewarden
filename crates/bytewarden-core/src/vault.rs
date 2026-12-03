@@ -11,6 +11,8 @@ mod folder_repository;
 pub(crate) mod import;
 mod linked_fields;
 mod mutations;
+// Native passkey entry points are Windows-only; retain portable crypto tests on Unix.
+#[cfg(any(windows, test))]
 pub(crate) mod passkeys;
 mod repository;
 mod totp;
@@ -91,8 +93,10 @@ pub(crate) enum VaultError {
     Cancelled,
     #[error("internal")]
     Internal,
+    #[cfg(any(windows, test))]
     #[error("credentialExcluded")]
     CredentialExcluded,
+    #[cfg(windows)]
     #[error("passkeyProvider:{0}")]
     PasskeyProvider(String),
 }
