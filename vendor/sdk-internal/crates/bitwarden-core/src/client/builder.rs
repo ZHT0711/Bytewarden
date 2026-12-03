@@ -139,6 +139,10 @@ impl ClientBuilder {
             None
         };
         let identity_http_client = new_http_client_builder().default_headers(headers.clone());
+        // Login/refresh bodies contain credentials. Even a same-origin 307/308
+        // must be returned to the caller rather than silently replaying them.
+        #[cfg(not(target_arch = "wasm32"))]
+        let identity_http_client = identity_http_client.redirect(reqwest::redirect::Policy::none());
         #[cfg(not(target_arch = "wasm32"))]
         let identity_http_client = match &identity_loopback {
             Some(loopback) => loopback.configure(identity_http_client),

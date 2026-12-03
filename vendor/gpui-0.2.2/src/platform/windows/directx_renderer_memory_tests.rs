@@ -166,3 +166,54 @@ fn draw_recreates_released_render_target_at_the_same_size() {
     assert!(renderer.resources.render_target.is_some());
     assert!(renderer.resources.render_target_view[0].is_some());
 }
+
+#[::core::prelude::v1::test]
+fn background_trim_shrinks_swap_chain_and_restores_full_resolution_on_draw() {
+    let window = TestWindow::new();
+    let devices = DirectXDevices::new().unwrap();
+    let mut renderer = DirectXRenderer::new(window.0, &devices, true).unwrap();
+    renderer
+        .resize(size(DevicePixels(640), DevicePixels(480)))
+        .unwrap();
+    let scene = path_scene();
+    renderer.draw(&scene).unwrap();
+    assert!(renderer.resources.path_resources.is_some());
+
+    renderer.trim_for_background(true);
+    assert!(renderer.resources.render_target.is_none());
+    assert!(renderer.resources.path_resources.is_none());
+    assert!(renderer.resources.swap_chain_trimmed);
+    assert_eq!(
+        (renderer.resources.width, renderer.resources.height),
+        (640, 480)
+    );
+
+    let trimmed_buf: ID3D11Texture2D = unsafe {
+        renderer
+            .resources
+            .swap_chain
+            .as_ref()
+            .unwrap()
+            .GetBuffer(0)
+            .unwrap()
+    };
+    let mut trimmed_desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { trimmed_buf.GetDesc(&mut trimmed_desc) };
+    assert_eq!((trimmed_desc.Width, trimmed_desc.Height), (1, 1));
+    drop(trimmed_buf);
+
+    renderer.draw(&scene).unwrap();
+    assert!(!renderer.resources.swap_chain_trimmed);
+    assert!(renderer.resources.render_target.is_some());
+    let mut restored_desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe {
+        renderer
+            .resources
+            .render_target
+            .as_ref()
+            .unwrap()
+            .GetDesc(&mut restored_desc)
+    };
+    assert_eq!((restored_desc.Width, restored_desc.Height), (640, 480));
+    assert_red_pixel(&mut renderer, &scene);
+}

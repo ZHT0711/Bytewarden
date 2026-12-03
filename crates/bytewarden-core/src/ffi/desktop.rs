@@ -20,7 +20,8 @@ pub use super::desktop_transfer::{
 };
 use super::{accounts, *};
 pub use crate::vault::{
-    VaultFolder as Folder, VaultItem as Item, VaultMutationResult as Mutation,
+    VaultFolder as Folder, VaultHealthFinding as HealthFinding, VaultHealthIssue as HealthIssue,
+    VaultHealthReport as HealthReport, VaultItem as Item, VaultMutationResult as Mutation,
     VaultOverview as Overview,
 };
 
@@ -193,6 +194,12 @@ pub enum Server<'a> {
     Us,
     Eu,
     SelfHosted(&'a str),
+}
+
+/// Canonicalize a self-hosted root address, defaulting a missing scheme to HTTPS.
+/// Explicit remote HTTP, user information, queries and fragments remain invalid.
+pub fn normalize_self_hosted_url(value: &str) -> Option<String> {
+    super::custom_server_base_url(value).map(|url| url.as_str().trim_end_matches('/').to_owned())
 }
 
 impl<'a> Server<'a> {
@@ -527,6 +534,16 @@ impl Request {
         read(unsafe { bw_vault_detail(ptr(&id), ptr(&password), self.0) })
     }
 
+    pub fn audit_logins(self, check_exposed: bool) -> Result<HealthReport, Error> {
+        super::audit_vault_logins(check_exposed, self.0).map_err(Error)
+    }
+
+    /// Privacy-preserving k-anonymity HIBP range check (only 5-hex SHA-1 prefix is sent).
+    pub fn check_password_exposed(self, password: &str) -> Result<u32, Error> {
+        let password = argument(password)?;
+        read(unsafe { bw_check_password_exposed(ptr(&password), self.0) })
+    }
+
     pub fn action(
         self,
         id: &str,
@@ -844,6 +861,20 @@ impl Drop for Field {
     }
 }
 
+fn shared_icon_client() -> Result<&'static reqwest::Client, Error> {
+    static CLIENT: OnceLock<Result<reqwest::Client, ()>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(6))
+                .build()
+                .map_err(|_| ())
+        })
+        .as_ref()
+        .map_err(|_| Error::internal())
+}
+
 /// Fetch a bounded, unauthenticated website icon from the configured service.
 /// Only a DNS hostname is included in the path; requests never follow redirects
 /// and do not carry account credentials, cookies, or vault data.
@@ -853,20 +884,42 @@ pub fn fetch_website_icon(
     server_url: &str,
 ) -> Result<Option<(String, Vec<u8>)>, Error> {
     let url = website_icon_url(host, server_mode, server_url).ok_or_else(Error::validation)?;
-    static CLIENT: OnceLock<Result<reqwest::Client, ()>> = OnceLock::new();
-    let client = CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(6))
-                .build()
-                .map_err(|_| ())
-        })
-        .as_ref()
-        .map_err(|_| Error::internal())?;
+    let client = shared_icon_client()?;
     let runtime = super::runtime().ok_or_else(Error::internal)?;
     let response = runtime.block_on(fetch_icon_response(client, url));
     Ok(response)
+}
+
+/// Non-blocking website icon fetch scheduled directly onto the shared core Tokio runtime.
+/// Avoids spawning a dedicated OS thread per icon and immediately cancels the socket read
+/// if the returned future is dropped (e.g., on vault lock, scroll eviction, or timeout).
+pub fn fetch_website_icon_async(
+    host: String,
+    server_mode: u32,
+    server_url: String,
+) -> impl std::future::Future<Output = Option<(String, Vec<u8>)>> + Send + 'static {
+    let started = (|| {
+        let url = website_icon_url(&host, server_mode, &server_url)?;
+        let client = shared_icon_client().ok()?;
+        let runtime = super::runtime()?;
+        let (mut tx, rx) = tokio::sync::oneshot::channel();
+        runtime.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = tx.closed() => {}
+                res = fetch_icon_response(client, url) => {
+                    let _ = tx.send(res);
+                }
+            }
+        });
+        Some(rx)
+    })();
+    async move {
+        match started {
+            Some(rx) => rx.await.ok().flatten(),
+            None => None,
+        }
+    }
 }
 
 async fn fetch_icon_response(client: &reqwest::Client, url: url::Url) -> Option<(String, Vec<u8>)> {
@@ -975,14 +1028,14 @@ fn normalized_icon_host(value: &str) -> Option<String> {
 }
 
 pub fn configure_cache(path: &Path) -> Result<(), Error> {
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     {
         let path = argument(path.to_str().ok_or_else(Error::validation)?)?;
         if unsafe { crate::local_cache::bw_local_cache_set_root(ptr(&path)) } == 0 {
             return Err(Error("localStorage".into()));
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, unix)))]
     let _ = path;
     Ok(())
 }
@@ -1025,6 +1078,9 @@ pub fn disable_pin(account: &str) -> Result<(), Error> {
 
 pub fn overview() -> Result<Overview, Error> {
     vault_overview(Overview::clone).map_err(Error)
+}
+pub fn account_fingerprint() -> Result<Zeroizing<String>, Error> {
+    read::<String>(bw_vault_fingerprint()).map(Zeroizing::new)
 }
 pub fn switch_account(id: &str) -> Result<Vec<Account>, Error> {
     let id = argument(id)?;

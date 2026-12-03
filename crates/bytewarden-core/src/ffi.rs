@@ -23,7 +23,9 @@ use bw_sdk_core::{
     key_management::MasterPasswordAuthenticationData,
     Client, ClientBuilder,
 };
-#[cfg(windows)]
+#[cfg(not(any(windows, unix)))]
+use serde::Serialize;
+#[cfg(any(windows, unix))]
 use serde::{Deserialize, Serialize};
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
@@ -41,14 +43,14 @@ mod hello_window;
 mod http_tests;
 #[cfg(windows)]
 mod passkeys;
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 mod pin;
 mod remembered_two_factor;
 mod sends;
 
 use crate::auth_request::{self, RequestError};
 use crate::protocol_compat::{self, ResponseKind, SyncCompatibility};
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 use crate::vault::EncryptedVaultState;
 use crate::vault::{
     VaultCache, VaultEditorData, VaultError, VaultMutationResult, VaultOverview, VaultTotp,
@@ -83,6 +85,7 @@ static SESSION_STATE: AtomicU8 = AtomicU8::new(SESSION_SIGNED_OUT);
 static AUTH_CLIENT: OnceLock<Mutex<AuthAccounts>> = OnceLock::new();
 static ASYNC_RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
 static GENERATOR: OnceLock<GeneratorClient> = OnceLock::new();
+static RISK_CLIENT: OnceLock<Client> = OnceLock::new();
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AuthServer {
@@ -106,9 +109,9 @@ pub(super) struct AuthSession {
     open_detail: Option<OpenDetail>,
     offline_only: bool,
     send_write_uncertain: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     pin_enrollment: Option<pin::PinEnrollment>,
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     restored_tokens: Option<PersistedSessionTokens>,
 }
 
@@ -120,7 +123,7 @@ struct OpenDetail {
     has_attachments: bool,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 #[derive(PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedUnlockData {
@@ -129,7 +132,7 @@ struct PersistedUnlockData {
         bw_sdk_core::key_management::account_cryptographic_state::WrappedAccountCryptographicState,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 impl From<&PasswordLoginUnlockData> for PersistedUnlockData {
     fn from(value: &PasswordLoginUnlockData) -> Self {
         Self {
@@ -139,7 +142,7 @@ impl From<&PasswordLoginUnlockData> for PersistedUnlockData {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 impl From<PersistedUnlockData> for PasswordLoginUnlockData {
     fn from(value: PersistedUnlockData) -> Self {
         Self {
@@ -149,7 +152,7 @@ impl From<PersistedUnlockData> for PasswordLoginUnlockData {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedVaultEnvelope {
@@ -163,7 +166,7 @@ struct PersistedVaultEnvelope {
     state: EncryptedVaultState,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 #[derive(Serialize, Deserialize, Zeroize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PersistedSessionTokens {
@@ -173,7 +176,7 @@ pub(super) struct PersistedSessionTokens {
     expires_on: i64,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 impl Drop for PersistedSessionTokens {
     fn drop(&mut self) {
         self.zeroize();
@@ -190,7 +193,7 @@ impl AuthSession {
         .is_ok()
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     fn restore_local_vault(&mut self, runtime: &tokio::runtime::Runtime) {
         let identity = local_cache_identity(self);
         let Some(encoded) = crate::local_cache::load(&identity) else {
@@ -238,7 +241,7 @@ impl AuthSession {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 pub(super) fn restore_persisted_sessions(limit: usize) -> Vec<AuthSession> {
     let mut sessions = crate::local_cache::entries()
         .filter_map(|(digest, encoded)| {
@@ -300,17 +303,17 @@ pub(super) fn restore_persisted_sessions(limit: usize) -> Vec<AuthSession> {
     sessions
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 fn local_cache_identity(session: &AuthSession) -> String {
     format!("{}\n{}", session.server.api_url, session.email)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 fn remove_cached_vault(session: &AuthSession) -> bool {
     crate::local_cache::remove(&local_cache_identity(session))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 fn persist_session_tokens_with_runtime(session: &AuthSession, runtime: &tokio::runtime::Runtime) {
     if !crate::local_cache::is_configured() || session.offline_only {
         return;
@@ -345,7 +348,7 @@ fn persist_session_tokens_with_runtime(session: &AuthSession, runtime: &tokio::r
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 fn persist_session_tokens(session: &AuthSession) {
     if tokio::runtime::Handle::try_current().is_err() {
         if let Some(rt) = runtime() {
@@ -354,7 +357,7 @@ fn persist_session_tokens(session: &AuthSession) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 fn persist_cached_vault(session: &AuthSession) {
     if !crate::local_cache::is_configured() || !session.vault.has_cached_snapshot() {
         return;
@@ -385,12 +388,12 @@ fn persist_cached_vault(session: &AuthSession) {
     persist_session_tokens(session);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 struct CacheWrite {
     new_marker: bool,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 impl CacheWrite {
     fn begin(session: &AuthSession) -> Result<Self, VaultError> {
         use crate::local_cache;
@@ -471,7 +474,10 @@ impl DeviceLoginMiddleware {
             }
             form.append_pair(key, value);
         }
+        #[cfg(windows)]
         form.append_pair("deviceType", "6");
+        #[cfg(not(windows))]
+        form.append_pair("deviceType", "8");
         form.append_pair("deviceIdentifier", &self.device_identifier);
         form.append_pair("deviceName", "Bytewarden");
         if let Some(otp) = otp.as_ref() {
@@ -530,6 +536,8 @@ fn runtime() -> Option<&'static tokio::runtime::Runtime> {
         .get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
+                .thread_name("bytewarden-core")
+                .thread_stack_size(512 * 1024)
                 .enable_all()
                 .build()
                 .ok()
@@ -561,8 +569,30 @@ fn auth_server(mode: u32, base_url: &str) -> Option<AuthServer> {
     }
 }
 
-fn custom_auth_server(base_url: &str) -> Option<AuthServer> {
-    let base_url = Url::parse(base_url.trim()).ok()?;
+fn custom_server_base_url(base_url: &str) -> Option<Url> {
+    let input = base_url.trim();
+    // URL parsers repair backslashes and discard embedded tabs/newlines. Reject
+    // these ambiguous spellings before parsing an address used for credentials.
+    if input.is_empty()
+        || input.starts_with('/')
+        || input.contains('\\')
+        || input.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let base_url = if input.contains("://") {
+        Url::parse(input).ok()?
+    } else {
+        let authority = input.split('/').next()?;
+        if !authority.starts_with('[') {
+            if let Some((_, port)) = authority.split_once(':') {
+                if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+            }
+        }
+        Url::parse(&format!("https://{input}")).ok()?
+    };
     let is_loopback = match base_url.host()? {
         url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
         url::Host::Ipv4(address) => address.is_loopback(),
@@ -585,6 +615,12 @@ fn custom_auth_server(base_url: &str) -> Option<AuthServer> {
         return None;
     }
 
+    Some(base_url)
+}
+
+fn custom_auth_server(base_url: &str) -> Option<AuthServer> {
+    let base_url = custom_server_base_url(base_url)?;
+
     fn append_endpoint(base_url: &Url, endpoint: &str) -> Option<String> {
         let mut url = base_url.clone();
         url.path_segments_mut().ok()?.pop_if_empty().push(endpoint);
@@ -602,10 +638,19 @@ fn build_auth_client(server: &AuthServer, middleware: Arc<DeviceLoginMiddleware>
     let settings = ClientSettings {
         api_url: server.api_url.clone(),
         identity_url: server.identity_url.clone(),
+        #[cfg(windows)]
         device_type: DeviceType::WindowsDesktop,
+        #[cfg(not(windows))]
+        device_type: DeviceType::LinuxDesktop,
+        #[cfg(windows)]
         user_agent: format!("Bytewarden/{} (Windows Desktop)", env!("CARGO_PKG_VERSION")),
+        #[cfg(not(windows))]
+        user_agent: format!("Bytewarden/{} (Linux Desktop)", env!("CARGO_PKG_VERSION")),
         bitwarden_client_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        #[cfg(windows)]
         bitwarden_package_type: Some("msix".to_owned()),
+        #[cfg(not(windows))]
+        bitwarden_package_type: None,
         ..ClientSettings::default()
     };
 
@@ -664,9 +709,9 @@ fn auth_client_for_server<'a>(
             open_detail: None,
             offline_only: false,
             send_write_uncertain: false,
-            #[cfg(windows)]
+            #[cfg(any(windows, unix))]
             pin_enrollment: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, unix))]
             restored_tokens: None,
         });
     }
@@ -906,6 +951,11 @@ fn generate_passphrase(
 fn generator() -> &'static GeneratorClient {
     // This instance never receives account credentials or tokens.
     GENERATOR.get_or_init(|| Client::new(None).generator())
+}
+
+fn risk_client() -> &'static Client {
+    // Shared credential-free client for zxcvbn strength & k-anonymity HIBP range checks.
+    RISK_CLIENT.get_or_init(|| Client::new(None))
 }
 
 fn into_raw_string(value: String) -> *mut c_char {
@@ -1165,9 +1215,9 @@ pub unsafe extern "C" fn bw_auth_login_with_remember(
                             .expect("successful login has a client");
                         authenticated.unlock_data = unlock_data;
                         authenticated.state = SESSION_UNLOCKED;
-                        #[cfg(windows)]
+                        #[cfg(any(windows, unix))]
                         authenticated.restore_local_vault(runtime);
-                        #[cfg(windows)]
+                        #[cfg(any(windows, unix))]
                         persist_session_tokens_with_runtime(&authenticated, runtime);
                         // Cache restoration may take time for large vaults. Do not publish a
                         // session if a lock, account switch or cancellation arrived meanwhile.
@@ -1440,7 +1490,7 @@ fn complete_vault_unlock_raw(
         runtime.block_on(auth_request::run(request_id, async {
             let keys = session.unlock_data.as_ref().ok_or("unlockUnavailable")?;
             initialize(session, keys)?;
-            #[cfg(windows)]
+            #[cfg(any(windows, unix))]
             if session.offline_only || session.restored_tokens.is_some() {
                 session
                     .client
@@ -1457,7 +1507,7 @@ fn complete_vault_unlock_raw(
                     .await
                     .map_err(|_| "internal".to_owned())?;
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, unix))]
             if let Some(tokens) = session.restored_tokens.as_ref() {
                 session
                     .client
@@ -1489,7 +1539,7 @@ fn complete_vault_unlock_raw(
     }));
     let code = match result {
         Ok(Ok(Ok(()))) if auth_request::is_current(request_id) => {
-            #[cfg(windows)]
+            #[cfg(any(windows, unix))]
             {
                 session.restored_tokens = None;
             }
@@ -1602,7 +1652,7 @@ fn vault_sync<T>(request_id: u64, project: impl FnOnce(&VaultOverview) -> T) -> 
         }));
         // Sync can discover key rotation before rejecting other data or being cancelled.
         // Revocation must not depend on installing the replacement overview.
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         if session.unlock_data.is_none() {
             pin::clear_session(session);
             if !remove_cached_vault(session) {
@@ -1614,7 +1664,7 @@ fn vault_sync<T>(request_id: u64, project: impl FnOnce(&VaultOverview) -> T) -> 
                 cache.activate(&session.client);
                 session.vault = cache;
                 session.open_detail = None;
-                #[cfg(windows)]
+                #[cfg(any(windows, unix))]
                 persist_cached_vault(session);
                 #[cfg(windows)]
                 runtime.block_on(crate::passkey_provider::sync_metadata(
@@ -1631,7 +1681,7 @@ fn vault_sync<T>(request_id: u64, project: impl FnOnce(&VaultOverview) -> T) -> 
             Ok(Err(RequestError::TimedOut)) => Err("timedOut".into()),
             Ok(Ok(Err(VaultError::NotAuthenticated))) => {
                 session.offline_only = true;
-                #[cfg(windows)]
+                #[cfg(any(windows, unix))]
                 {
                     session.restored_tokens = None;
                     let _ =
@@ -1918,7 +1968,7 @@ fn write_vault(command: VaultWriteCommand, request_id: u64) -> Result<VaultMutat
         }
         let importing = matches!(&command, VaultWriteCommand::Import { .. });
         session.vault.reset_write_attempt();
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         let cache_write = match CacheWrite::begin(session) {
             Ok(write) => write,
             Err(error) => return Err(error.to_string()),
@@ -2026,7 +2076,7 @@ fn write_vault(command: VaultWriteCommand, request_id: u64) -> Result<VaultMutat
                 runtime.block_on(auth_request::run(request_id, write))
             }
         }));
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         let rolled_back_upload = pending_upload.is_some();
         if let Some(pending) = pending_upload {
             // Once the upload future stops, rollback only the slot created by this request.
@@ -2046,14 +2096,14 @@ fn write_vault(command: VaultWriteCommand, request_id: u64) -> Result<VaultMutat
         if interrupted {
             session.vault.mark_write_uncertain();
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         if importing && session.unlock_data.is_none() {
             pin::clear_session(session);
             if !remove_cached_vault(session) {
                 return Err("cacheRevocationFailed".into());
             }
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         cache_write.finish(
             session,
             rolled_back_upload || matches!(result, Ok(Ok(Ok(_)))),
@@ -2308,7 +2358,7 @@ pub unsafe extern "C" fn bw_password_strength(
         use bitwarden_vault::VaultClientExt;
         runtime
             .block_on(
-                Client::new(None)
+                risk_client()
                     .vault()
                     .cipher_risk()
                     .compute_risk(vec![details], options),
@@ -2349,7 +2399,7 @@ pub unsafe extern "C" fn bw_check_password_exposed(
         use bitwarden_vault::{ExposedPasswordResult, VaultClientExt};
         match runtime.block_on(auth_request::run(
             request_id,
-            Client::new(None)
+            risk_client()
                 .vault()
                 .cipher_risk()
                 .compute_risk(vec![details], options),
@@ -2398,6 +2448,47 @@ pub unsafe extern "C" fn bw_generate_username(json: *const c_char, request_id: u
         }
     }))
     .unwrap_or_else(|_| vault_error("internal"))
+}
+
+pub(super) fn audit_vault_logins(
+    check_exposed: bool,
+    request_id: u64,
+) -> Result<crate::vault::VaultHealthReport, String> {
+    catch_unwind(AssertUnwindSafe(|| {
+        if !auth_request::is_current(request_id) {
+            return Err("cancelled".into());
+        }
+        let Some(runtime) = runtime() else {
+            return Err("internal".into());
+        };
+        let guard = auth_client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(session) = guard
+            .active
+            .as_ref()
+            .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
+        else {
+            return Err(vault_access_code().into());
+        };
+        let fut = session
+            .vault
+            .audit_logins(&session.client, check_exposed, || {
+                !auth_request::is_current(request_id)
+            });
+        let outcome = if check_exposed {
+            runtime.block_on(auth_request::run_transfer(request_id, Box::pin(fut)))
+        } else {
+            runtime.block_on(auth_request::run(request_id, fut))
+        };
+        match outcome {
+            Ok(Ok(report)) if auth_request::is_current(request_id) => Ok(report),
+            Ok(Ok(_)) | Err(RequestError::Cancelled) => Err("cancelled".into()),
+            Err(RequestError::TimedOut) => Err("timedOut".into()),
+            Ok(Err(err)) => Err(err.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| Err("internal".into()))
 }
 
 #[no_mangle]
@@ -2625,10 +2716,35 @@ mod tests {
     }
 
     #[test]
+    fn custom_server_adds_https_and_preserves_ports_and_path_prefixes() {
+        for (input, expected) in [
+            ("vault.example.com", "https://vault.example.com/api"),
+            (
+                " Vault.Example.com:8443/bitwarden/ ",
+                "https://vault.example.com:8443/bitwarden/api",
+            ),
+            ("127.0.0.1:8080", "https://127.0.0.1:8080/api"),
+            ("[::1]:8080", "https://[::1]:8080/api"),
+            ("HTTPS://VAULT.EXAMPLE.COM", "https://vault.example.com/api"),
+        ] {
+            assert_eq!(custom_auth_server(input).unwrap().api_url, expected);
+        }
+    }
+
+    #[test]
     fn custom_server_rejects_unsafe_or_ambiguous_urls() {
         for value in [
             "",
-            "vault.example.com",
+            "//vault.example.com",
+            "https:/vault.example.com",
+            "vault.example.com:bad",
+            "https://vault.example.com\\evil",
+            "https://vault.exam\tple.com",
+            "vault.example.com\n.evil.test",
+            "user:password@vault.example.com",
+            "vault.example.com?tenant=one",
+            "vault.example.com/#fragment",
+            "vault.example.com/api",
             "ftp://vault.example.com",
             "https://user:password@vault.example.com",
             "https://vault.example.com?tenant=one",
@@ -2788,9 +2904,9 @@ mod tests {
                 open_detail: None,
                 offline_only: false,
                 send_write_uncertain: false,
-                #[cfg(windows)]
+                #[cfg(any(windows, unix))]
                 pin_enrollment: None,
-                #[cfg(windows)]
+                #[cfg(any(windows, unix))]
                 restored_tokens: None,
             });
             super::SESSION_STATE.store(

@@ -591,7 +591,7 @@ impl VaultPreview {
                             .text_size(px(font::MICRO))
                             .text_color(hex(pal.text_muted))
                             .child("↑↓ 选择 · Enter 执行 · Esc 关闭")
-                            .child("仅搜索标题与副标题元数据"),
+                            .child("支持 host: · user: · type: · is:fav · -排除"),
                     ),
             )
     }

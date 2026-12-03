@@ -374,8 +374,10 @@ body {
   transition: border-color 120ms ease;
 }
 
-.vault-row:hover {
-  border-color: rgba(139, 92, 246, 0.42);
+.vault-row:hover,
+.vault-row.kb-active {
+  border-color: rgba(139, 92, 246, 0.55);
+  background: var(--accent-tint);
 }
 
 .row-main {

@@ -264,13 +264,13 @@ impl VaultPreview {
             let weak = cx.weak_entity();
             let app = cx.to_async();
             let executor = app.foreground_executor().clone();
-            let tray = crate::tray::Tray::for_window(window, move || {
+            let tray = crate::tray::Tray::for_window(window, move |action| {
                 let weak = weak.clone();
                 let app = app.clone();
                 executor
                     .spawn(async move {
                         let _ = app.update(|cx| {
-                            let _ = weak.update(cx, |this, cx| this.request_lock(cx));
+                            let _ = weak.update(cx, |this, cx| this.handle_tray_action(action, cx));
                         });
                     })
                     .detach();
@@ -752,10 +752,10 @@ impl VaultPreview {
                             )),
                     )
                     .child(
-                        card_group("Firefox 浏览器扩展联动", Some(glyph::GLOBE))
+                        card_group("浏览器扩展联动（Firefox / Chrome / Edge）", Some(glyph::GLOBE))
                             .child(setting_row(
                                 "启用浏览器原生通信联动",
-                                "桌面端解锁或锁定时实时同步到 Firefox 轻量扩展，浏览器端零密码库常驻、零重复加密核心。",
+                                "桌面端解锁或锁定时实时同步到 Firefox / Chrome / Edge / Brave 轻量扩展，浏览器端零密码库常驻、零重复加密核心。",
                                 div()
                                     .flex()
                                     .items_center()
@@ -764,7 +764,7 @@ impl VaultPreview {
                                         if !self.settings.browser_integration {
                                             "已关闭"
                                         } else if self.browser_bridge.connected_clients > 0 {
-                                            "Firefox 已连接"
+                                            "浏览器已连接"
                                         } else if self.browser_bridge.host_registered {
                                             "已就绪"
                                         } else {
@@ -810,7 +810,7 @@ impl VaultPreview {
                             ))
                             .child(setting_row(
                                 "填充前要求生物识别或手动授权",
-                                "开启后，Firefox 请求自动填充或复制密码前需通过 Windows Hello 验证（或在桌面端确认）。",
+                                "开启后，浏览器请求自动填充或复制密码前需通过生物识别验证（或在桌面端确认）。",
                                 toggle_switch_animated(
                                     "browser-biometric-gate",
                                     self.settings.browser_biometric_gate,
@@ -836,8 +836,8 @@ impl VaultPreview {
                                 false,
                             ))
                             .child(setting_row(
-                                "Firefox 原生通信清单与扩展包",
-                                "一键写入 Mozilla NativeMessagingHosts 清单，并打开配套轻量级 Bytewarden Firefox 扩展目录。",
+                                "多浏览器原生通信清单与自签名扩展包",
+                                "一键写入 Firefox、Chrome、Edge、Chromium、Brave 原生通信清单，并同步生成带固定密钥的本地扩展包。",
                                 div()
                                     .flex()
                                     .items_center()
@@ -848,9 +848,9 @@ impl VaultPreview {
                                             .px(px(10.))
                                             .text_size(px(font::CAPTION))
                                             .child(if self.browser_bridge.host_registered {
-                                                "重新注册清单"
+                                                "重新注册全部浏览器"
                                             } else {
-                                                "注册到 Firefox"
+                                                "一键注册全部浏览器"
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 match crate::browser_bridge::register_firefox_native_host() {
@@ -858,7 +858,7 @@ impl VaultPreview {
                                                         this.browser_bridge.host_registered = true;
                                                         this.ui.toast.show(
                                                             ToastKind::Success,
-                                                            "已注册 Firefox 原生通信清单",
+                                                            "已注册 Firefox / Chrome / Edge / Brave 原生通信清单",
                                                             std::time::Instant::now(),
                                                             this.animate,
                                                         );
@@ -883,15 +883,10 @@ impl VaultPreview {
                                             .child("扩展目录")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 let dir = crate::browser_bridge::locate_extension_directory();
-                                                let _ = std::process::Command::new("explorer.exe")
-                                                    .arg(&dir)
-                                                    .spawn();
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    "about:debugging#/runtime/this-firefox".into(),
-                                                ));
+                                                crate::browser_bridge::open_directory_in_file_manager(&dir);
                                                 this.ui.toast.show(
                                                     ToastKind::Info,
-                                                    "已打开扩展目录，并复制 about:debugging 地址",
+                                                    "已打开自签名浏览器扩展包目录",
                                                     std::time::Instant::now(),
                                                     this.animate,
                                                 );
@@ -961,6 +956,135 @@ impl VaultPreview {
                             .into_any_element(),
                         true,
                     ))
+                })
+                .when(timeout_enabled && self.client.overview.is_some(), |view| {
+                    let active_id = self.client.active().map(|a| a.id.clone()).unwrap_or_default();
+                    let current_fp = self
+                        .ui
+                        .account_fingerprint
+                        .as_ref()
+                        .filter(|(id, _)| id == &active_id)
+                        .map(|(_, phrase)| phrase.as_str().to_owned());
+                    let has_fp = current_fp.is_some();
+                    view.child(
+                        card_group("账户安全指纹短语", Some(glyph::SHIELD)).child(
+                            div()
+                                .p(px(space::L))
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(space::M))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(font::BODY))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(hex(pal.text))
+                                                        .child("五词公钥验证短语"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(font::CAPTION))
+                                                        .text_color(hex(pal.text_secondary))
+                                                        .child("用于核对账户非对称加密公钥指纹（如加入组织或跨设备核验）。"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .when_some(current_fp.clone(), |bar, fp| {
+                                                    bar.child(
+                                                        btn("copy-fingerprint", BtnVariant::Tinted)
+                                                            .h(px(30.))
+                                                            .px(px(10.))
+                                                            .text_size(px(font::CAPTION))
+                                                            .child(glyph_icon(glyph::COPY, 12.))
+                                                            .child("复制指纹")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.copy_protected_labeled(
+                                                                        zeroize::Zeroizing::new(
+                                                                            fp.clone(),
+                                                                        ),
+                                                                        "account-fingerprint",
+                                                                        "账户指纹短语",
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .child(
+                                                    btn("toggle-fingerprint", BtnVariant::Secondary)
+                                                        .h(px(30.))
+                                                        .px(px(10.))
+                                                        .text_size(px(font::CAPTION))
+                                                        .child(if has_fp { "隐藏" } else { "查看指纹" })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if has_fp {
+                                                                    this.ui.account_fingerprint =
+                                                                        None;
+                                                                    cx.notify();
+                                                                    return;
+                                                                }
+                                                                let Some(acc_id) = this
+                                                                    .client
+                                                                    .active()
+                                                                    .map(|a| a.id.clone())
+                                                                else {
+                                                                    return;
+                                                                };
+                                                                match bytewarden_core::desktop::account_fingerprint() {
+                                                                    Ok(phrase) => {
+                                                                        this.ui
+                                                                            .account_fingerprint =
+                                                                            Some((acc_id, phrase));
+                                                                    }
+                                                                    Err(e) => {
+                                                                        this.client.notice =
+                                                                            crate::client::status_text(&e);
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                                .when_some(current_fp, |card, fp| {
+                                    card.child(
+                                        div()
+                                            .p(px(10.))
+                                            .rounded(px(radius::CONTROL))
+                                            .bg(hex(pal.layer))
+                                            .border_1()
+                                            .border_color(hex(pal.border_subtle))
+                                            .font_family(crate::ui::tokens::family::MONO)
+                                            .text_size(px(13.5))
+                                            .text_color(hex(pal.accent_text))
+                                            .child(
+                                                self.client
+                                                    .rendered_secrets
+                                                    .text(&zeroize::Zeroizing::new(fp), false),
+                                            ),
+                                    )
+                                }),
+                        ),
+                    )
                 })
                 .child(
                     card_group("保险库超时策略", Some(glyph::LOCK)).child(

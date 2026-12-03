@@ -127,6 +127,67 @@ fn online_and_offline_login_use_the_gpui_form(gpui: &mut gpui::TestAppContext) {
     desktop::shutdown();
 }
 
+#[cfg(feature = "test-support")]
+#[gpui::test]
+fn login_tab_and_shift_tab_follow_visible_fields_and_add_https(gpui: &mut gpui::TestAppContext) {
+    let (view, cx) = crate::workflow_tests::window(gpui);
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.client.initialized = true;
+            view.begin_sign_in(window, cx);
+            view.client.region = Region::Custom;
+            view.client.server.update(cx, |field, cx| {
+                field.set(" vault.example.com:8443/base/ ", cx)
+            });
+            view.client.server.read(cx).focus(window);
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab");
+    cx.update(|window, cx| {
+        let client = &view.read(cx).client;
+        assert!(client.email.read(cx).is_focused(window));
+        assert_eq!(
+            client.server.read(cx).value(),
+            "https://vault.example.com:8443/base"
+        );
+    });
+    cx.simulate_keystrokes("tab");
+    cx.update(|window, cx| assert!(view.read(cx).client.password.read(cx).is_focused(window)));
+    cx.simulate_keystrokes("shift-tab");
+    cx.update(|window, cx| assert!(view.read(cx).client.email.read(cx).is_focused(window)));
+    cx.simulate_keystrokes("shift-tab");
+    cx.update(|window, cx| assert!(view.read(cx).client.server.read(cx).is_focused(window)));
+
+    // Switching to a cloud region removes the server from keyboard traversal.
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.client.region = Region::Us;
+            view.client.email.read(cx).focus(window);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab");
+    cx.update(|window, cx| assert!(view.read(cx).client.password.read(cx).is_focused(window)));
+    cx.simulate_keystrokes("tab");
+    cx.update(|window, cx| assert!(view.read(cx).client.email.read(cx).is_focused(window)));
+
+    // A verification step exposes only its code input, never the retained password.
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.client.login_challenge.device();
+            view.client.code.read(cx).focus(window);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    for key in ["tab", "shift-tab"] {
+        cx.simulate_keystrokes(key);
+        cx.update(|window, cx| assert!(view.read(cx).client.code.read(cx).is_focused(window)));
+    }
+}
+
 fn authenticator_options() -> TwoFactorOptions {
     TwoFactorOptions::new(Region::Us, [true, false, false])
 }

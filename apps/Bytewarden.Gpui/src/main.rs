@@ -64,6 +64,7 @@ actions!(
         QuickCopyUsername,
         QuickCopyPassword,
         QuickCopyTotp,
+        QuickLaunchUri,
         ShowShortcuts,
         DismissNavigation,
         ToggleSelection,
@@ -193,6 +194,13 @@ pub(crate) enum QuickCopyAction {
     Username,
     Password,
     Totp,
+    LaunchUri,
+    CardNumber,
+    CardCode,
+    SshPublicKey,
+    SshFingerprint,
+    IdentityEmail,
+    NoteBody,
 }
 
 struct PendingQuickCopy {
@@ -243,7 +251,7 @@ fn should_retry_clipboard_clear(cleared: bool, now: Instant, deadline: Instant) 
 
 impl VaultPreview {
     fn initial_state(
-        window: &Window,
+        window: &mut Window,
         settings: settings::Settings,
         focus: gpui::FocusHandle,
         cx: &mut Context<Self>,
@@ -252,7 +260,7 @@ impl VaultPreview {
         let list_width = settings.list_width;
         let ui_state = ui::UiState::new(list_width, cx);
         Self {
-            client: Client::new(cx),
+            client: Client::new(window, cx),
             window_handle: window.window_handle(),
             page: Page::Vault,
             folders: folders::Folders::default(),
@@ -358,6 +366,11 @@ impl VaultPreview {
                     this.closing,
                 ) {
                     tray::CloseDecision::HideToTray => {
+                        this.ui.close_popovers(false);
+                        this.ui.hovered_vault_row = None;
+                        for image in this.favicon_cache.take_retired() {
+                            let _ = window.drop_image(image);
+                        }
                         if let Some(tray) = this.tray.as_ref() {
                             tray.hide();
                         }
@@ -530,6 +543,35 @@ impl VaultPreview {
     fn selection_ready(&self) -> bool {
         self.page == Page::Vault
             && self.write_available()
+            && !self.lock_queued
+            && self.selection.blocked_generation.is_none()
+    }
+
+    /// True during the brief (< 180ms) local cache decryption window when clicking
+    /// a vault item. Suppressing transient busy chrome during this window prevents
+    /// 1-frame top-banner layout jumps and header button flicker on VSync races.
+    pub(crate) fn is_quiet_detail_load(&self, now: Instant) -> bool {
+        self.client.busy == Some("正在读取条目")
+            && self.ui.detail_loading_since.is_some_and(|started| {
+                now.saturating_duration_since(started) < Duration::from_millis(180)
+            })
+    }
+
+    pub(crate) fn write_chrome_visible(&self, now: Instant) -> bool {
+        (self.client.ready() || self.is_quiet_detail_load(now))
+            && self.client.form.is_none()
+            && self.client.editor.is_none()
+            && !self.client.write_guard
+            && self
+                .client
+                .overview
+                .as_ref()
+                .is_some_and(|overview| !overview.read_only)
+    }
+
+    pub(crate) fn selection_chrome_visible(&self, now: Instant) -> bool {
+        self.page == Page::Vault
+            && self.write_chrome_visible(now)
             && !self.lock_queued
             && self.selection.blocked_generation.is_none()
     }
@@ -1342,7 +1384,26 @@ impl VaultPreview {
         if page == Page::Sends {
             self.load_sends(cx);
         }
+        if page == Page::Health {
+            self.ensure_health_scan(cx);
+        }
         cx.notify();
+    }
+
+    pub(crate) fn handle_tray_action(&mut self, action: tray::TrayAction, cx: &mut Context<Self>) {
+        match action {
+            tray::TrayAction::Lock => self.request_lock(cx),
+            tray::TrayAction::Sync => {
+                if self.client.sync_available() && self.selection.pending.is_none() {
+                    self.request_sync(cx);
+                }
+            }
+            tray::TrayAction::QuickGeneratePassword => {
+                if let Ok(secret) = self.generator.generate_for_editor() {
+                    self.copy_protected_labeled(secret, "tray-quick-gen", "新生成强密码", cx);
+                }
+            }
+        }
     }
 
     fn copy_protected(&mut self, text: Zeroizing<String>, cx: &mut Context<Self>) {
@@ -1552,7 +1613,7 @@ impl Render for VaultPreview {
         let (_, detail_anim_tail) =
             self.ui
                 .detail_spring
-                .sample_staggered(now, Duration::from_millis(70), self.animate);
+                .sample_staggered(now, Duration::from_millis(30), self.animate);
         let (_, editor_anim) = self.ui.editor_spring.sample(now, self.animate);
         let (modal_p, modal_anim) = self.ui.modal_spring.sample(now, self.animate);
         if !form_active && modal_p <= 0.02 {
@@ -1577,12 +1638,16 @@ impl Render for VaultPreview {
         let (_, send_detail_anim) = self.ui.send_detail_spring.sample(now, self.animate);
         let (_, send_editor_anim) = self.ui.send_editor_spring.sample(now, self.animate);
         let (_, folder_nav_anim) = self.ui.folder_nav_spring.sample(now, self.animate);
+        if !narrow_vault && !self.ui.vault_narrow_spring.is_settled() {
+            self.ui.vault_narrow_spring.snap(1., now);
+        }
         let (_, vault_narrow_anim) = self.ui.vault_narrow_spring.sample(now, self.animate);
         let (_, selection_anim) = self.ui.selection_spring.sample(now, self.animate);
         let (_, gen_spin_anim) = self.ui.generator_spin_spring.sample(now, self.animate);
         let (_, gen_result_anim) = self.ui.generator_result_spring.sample(now, self.animate);
         let dynamic_anim = self.ui.sample_dynamic_springs(now, self.animate);
-        let busy_spinning = self.client.busy.is_some() && self.animate;
+        let quiet_detail = self.is_quiet_detail_load(now);
+        let busy_spinning = self.client.busy.is_some() && !quiet_detail && self.animate;
 
         let (_, toast_anim) = self.ui.toast.sample(now, self.animate);
 
@@ -1651,6 +1716,19 @@ impl Render for VaultPreview {
             || busy_spinning
         {
             window.request_animation_frame();
+        } else if quiet_detail && let Some(started) = self.ui.detail_loading_since {
+            let remain =
+                Duration::from_millis(185).saturating_sub(now.saturating_duration_since(started));
+            let clock = cx.background_executor().clone();
+            cx.spawn(async move |weak, app| {
+                clock.timer(remain).await;
+                let _ = weak.update(app, |this, cx| {
+                    if this.client.busy == Some("正在读取条目") {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         } else if !self.animate
             && let Some(wait) = self.ui.toast.pending_expiry(now)
         {
@@ -1795,8 +1873,18 @@ impl Render for VaultPreview {
                     }),
                 )
             })
-            .on_action(|_: &NextInput, window, _| window.focus_next())
-            .on_action(|_: &PrevInput, window, _| window.focus_prev())
+            .on_action(cx.listener(|this, _: &NextInput, window, cx| {
+                if this.client.server_input_focused(window, cx) {
+                    this.client.normalize_server_input(cx);
+                }
+                window.focus_next();
+            }))
+            .on_action(cx.listener(|this, _: &PrevInput, window, cx| {
+                if this.client.server_input_focused(window, cx) {
+                    this.client.normalize_server_input(cx);
+                }
+                window.focus_prev();
+            }))
             .on_action(
                 cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)),
             )
@@ -1882,6 +1970,9 @@ impl Render for VaultPreview {
             }))
             .on_action(cx.listener(|this, _: &QuickCopyTotp, _, cx| {
                 this.quick_copy_totp(cx);
+            }))
+            .on_action(cx.listener(|this, _: &QuickLaunchUri, _, cx| {
+                this.quick_launch_selected_uri(cx);
             }))
             .on_action(cx.listener(|this, _: &Submit, window, cx| {
                 if this.ui.palette_open {
@@ -1972,8 +2063,8 @@ impl Render for VaultPreview {
                                     .min_h_0()
                                     .min_w_0()
                                     .relative()
-                                    .top(px(10. * (1. - page_p)))
-                                    .opacity(ui::spring::clamp_opacity(0.45 + 0.55 * page_p))
+                                    .top(px(5. * (1. - page_p)))
+                                    .opacity(ui::spring::clamp_opacity(0.80 + 0.20 * page_p))
                                     .child(body),
                             ),
                     )
@@ -2154,6 +2245,7 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new("ctrl-shift-u", QuickCopyUsername, None),
         KeyBinding::new("ctrl-shift-p", QuickCopyPassword, None),
         KeyBinding::new("ctrl-shift-t", QuickCopyTotp, None),
+        KeyBinding::new("ctrl-shift-l", QuickLaunchUri, None),
         KeyBinding::new("escape", DismissNavigation, None),
         KeyBinding::new("ctrl-shift-s", ToggleSelection, None),
         KeyBinding::new("ctrl-shift-a", SelectVisible, None),
@@ -2195,6 +2287,7 @@ fn main() {
                     appears_transparent: true,
                     ..Default::default()
                 }),
+                app_id: Some("com.bytewarden.desktop".to_owned()),
                 window_bounds: Some(initial_bounds),
                 window_min_size: Some(size(px(420.), px(410.))),
                 show: !startup_requested,
@@ -2213,14 +2306,16 @@ fn main() {
                     if this.settings.keep_in_tray {
                         let weak = weak.clone();
                         let app = app.clone();
-                        this.tray = tray::Tray::for_window(window, move || {
+                        this.tray = tray::Tray::for_window(window, move |action| {
                             let weak = weak.clone();
                             let app = app.clone();
                             let executor = app.foreground_executor().clone();
                             executor
                                 .spawn(async move {
                                     let _ = app.update(|cx| {
-                                        let _ = weak.update(cx, |this, cx| this.request_lock(cx));
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.handle_tray_action(action, cx)
+                                        });
                                     });
                                 })
                                 .detach();

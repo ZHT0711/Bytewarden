@@ -1,0 +1,105 @@
+name: Linux & Extensions validation
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux-gpui-and-extensions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install Linux Wayland/X11 & Vulkan development headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            libfontconfig1-dev \
+            glslang-tools \
+            spirv-tools
+      - name: Prepare Rust toolchain
+        id: rust-toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup component add rustfmt clippy
+          version="$(rustc --version | tr -c 'A-Za-z0-9._-' '_')"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+      - name: Restore Linux Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        timeout-minutes: 5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            apps/Bytewarden.Gpui/target
+          key: ${{ runner.os }}-${{ runner.arch }}-bytewarden-${{ steps.rust-toolchain.outputs.version }}-${{ hashFiles('Cargo.lock', 'apps/Bytewarden.Gpui/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-bytewarden-${{ steps.rust-toolchain.outputs.version }}-
+      - name: Formatting, bytewarden-core Linux tests and Clippy
+        run: |
+          cargo fmt --all -- --check
+          cargo test --locked -p bytewarden-core
+          cargo clippy --locked -p bytewarden-core --all-targets -- -D warnings
+      - name: GPUI Linux formatting, tests and Clippy
+        run: |
+          cargo fmt --manifest-path apps/Bytewarden.Gpui/Cargo.toml --all -- --check
+          cargo test --locked --manifest-path apps/Bytewarden.Gpui/Cargo.toml --features test-support
+          cargo clippy --locked --manifest-path apps/Bytewarden.Gpui/Cargo.toml --all-targets --features test-support -- -D warnings
+      - name: Browser extension security regressions
+        run: |
+          node --check apps/Bytewarden.Extension/background.js
+          node --check apps/Bytewarden.Extension/content.js
+          node --test scripts/test-extension-security.mjs
+      - name: Build Linux x86_64 GPUI release and self-signed extensions
+        env:
+          BYTEWARDEN_CHROMIUM_PEM: ${{ secrets.BYTEWARDEN_CHROMIUM_PEM }}
+          BYTEWARDEN_GPG_PRIVATE_KEY: ${{ secrets.BYTEWARDEN_GPG_PRIVATE_KEY }}
+          BYTEWARDEN_GPG_PASSPHRASE: ${{ secrets.BYTEWARDEN_GPG_PASSPHRASE }}
+        run: |
+          cargo build --locked --release --manifest-path apps/Bytewarden.Gpui/Cargo.toml
+          bash scripts/package-linux-release.sh apps/Bytewarden.Gpui/target/release/bytewarden-gpui-preview
+          {
+            echo "## Linux x86_64 & Self-Signed Browser Extensions"
+            echo '```'
+            cat work/linux-dist/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Optional AMO Unlisted self-distribution signing for Firefox
+        if: ${{ env.AMO_JWT_ISSUER != '' && env.AMO_JWT_SECRET != '' }}
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          npx --yes web-ext sign \
+            --source-dir apps/Bytewarden.Extension/dist/firefox \
+            --artifacts-dir work/linux-dist/amo-signed \
+            --channel unlisted \
+            --api-key "$AMO_JWT_ISSUER" \
+            --api-secret "$AMO_JWT_SECRET"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Bytewarden-GPUI-linux-x86_64-and-extensions
+          path: |
+            work/linux-dist/Bytewarden-GPUI-linux-x86_64.tar.gz
+            work/linux-dist/Bytewarden-Extensions-self-signed.zip
+            work/linux-dist/SHA256SUMS
+            work/linux-dist/SHA256SUMS.asc
+            work/linux-dist/amo-signed/*.xpi
+          if-no-files-found: error

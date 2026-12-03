@@ -1,8 +1,11 @@
-// Bytewarden Firefox Extension — Zero-Vault-Storage Native Messaging Coordinator.
+// Bytewarden WebExtension (Firefox & Chromium MV3) — Zero-Vault-Storage Native Messaging Coordinator.
 // Holds zero vault ciphertext or encryption keys in the browser process; all crypto
 // and secret storage stay inside the native Rust Bytewarden Desktop process.
 
+const browser = globalThis.browser ?? globalThis.chrome;
 const HOST_NAME = "com.bytewarden.desktop";
+const MISSING_HOST_HINT =
+  "未检测到 Bytewarden 原生通信清单，请在桌面端「设置 → 安全与超时 → 浏览器扩展联动」中点击一键注册";
 
 let nativePort = null;
 let reconnectTimer = null;
@@ -19,16 +22,18 @@ function extractHostFast(rawUrl) {
   try {
     const u = new URL(rawUrl);
     return u.protocol === "http:" || u.protocol === "https:" ? u.hostname.toLowerCase() : "";
-  } catch (_e) {
+  } catch {
     return "";
   }
 }
 
+let bridgeGeneration = 0;
 let bridgeState = {
   desktopRunning: false,
   enabled: true,
   session: "offline", // "offline" | "signedOut" | "locked" | "unlocked"
   accountEmail: null,
+  accountId: null,
   helloEnabled: false,
   pinEnabled: false,
   biometricGate: false,
@@ -71,13 +76,21 @@ function ensurePort() {
     });
 
     port.onDisconnect.addListener(() => {
+      const lastErr =
+        (port.error && (port.error.message || port.error)) ||
+        (browser.runtime && browser.runtime.lastError && browser.runtime.lastError.message) ||
+        "";
+      const rawText = String(lastErr || "");
+      const friendlyMessage = /not found|forbidden|no such native application|未检测到/i.test(rawText)
+        ? MISSING_HOST_HINT
+        : rawText || "原生通信连接已断开";
       nativePort = null;
       for (const [, entry] of pendingRequests) {
         clearTimeout(entry.timer);
         entry.resolve({
           ok: false,
           error: "disconnected",
-          message: port.error ? String(port.error.message || port.error) : "原生通信连接已断开",
+          message: friendlyMessage,
         });
       }
       pendingRequests.clear();
@@ -99,7 +112,7 @@ function ensurePort() {
         applyBridgeState(res.data);
       }
     });
-  } catch (_err) {
+  } catch {
     nativePort = null;
     scheduleReconnect();
   }
@@ -120,7 +133,7 @@ function sendNative(type, payload = {}, timeoutMs = 45000) {
     return Promise.resolve({
       ok: false,
       error: "hostUnavailable",
-      message: "未检测到 Bytewarden 原生通信清单，请在桌面端「设置 → 安全与超时」中点击注册到 Firefox",
+      message: MISSING_HOST_HINT,
     });
   }
   const id = nextRequestId++;
@@ -142,15 +155,20 @@ function sendNative(type, payload = {}, timeoutMs = 45000) {
 
 function applyBridgeState(next) {
   const prevSession = bridgeState.session;
+  const prevEmail = bridgeState.accountEmail;
+  const prevAccountId = bridgeState.accountId;
   bridgeState = { ...bridgeState, ...next };
+  const scopeChanged = prevSession !== bridgeState.session || prevEmail !== bridgeState.accountEmail ||
+    prevAccountId !== bridgeState.accountId;
+  if (scopeChanged) bridgeGeneration++;
   hostMatchCountCache.clear();
   updateBadgeForActiveTab();
 
-  browser.runtime
-    .sendMessage({ type: "bw:state_changed", state: bridgeState })
-    .catch(() => {});
+  Promise.resolve(
+    browser.runtime.sendMessage({ type: "bw:state_changed", state: bridgeState })
+  ).catch(() => {});
 
-  if (prevSession === "unlocked" && bridgeState.session !== "unlocked") {
+  if (prevSession === "unlocked" && scopeChanged) {
     clearAllPendingSaves();
     broadcastToTabs({ type: "bw:vault_locked" });
   }
@@ -164,7 +182,7 @@ async function broadcastToTabs(message) {
         browser.tabs.sendMessage(tab.id, message).catch(() => {});
       }
     }
-  } catch (_e) {}
+  } catch {}
 }
 
 async function updateBadgeForActiveTab() {
@@ -175,7 +193,9 @@ async function updateBadgeForActiveTab() {
     }
     if (bridgeState.session !== "unlocked") {
       await browser.action.setBadgeBackgroundColor({ color: "#6B7280" });
-      await browser.action.setBadgeTextColor({ color: "#FFFFFF" });
+      if (browser.action.setBadgeTextColor) {
+        await browser.action.setBadgeTextColor({ color: "#FFFFFF" });
+      }
       await browser.action.setBadgeText({ text: "锁" });
       return;
     }
@@ -197,20 +217,45 @@ async function updateBadgeForActiveTab() {
         res && res.ok && res.data && Array.isArray(res.data.tabMatches)
           ? res.data.tabMatches.length
           : 0;
-      if (hostMatchCountCache.size > 64) hostMatchCountCache.clear();
+      if (hostMatchCountCache.size >= 64) {
+        for (const [k, v] of hostMatchCountCache) {
+          if (now - v.ts >= BADGE_CACHE_TTL_MS) hostMatchCountCache.delete(k);
+        }
+        if (hostMatchCountCache.size >= 64) hostMatchCountCache.clear();
+      }
       hostMatchCountCache.set(host, { count, ts: now });
     }
     if (count > 0) {
       await browser.action.setBadgeBackgroundColor({ color: "#7C3AED" });
-      await browser.action.setBadgeTextColor({ color: "#FFFFFF" });
+      if (browser.action.setBadgeTextColor) {
+        await browser.action.setBadgeTextColor({ color: "#FFFFFF" });
+      }
       await browser.action.setBadgeText({ text: count > 9 ? "9+" : String(count) });
     } else {
       await browser.action.setBadgeText({ text: "" });
     }
-  } catch (_e) {}
+  } catch {}
+}
+
+async function copySecretInBackground(secret) {
+  if (!secret) return false;
+  const nativeCopy = await sendNative("copy_clipboard", { text: secret }, 2500).catch(() => null);
+  return !!(nativeCopy && nativeCopy.ok);
+}
+
+function webOrigin(rawUrl) {
+  try {
+    const url = new URL(rawUrl);
+    return url.protocol === "https:" || url.protocol === "http:" ? url.origin : "";
+  } catch {
+    return "";
+  }
 }
 
 async function fillCredentialsInTab(tabId, frameId, itemId, tabUrl) {
+  const expectedOrigin = webOrigin(tabUrl);
+  if (!expectedOrigin) return { ok: false, message: "无法确认目标网页来源" };
+  const generation = bridgeGeneration;
   const res = await sendNative("get_credentials", {
     id: itemId,
     tabUrl: tabUrl || "",
@@ -219,30 +264,34 @@ async function fillCredentialsInTab(tabId, frameId, itemId, tabUrl) {
   if (!res || !res.ok || !res.data) {
     return res || { ok: false, message: "获取凭据失败" };
   }
+  if (generation !== bridgeGeneration || bridgeState.session !== "unlocked") {
+    return { ok: false, error: "sessionChanged" };
+  }
   const { username, password, totp } = res.data;
-  const opts = typeof frameId === "number" ? { frameId } : {};
-  await browser.tabs
-    .sendMessage(
+  const opts = { frameId: Number.isInteger(frameId) && frameId >= 0 ? frameId : 0 };
+  const filled = await Promise.resolve(
+    browser.tabs.sendMessage(
       tabId,
       {
         type: "bw:perform_fill",
+        expectedOrigin,
         username: username || "",
         password: password || "",
         totp: totp || "",
       },
       opts
     )
-    .catch(() => {});
+  ).catch(() => null);
+  if (!filled || !filled.ok) return { ok: false, message: "目标页面已变更或无法填充" };
 
-  if (totp) {
-    try {
-      await navigator.clipboard.writeText(totp);
-    } catch (_e) {}
-  }
-  return { ok: true, data: { totpCopied: Boolean(totp) } };
+  const totpCopied = totp ? await copySecretInBackground(totp) : false;
+  return { ok: true, data: { totpCopied } };
 }
 
 async function fillProfileInTab(tabId, frameId, itemId, tabUrl) {
+  const expectedOrigin = webOrigin(tabUrl);
+  if (!expectedOrigin) return { ok: false, message: "无法确认目标网页来源" };
+  const generation = bridgeGeneration;
   const res = await sendNative("get_autofill_profile", {
     id: itemId,
     tabUrl: tabUrl || "",
@@ -250,19 +299,25 @@ async function fillProfileInTab(tabId, frameId, itemId, tabUrl) {
   if (!res || !res.ok || !res.data) {
     return res || { ok: false, message: "获取填表信息失败" };
   }
-  const opts = typeof frameId === "number" ? { frameId } : {};
-  await browser.tabs
+  if (generation !== bridgeGeneration || bridgeState.session !== "unlocked") {
+    return { ok: false, error: "sessionChanged" };
+  }
+  const opts = { frameId: Number.isInteger(frameId) && frameId >= 0 ? frameId : 0 };
+  const filled = await browser.tabs
     .sendMessage(
       tabId,
       {
         type: "bw:perform_profile_fill",
+        expectedOrigin,
         kind: res.data.kind,
         fields: res.data.fields || {},
       },
       opts
     )
-    .catch(() => {});
-  return { ok: true };
+    .catch(() => null);
+  return filled && filled.ok
+    ? { ok: true }
+    : { ok: false, message: "目标页面已变更或无法填充" };
 }
 
 function setupContextMenus() {
@@ -303,16 +358,15 @@ browser.contextMenus.onClicked.addListener(async (info, tab) => {
       symbols: true,
     });
     if (gen && gen.ok && gen.data && gen.data.value) {
-      try {
-        await navigator.clipboard.writeText(gen.data.value);
-      } catch (_e) {}
-      await browser.tabs
-        .sendMessage(
+      await copySecretInBackground(gen.data.value);
+      await Promise.resolve(
+        browser.tabs.sendMessage(
           tab.id,
-          { type: "bw:fill_generated_password", password: gen.data.value },
-          typeof info.frameId === "number" ? { frameId: info.frameId } : {}
+          { type: "bw:fill_generated_password", password: gen.data.value,
+            expectedOrigin: webOrigin(info.frameUrl || tab.url || "") },
+          { frameId: Number.isInteger(info.frameId) && info.frameId >= 0 ? info.frameId : 0 }
         )
-        .catch(() => {});
+      ).catch(() => {});
     }
     return;
   }
@@ -349,26 +403,37 @@ browser.tabs.onRemoved.addListener((tabId) => {
   clearPendingSaveForTab(tabId);
 });
 
+function showPendingSaveBanner(tabId) {
+  const entry = pendingSaveByTab.get(tabId);
+  if (!entry || bridgeState.session !== "unlocked") return;
+  browser.tabs.sendMessage(tabId, {
+    type: "bw:show_save_banner",
+    username: entry.username,
+    host: entry.suggestedName,
+    mode: entry.mode || "create",
+    expectedOrigin: webOrigin(entry.url),
+  }, { frameId: entry.frameId }).catch(() => {});
+}
+
 browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.status === "complete") {
     if (tab && tab.active) {
       updateBadgeForActiveTab();
     }
-    const candidate = pendingSaveByTab.get(tabId);
-    if (candidate && bridgeState.session === "unlocked") {
-      browser.tabs
-        .sendMessage(tabId, {
-          type: "bw:show_save_banner",
-          username: candidate.username,
-          host: candidate.suggestedName,
-        })
-        .catch(() => {});
-    }
+    showPendingSaveBanner(tabId);
   }
 });
 
-browser.runtime.onMessage.addListener((msg, sender) => {
+function handleRuntimeMessage(msg, sender) {
   if (!msg || typeof msg !== "object") return undefined;
+  if (!sender || sender.id !== browser.runtime.id) {
+    return Promise.resolve({ ok: false, error: "untrustedSender" });
+  }
+  const privileged = !sender.tab && sender.url === browser.runtime.getURL("popup.html");
+  const sourceUrl = sender.url || "";
+  if (!privileged && !webOrigin(sourceUrl)) {
+    return Promise.resolve({ ok: false, error: "untrustedOrigin" });
+  }
 
   switch (msg.type) {
     case "bw:get_state":
@@ -379,30 +444,46 @@ browser.runtime.onMessage.addListener((msg, sender) => {
         return { ok: true, state: bridgeState, rawError: res && !res.ok ? res.message : null };
       });
 
-    case "bw:native":
+    case "bw:native": {
+      // A content script cannot invoke the popup's unrestricted vault RPC path.
+      if (!privileged && !["launch_desktop", "focus_desktop", "unlock_hello", "generate_password"].includes(msg.command)) {
+        return Promise.resolve({ ok: false, error: "forbiddenCommand" });
+      }
+      const generation = bridgeGeneration;
       return sendNative(msg.command, msg.payload || {}, msg.timeoutMs || 45000).then((res) => {
+        if (["get_credentials", "get_autofill_profile"].includes(msg.command) &&
+            (generation !== bridgeGeneration || bridgeState.session !== "unlocked")) {
+          return { ok: false, error: "sessionChanged" };
+        }
         if (res && res.ok && res.data && typeof res.data.session === "string") {
           applyBridgeState(res.data);
         }
         return res;
       });
+    }
+
+    case "bw:copy_secret":
+      if (typeof msg.text !== "string" || msg.text.length > 65536) {
+        return Promise.resolve({ ok: false, error: "invalidClipboardText" });
+      }
+      return copySecretInBackground(msg.text).then(ok => ({ ok }));
 
     case "bw:fill_item": {
-      const targetTabId = msg.tabId != null ? msg.tabId : sender.tab && sender.tab.id;
-      const targetFrameId = msg.frameId != null ? msg.frameId : sender.frameId;
+      const targetTabId = privileged ? msg.tabId : sender.tab && sender.tab.id;
+      const targetFrameId = privileged ? msg.frameId : sender.frameId;
       if (targetTabId == null) {
         return Promise.resolve({ ok: false, message: "找不到活动标签页" });
       }
-      return fillCredentialsInTab(targetTabId, targetFrameId, msg.itemId, msg.tabUrl || "");
+      return fillCredentialsInTab(targetTabId, targetFrameId, msg.itemId, privileged ? msg.tabUrl || "" : sourceUrl);
     }
 
     case "bw:fill_profile": {
-      const targetTabId = msg.tabId != null ? msg.tabId : sender.tab && sender.tab.id;
-      const targetFrameId = msg.frameId != null ? msg.frameId : sender.frameId;
+      const targetTabId = privileged ? msg.tabId : sender.tab && sender.tab.id;
+      const targetFrameId = privileged ? msg.frameId : sender.frameId;
       if (targetTabId == null) {
         return Promise.resolve({ ok: false, message: "找不到活动标签页" });
       }
-      return fillProfileInTab(targetTabId, targetFrameId, msg.itemId, msg.tabUrl || "");
+      return fillProfileInTab(targetTabId, targetFrameId, msg.itemId, privileged ? msg.tabUrl || "" : sourceUrl);
     }
 
     case "bw:form_submitted": {
@@ -411,42 +492,43 @@ browser.runtime.onMessage.addListener((msg, sender) => {
         tabId == null ||
         bridgeState.session !== "unlocked" ||
         !msg.password ||
-        !msg.url ||
-        !msg.url.startsWith("http")
+        !webOrigin(sourceUrl) ||
+        webOrigin(msg.url) !== webOrigin(sourceUrl)
       ) {
         return Promise.resolve({ ok: false });
       }
+      const generation = bridgeGeneration;
       return sendNative(
         "check_save_candidate",
-        { url: msg.url, username: msg.username || "" },
+        {
+          url: sourceUrl,
+          username: msg.username || "",
+          password: msg.password,
+        },
         2500
       ).then((check) => {
-        if (!check || !check.ok || !check.data || !check.data.shouldPrompt) {
+        if (generation !== bridgeGeneration || bridgeState.session !== "unlocked" ||
+            !check || !check.ok || !check.data || !check.data.shouldPrompt) {
           return { ok: false };
         }
         clearPendingSaveForTab(tabId);
         const timer = setTimeout(() => clearPendingSaveForTab(tabId), 45000);
+        const mode = check.data.mode === "update" ? "update" : "create";
+        const existingId = check.data.existingId || null;
         const suggestedName = check.data.suggestedName || msg.title || "新建网站";
         pendingSaveByTab.set(tabId, {
-          url: msg.url,
+          url: sourceUrl,
+          frameId: sender.frameId ?? 0,
           name: suggestedName,
           suggestedName,
+          mode,
+          existingId,
           username: msg.username || "",
           password: msg.password,
           timer,
         });
         // Also trigger banner immediately in case SPA login does not reload the document!
-        setTimeout(() => {
-          if (pendingSaveByTab.has(tabId)) {
-            browser.tabs
-              .sendMessage(tabId, {
-                type: "bw:show_save_banner",
-                username: msg.username || "",
-                host: suggestedName,
-              })
-              .catch(() => {});
-          }
-        }, 700);
+        setTimeout(() => showPendingSaveBanner(tabId), 700);
         return { ok: true };
       });
     }
@@ -456,6 +538,17 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       if (tabId == null) return Promise.resolve({ ok: false });
       const entry = pendingSaveByTab.get(tabId);
       if (!entry) return Promise.resolve({ ok: false, message: "待保存信息已过期" });
+      if (webOrigin(sourceUrl) !== webOrigin(entry.url) || (sender.frameId ?? 0) !== entry.frameId) {
+        return Promise.resolve({ ok: false, error: "originChanged" });
+      }
+      if (entry.mode === "update" && entry.existingId) {
+        const updatePayload = {
+          id: entry.existingId,
+          password: entry.password,
+        };
+        clearPendingSaveForTab(tabId);
+        return sendNative("update_login_password", updatePayload, 10000);
+      }
       const payload = {
         name: entry.name,
         username: entry.username,
@@ -473,7 +566,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     }
 
     case "bw:inline_query": {
-      const url = msg.url || (sender.tab && sender.tab.url) || "";
+      const url = privileged ? msg.url || "" : sourceUrl;
       if (!bridgeState.desktopRunning || bridgeState.session === "offline") {
         return Promise.resolve({ ok: true, state: bridgeState, matches: [] });
       }
@@ -490,7 +583,31 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     default:
       return undefined;
   }
+}
+
+browser.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  const result = handleRuntimeMessage(msg, sender);
+  if (result && typeof result.then === "function") {
+    result
+      .then((val) => sendResponse(val))
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          error: "internal",
+          message: String((err && err.message) || err),
+        })
+      );
+    return true;
+  }
+  return undefined;
 });
+
+if (browser.runtime && browser.runtime.onInstalled) {
+  browser.runtime.onInstalled.addListener(() => {
+    setupContextMenus();
+    ensurePort();
+  });
+}
 
 setupContextMenus();
 ensurePort();

@@ -1,2 +1,7 @@
 *.zip
 *.xpi
+*.crx
+*.pem
+dist/
+*updates*.xml
+*updates*.json

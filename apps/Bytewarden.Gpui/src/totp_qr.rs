@@ -185,7 +185,42 @@ fn read_clipboard_image_bytes() -> Result<Vec<u8>, String> {
     Err("剪贴板中没有图片。请先使用 Win+Shift+S 截取二维码后再点击识别。".to_owned())
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn read_clipboard_image_bytes() -> Result<Vec<u8>, String> {
+    use std::process::{Command, Stdio};
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && let Ok(out) = Command::new("wl-paste")
+            .args(["--type", "image/png"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        && out.status.success()
+        && out.stdout.len() > 16
+        && out.stdout.len() <= MAX_IMAGE_FILE_BYTES as usize
+    {
+        return Ok(out.stdout);
+    }
+
+    if std::env::var_os("DISPLAY").is_some()
+        && let Ok(out) = Command::new("xclip")
+            .args(["-selection", "clipboard", "-t", "image/png", "-o"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        && out.status.success()
+        && out.stdout.len() > 16
+        && out.stdout.len() <= MAX_IMAGE_FILE_BYTES as usize
+    {
+        return Ok(out.stdout);
+    }
+
+    Err("剪贴板中未检测到二维码图片（Wayland 需 wl-clipboard，X11 需 xclip，或直接从图片文件识别）。".to_owned())
+}
+
+#[cfg(not(any(windows, unix)))]
 fn read_clipboard_image_bytes() -> Result<Vec<u8>, String> {
     Err("当前平台暂不支持从剪贴板读取图片。".to_owned())
 }

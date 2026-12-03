@@ -122,7 +122,7 @@ pub unsafe extern "C" fn bw_vault_export(
                 .export_personal(&session.client, format, path, request_id)
                 .await
         }));
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         if session.unlock_data.is_none() && !remove_cached_vault(session) {
             return vault_error("cacheRevocationFailed");
         }

@@ -235,6 +235,15 @@ jobs:
           fail-on-cache-miss: false
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 5
+      - name: Browser extension security regressions
+        shell: pwsh
+        run: |
+          node --check apps/Bytewarden.Extension/background.js
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node --check apps/Bytewarden.Extension/content.js
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node --test scripts/test-extension-security.mjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Format GPUI workspace
         shell: pwsh
         run: |
@@ -260,12 +269,17 @@ jobs:
           if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'GPUI release executable was not produced.' }
           $stage = Join-Path $env:GITHUB_WORKSPACE 'work/gpui-release'
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          python scripts/package-extensions.py --self-test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item -LiteralPath $binary -Destination (Join-Path $stage 'Bytewarden-GPUI-Preview.exe')
           Copy-Item -LiteralPath 'apps/Bytewarden.Gpui/README.md' -Destination (Join-Path $stage 'README.md')
+          $extStage = Join-Path $stage 'Extension'
+          New-Item -ItemType Directory -Force -Path $extStage | Out-Null
+          Copy-Item -Path 'apps/Bytewarden.Extension/*' -Destination $extStage -Recurse -Force
           $hash = (Get-FileHash -LiteralPath (Join-Path $stage 'Bytewarden-GPUI-Preview.exe') -Algorithm SHA256).Hash
           $size = (Get-Item -LiteralPath (Join-Path $stage 'Bytewarden-GPUI-Preview.exe')).Length
           if ($size -lt 1048576) { throw "Unexpectedly small GPUI executable: $size bytes." }
-          Compress-Archive -LiteralPath (Join-Path $stage 'Bytewarden-GPUI-Preview.exe'), (Join-Path $stage 'README.md') -DestinationPath 'work/Bytewarden-GPUI-Preview-windows-x64.zip' -CompressionLevel Optimal -Force
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath 'work/Bytewarden-GPUI-Preview-windows-x64.zip' -CompressionLevel Optimal -Force
           @('## GPUI Windows x64 preview', "- Executable SHA-256: $hash", "- Executable size: $size bytes", '- Unit tests and strict Clippy completed in this job.') |
             Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
           "path=$env:GITHUB_WORKSPACE\work\Bytewarden-GPUI-Preview-windows-x64.zip" | Add-Content -LiteralPath $env:GITHUB_OUTPUT

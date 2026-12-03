@@ -32,6 +32,17 @@ impl CipherRepository {
             .cloned())
     }
 
+    pub(super) fn find_many<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Vec<Cipher>, RepositoryError> {
+        let guard = self.ciphers.read().map_err(|_| unavailable())?;
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| guard.get(id).cloned())
+            .collect())
+    }
+
     pub(super) fn snapshot(&self) -> Result<Vec<Cipher>, RepositoryError> {
         // Callers need owned ciphertexts, not a second hash table and duplicate string keys.
         Ok(self

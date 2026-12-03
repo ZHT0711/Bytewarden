@@ -310,26 +310,19 @@ impl FaviconCache {
         server_url: String,
         registration: AbortRegistration,
     ) -> Option<Arc<RenderImage>> {
+        let decode_executor = executor.clone();
         let request = with_worker_permit(
             self.workers.clone(),
             move |permit| async move {
-                let (sender, receiver) = futures::channel::oneshot::channel();
-                std::thread::Builder::new()
-                    .name("bytewarden-website-icon".into())
-                    .stack_size(256 * 1024)
-                    .spawn(move || {
-                        let _permit = permit;
-                        let result = desktop::fetch_website_icon(&host, server_mode, &server_url)
-                            .ok()
-                            .flatten();
-                        let _ = sender.send(result);
-                    })
-                    .ok()?;
-                let (mime, bytes) = receiver.await.ok()??;
+                let _permit = permit;
+                let (mime, bytes) =
+                    desktop::fetch_website_icon_async(host, server_mode, server_url).await?;
                 if !supported_image_type(&mime) {
                     return None;
                 }
-                decode_icon(&bytes, &mime)
+                decode_executor
+                    .spawn(async move { decode_icon(&bytes, &mime) })
+                    .await
             },
             || executor.timer(REQUEST_TIMEOUT),
         );

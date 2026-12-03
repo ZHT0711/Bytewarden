@@ -121,6 +121,44 @@ pub struct VaultFolder {
     pub name: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VaultHealthIssue {
+    Compromised(u32),
+    Weak,
+    Reused(usize),
+    MissingTwoFactor,
+    InsecureHttp,
+    Stale,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultHealthFinding {
+    pub item_id: String,
+    pub name: String,
+    pub subtitle: String,
+    pub issues: Vec<VaultHealthIssue>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultHealthReport {
+    pub total_logins: usize,
+    pub scanned_logins: usize,
+    pub skipped_reprompt: usize,
+    pub checked_breaches: bool,
+    pub breach_check_errors: usize,
+    pub score: u8,
+    pub compromised_count: usize,
+    pub weak_count: usize,
+    pub reused_count: usize,
+    pub missing_2fa_count: usize,
+    pub http_count: usize,
+    pub stale_count: usize,
+    pub findings: Vec<VaultHealthFinding>,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultOverview {
@@ -768,6 +806,527 @@ impl VaultCache {
             Some(value) => VaultTotp::Ready { value },
             None => VaultTotp::Invalid,
         })
+    }
+
+    /// Zero-retention single-pass security audit over cached Login ciphers.
+    /// Avoids per-item FFI JSON round-trips and `DisplayField` / `PasswordHistory` allocations,
+    /// batch-decrypts in bounded chunks, deduplicates `(password, username)` strength evaluations
+    /// via ephemeral 128-bit CSPRNG SipHash tags, parallelizes `zxcvbn` across worker threads, and
+    /// batches HIBP k-anonymity prefix queries concurrently while wiping decrypted secrets immediately.
+    pub(crate) async fn audit_logins(
+        &self,
+        client: &Client,
+        check_exposed: bool,
+        is_cancelled: impl Fn() -> bool + Sync,
+    ) -> Result<VaultHealthReport, VaultError> {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        use zeroize::{Zeroize, Zeroizing};
+
+        const AUDIT_CHUNK_SIZE: usize = 96;
+
+        if self.write_uncertain {
+            return Err(VaultError::NotSynced);
+        }
+        let overview = self.overview()?;
+        let s1 = RandomState::new();
+        let s2 = RandomState::new();
+        let now_ts = Utc::now().timestamp();
+        let risk_svc = client.vault().cipher_risk();
+        let cipher_svc = client.vault().ciphers();
+
+        #[derive(Clone)]
+        struct CandidateMeta {
+            id: String,
+            name: String,
+            subtitle: String,
+            revision_date: String,
+        }
+
+        struct EntryMeta {
+            id: String,
+            name: String,
+            subtitle: String,
+            pw_tag: Option<(u64, u64)>,
+            strength_tag: Option<(u64, u64)>,
+            missing_2fa: bool,
+            http: bool,
+            stale: bool,
+        }
+
+        struct RiskJob {
+            job_id: Uuid,
+            pw_tag: (u64, u64),
+            strength_tag: (u64, u64),
+            need_hibp: bool,
+            details: bitwarden_vault::CipherLoginDetails,
+        }
+
+        let pair_tag = |pw: &str, user: Option<&str>| -> (u64, u64) {
+            let hash_one = |state: &RandomState| {
+                let mut h = state.build_hasher();
+                h.write_usize(pw.len());
+                h.write(pw.as_bytes());
+                match user {
+                    Some(u) if !u.is_empty() => {
+                        h.write_u8(1);
+                        h.write_usize(u.len());
+                        h.write(u.as_bytes());
+                    }
+                    _ => h.write_u8(0),
+                }
+                h.finish()
+            };
+            (hash_one(&s1), hash_one(&s2))
+        };
+
+        let mut total_logins = 0usize;
+        let mut scanned_logins = 0usize;
+        let mut skipped_reprompt = 0usize;
+        let mut breach_check_errors = 0usize;
+        let mut candidates = Vec::new();
+
+        for item in &overview.items {
+            if item.deleted || item.restricted || item.item_type != 1 {
+                continue;
+            }
+            total_logins += 1;
+            if item.reprompt {
+                skipped_reprompt += 1;
+                continue;
+            }
+            candidates.push(CandidateMeta {
+                id: item.id.clone(),
+                name: item.name.clone(),
+                subtitle: item.subtitle.clone(),
+                revision_date: item.revision_date.clone(),
+            });
+        }
+
+        if is_cancelled() {
+            return Err(VaultError::Cancelled);
+        }
+
+        let all_ciphers = self
+            .ciphers
+            .find_many(candidates.iter().map(|c| c.id.as_str()))
+            .map_err(|_| VaultError::Internal)?;
+        let mut meta_by_id: HashMap<String, CandidateMeta> =
+            candidates.into_iter().map(|m| (m.id.clone(), m)).collect();
+
+        let mut tag_counts: HashMap<(u64, u64), usize> = HashMap::new();
+        let mut tag_breaches: HashMap<(u64, u64), Option<u32>> = HashMap::new();
+        let mut strength_cache: HashMap<(u64, u64), bool> = HashMap::new();
+        let mut entries = Vec::with_capacity(all_ciphers.len());
+        let mut next_job_seq = 1u128;
+
+        let worker_cap = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .clamp(1, 8);
+
+        for cipher_chunk in all_ciphers.chunks(AUDIT_CHUNK_SIZE) {
+            if is_cancelled() {
+                return Err(VaultError::Cancelled);
+            }
+            let Ok(decrypted) = cipher_svc
+                .decrypt_list_full_with_failures(cipher_chunk.to_vec().into())
+                .await
+            else {
+                continue;
+            };
+
+            let mut jobs: Vec<RiskJob> = Vec::new();
+            let mut staged_strength: HashSet<(u64, u64)> = HashSet::new();
+            let mut staged_hibp: HashSet<(u64, u64)> = HashSet::new();
+
+            for mut view in decrypted.successes {
+                let Some(meta) = view
+                    .id
+                    .map(|id| id.to_string())
+                    .and_then(|id| meta_by_id.remove(&id))
+                else {
+                    scrub_cipher_view(&mut view);
+                    continue;
+                };
+                scanned_logins += 1;
+
+                let allow_secrets = view.view_password && !view.partial;
+                let mut pw_tag = None;
+                let mut strength_tag = None;
+                let mut missing_2fa = true;
+                let mut http = false;
+                let mut pw_rev_ts: Option<i64> = None;
+                let mut has_pw = false;
+
+                if let Some(login) = view.login.as_mut() {
+                    let has_totp = login.totp.as_deref().is_some_and(|t| !t.trim().is_empty());
+                    if let Some(mut totp_secret) = login.totp.take() {
+                        totp_secret.zeroize();
+                    }
+                    let has_passkey = login
+                        .fido2_credentials
+                        .as_ref()
+                        .is_some_and(|creds| !creds.is_empty());
+                    missing_2fa = !has_totp && !has_passkey;
+                    pw_rev_ts = login.password_revision_date.map(|d| d.timestamp());
+
+                    for uri in login.uris.iter().flatten() {
+                        if let Some(raw_uri) = uri.uri.as_deref() {
+                            if is_remote_http_uri(raw_uri) {
+                                http = true;
+                            }
+                        }
+                    }
+
+                    let username = login.username.take().map(Zeroizing::new);
+                    if let Some(raw_pw) = login.password.take() {
+                        let pw = Zeroizing::new(raw_pw);
+                        if allow_secrets && !pw.is_empty() {
+                            has_pw = true;
+                            let mut h1 = s1.build_hasher();
+                            h1.write(pw.as_bytes());
+                            let mut h2 = s2.build_hasher();
+                            h2.write(pw.as_bytes());
+                            let ptag = (h1.finish(), h2.finish());
+                            *tag_counts.entry(ptag).or_insert(0) += 1;
+                            pw_tag = Some(ptag);
+
+                            let user_ref = username
+                                .as_ref()
+                                .map(|u| u.as_str())
+                                .filter(|u| !u.is_empty());
+                            let stag = pair_tag(pw.as_str(), user_ref);
+                            strength_tag = Some(stag);
+
+                            let need_strength =
+                                !strength_cache.contains_key(&stag) && staged_strength.insert(stag);
+                            let need_hibp = check_exposed
+                                && !tag_breaches.contains_key(&ptag)
+                                && staged_hibp.insert(ptag);
+
+                            if need_strength || need_hibp {
+                                let job_id = Uuid::from_u128(next_job_seq);
+                                next_job_seq += 1;
+                                jobs.push(RiskJob {
+                                    job_id,
+                                    pw_tag: ptag,
+                                    strength_tag: stag,
+                                    need_hibp,
+                                    details: bitwarden_vault::CipherLoginDetails {
+                                        id: bitwarden_vault::CipherId::new(job_id),
+                                        password: pw.as_str().to_owned(),
+                                        username: user_ref.map(str::to_owned),
+                                    },
+                                });
+                            }
+                        }
+                    }
+                }
+                scrub_cipher_view(&mut view);
+
+                let stale = if has_pw {
+                    match pw_rev_ts {
+                        Some(ts) => now_ts.saturating_sub(ts) > 365 * 86_400,
+                        None => chrono::DateTime::parse_from_rfc3339(&meta.revision_date)
+                            .ok()
+                            .is_some_and(|dt| now_ts.saturating_sub(dt.timestamp()) > 365 * 86_400),
+                    }
+                } else {
+                    false
+                };
+
+                entries.push(EntryMeta {
+                    id: meta.id,
+                    name: meta.name,
+                    subtitle: meta.subtitle,
+                    pw_tag,
+                    strength_tag,
+                    missing_2fa,
+                    http,
+                    stale,
+                });
+            }
+
+            if !jobs.is_empty() {
+                if is_cancelled() {
+                    for mut job in jobs {
+                        job.details.password.zeroize();
+                    }
+                    return Err(VaultError::Cancelled);
+                }
+
+                type AuditJobMeta = ((u64, u64), (u64, u64), bool);
+                let mut job_meta: HashMap<Uuid, AuditJobMeta> = HashMap::with_capacity(jobs.len());
+                let mut details_batch = Vec::with_capacity(jobs.len());
+                for job in jobs {
+                    job_meta.insert(job.job_id, (job.pw_tag, job.strength_tag, job.need_hibp));
+                    details_batch.push(job.details);
+                }
+
+                let results = if check_exposed {
+                    let options = bitwarden_vault::CipherRiskOptions {
+                        password_map: None,
+                        check_exposed: true,
+                        hibp_base_url: None,
+                    };
+                    risk_svc
+                        .compute_risk(details_batch, options)
+                        .await
+                        .unwrap_or_default()
+                } else if details_batch.len() <= 2 || worker_cap <= 1 {
+                    let options = bitwarden_vault::CipherRiskOptions {
+                        password_map: None,
+                        check_exposed: false,
+                        hibp_base_url: None,
+                    };
+                    risk_svc
+                        .compute_risk(details_batch, options)
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    let workers = worker_cap.min(details_batch.len());
+                    let sub_size = details_batch.len().div_ceil(workers);
+                    let mut iter = details_batch.into_iter();
+                    let mut handles = Vec::with_capacity(workers);
+                    for _ in 0..workers {
+                        let sub: Vec<_> = iter.by_ref().take(sub_size).collect();
+                        if sub.is_empty() {
+                            break;
+                        }
+                        let worker_client = client.clone();
+                        handles.push(tokio::task::spawn_blocking(move || {
+                            let options = bitwarden_vault::CipherRiskOptions {
+                                password_map: None,
+                                check_exposed: false,
+                                hibp_base_url: None,
+                            };
+                            block_on_local_future(
+                                worker_client
+                                    .vault()
+                                    .cipher_risk()
+                                    .compute_risk(sub, options),
+                            )
+                            .unwrap_or_default()
+                        }));
+                    }
+                    let mut merged = Vec::new();
+                    for handle in handles {
+                        if let Ok(part) = handle.await {
+                            merged.extend(part);
+                        }
+                    }
+                    merged
+                };
+
+                for res in results {
+                    let uid = Uuid::from(res.id);
+                    let Some(&(ptag, stag, need_hibp)) = job_meta.get(&uid) else {
+                        continue;
+                    };
+                    strength_cache
+                        .entry(stag)
+                        .or_insert(res.password_strength <= 2);
+                    if need_hibp {
+                        match res.exposed_result {
+                            bitwarden_vault::ExposedPasswordResult::Found(count) => {
+                                tag_breaches.insert(ptag, (count > 0).then_some(count));
+                            }
+                            bitwarden_vault::ExposedPasswordResult::Error(_) => {
+                                breach_check_errors += 1;
+                                tag_breaches.insert(ptag, None);
+                            }
+                            _ => {
+                                tag_breaches.insert(ptag, None);
+                            }
+                        }
+                    }
+                }
+            }
+
+            tokio::task::yield_now().await;
+        }
+
+        let mut compromised_count = 0usize;
+        let mut weak_count = 0usize;
+        let mut reused_count = 0usize;
+        let mut missing_2fa_count = 0usize;
+        let mut http_count = 0usize;
+        let mut stale_count = 0usize;
+        let mut findings = Vec::new();
+
+        for entry in entries {
+            let mut issues = Vec::new();
+            if let Some(tag) = entry.pw_tag {
+                if let Some(Some(breaches)) = tag_breaches.get(&tag) {
+                    compromised_count += 1;
+                    issues.push(VaultHealthIssue::Compromised(*breaches));
+                }
+            }
+            if entry
+                .strength_tag
+                .and_then(|stag| strength_cache.get(&stag).copied())
+                .unwrap_or(false)
+            {
+                weak_count += 1;
+                issues.push(VaultHealthIssue::Weak);
+            }
+            if let Some(tag) = entry.pw_tag {
+                if let Some(&count) = tag_counts.get(&tag) {
+                    if count > 1 {
+                        reused_count += 1;
+                        issues.push(VaultHealthIssue::Reused(count));
+                    }
+                }
+            }
+            if entry.missing_2fa {
+                missing_2fa_count += 1;
+                issues.push(VaultHealthIssue::MissingTwoFactor);
+            }
+            if entry.http {
+                http_count += 1;
+                issues.push(VaultHealthIssue::InsecureHttp);
+            }
+            if entry.stale {
+                stale_count += 1;
+                issues.push(VaultHealthIssue::Stale);
+            }
+            if !issues.is_empty() {
+                findings.push(VaultHealthFinding {
+                    item_id: entry.id,
+                    name: entry.name,
+                    subtitle: entry.subtitle,
+                    issues,
+                });
+            }
+        }
+
+        findings.sort_by(|a, b| {
+            let rank = |issues: &[VaultHealthIssue]| {
+                let breached = issues
+                    .iter()
+                    .filter(|i| matches!(i, VaultHealthIssue::Compromised(_)))
+                    .count();
+                let high = issues
+                    .iter()
+                    .filter(|i| matches!(i, VaultHealthIssue::Weak | VaultHealthIssue::Reused(_)))
+                    .count();
+                (breached, high, issues.len())
+            };
+            rank(&b.issues)
+                .cmp(&rank(&a.issues))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+
+        let score = if scanned_logins == 0 {
+            100
+        } else {
+            let denom = scanned_logins as f32;
+            let penalty = (compromised_count as f32 / denom) * 60.0
+                + (weak_count as f32 / denom) * 45.0
+                + (reused_count as f32 / denom) * 35.0
+                + (missing_2fa_count as f32 / denom) * 12.0
+                + (http_count as f32 / denom) * 8.0
+                + (stale_count as f32 / denom) * 6.0;
+            (100.0 - penalty).round().clamp(0.0, 100.0) as u8
+        };
+
+        Ok(VaultHealthReport {
+            total_logins,
+            scanned_logins,
+            skipped_reprompt,
+            checked_breaches: check_exposed,
+            breach_check_errors,
+            score,
+            compromised_count,
+            weak_count,
+            reused_count,
+            missing_2fa_count,
+            http_count,
+            stale_count,
+            findings,
+        })
+    }
+}
+
+fn scrub_cipher_view(view: &mut CipherView) {
+    use zeroize::Zeroize;
+
+    if let Some(login) = view.login.as_mut() {
+        if let Some(mut pw) = login.password.take() {
+            pw.zeroize();
+        }
+        if let Some(mut totp) = login.totp.take() {
+            totp.zeroize();
+        }
+        if let Some(mut user) = login.username.take() {
+            user.zeroize();
+        }
+    }
+    if let Some(mut hist) = view.password_history.take() {
+        for entry in &mut hist {
+            entry.password.zeroize();
+        }
+    }
+    if let Some(mut notes) = view.notes.take() {
+        notes.zeroize();
+    }
+    if let Some(mut fields) = view.fields.take() {
+        for field in &mut fields {
+            if let Some(mut val) = field.value.take() {
+                val.zeroize();
+            }
+        }
+    }
+}
+
+fn block_on_local_future<F: std::future::Future>(fut: F) -> F::Output {
+    use std::{
+        sync::Arc,
+        task::{Context, Poll, Wake, Waker},
+        thread::{self, Thread},
+    };
+
+    struct ThreadWaker(Thread);
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
+
+fn is_remote_http_uri(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if !trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Domain(d)) => {
+            let lower = d.trim_end_matches('.').to_ascii_lowercase();
+            lower != "localhost" && !lower.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => !ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => !ip.is_loopback(),
+        None => false,
     }
 }
 
@@ -1495,5 +2054,78 @@ mod tests {
         assert!(restricted.password_history.is_empty());
         assert!(restricted.password_revision_date.is_none());
         assert!(restricted.password_strength.is_none());
+    }
+
+    #[tokio::test]
+    async fn audit_logins_batches_chunks_deduplicates_strength_and_detects_risks() {
+        let client = Client::init_test_account(test_bitwarden_com_account()).await;
+
+        let mut weak_reused_a = test_view();
+        weak_reused_a.name = "Alpha HTTP".into();
+        weak_reused_a.revision_date = "2023-01-01T00:00:00Z".parse().unwrap();
+        {
+            let login = weak_reused_a.login.as_mut().unwrap();
+            login.username = Some("alice@example.com".into());
+            login.password = Some("password123".into());
+            login.uris.as_mut().unwrap()[0].uri = Some("http://legacy.example.com/login".into());
+        }
+
+        let mut weak_reused_b = test_view();
+        weak_reused_b.name = "Beta Reuse".into();
+        {
+            let login = weak_reused_b.login.as_mut().unwrap();
+            login.username = Some("alice@example.com".into());
+            login.password = Some("password123".into());
+            login.totp = Some("JBSWY3DPEHPK3PXP".into());
+        }
+
+        let mut healthy = test_view();
+        healthy.name = "Gamma Strong".into();
+        {
+            let login = healthy.login.as_mut().unwrap();
+            login.username = Some("bob@example.com".into());
+            login.password = Some("X9!vQ2#mK8$pL4&zR7*wT5^nB3".into());
+            login.totp = Some("JBSWY3DPEHPK3PXP".into());
+        }
+
+        let mut reprompt_item = test_view();
+        reprompt_item.name = "Protected".into();
+        reprompt_item.reprompt = bitwarden_vault::CipherRepromptType::Password;
+
+        let mut response = response_for(&client, weak_reused_a).await;
+        for extra in [weak_reused_b, healthy, reprompt_item] {
+            let enc = client
+                .vault()
+                .ciphers()
+                .encrypt(extra)
+                .await
+                .unwrap()
+                .cipher;
+            let raw: CipherDetailsResponseModel =
+                serde_json::from_value(serde_json::to_value(enc).unwrap()).unwrap();
+            response.ciphers.as_mut().unwrap().push(raw);
+        }
+
+        let cache = VaultCache::from_response(&client, response, &mut None)
+            .await
+            .unwrap();
+
+        let report = cache.audit_logins(&client, false, || false).await.unwrap();
+        assert_eq!(report.total_logins, 4);
+        assert_eq!(report.scanned_logins, 3);
+        assert_eq!(report.skipped_reprompt, 1);
+        assert_eq!(report.weak_count, 2);
+        assert_eq!(report.reused_count, 2);
+        assert_eq!(report.missing_2fa_count, 1);
+        assert_eq!(report.http_count, 1);
+        assert_eq!(report.stale_count, 1);
+        assert_eq!(report.findings.len(), 2);
+
+        let err = cache
+            .audit_logins(&client, false, || true)
+            .await
+            .err()
+            .expect("cancelled audit should return error");
+        assert!(matches!(err, VaultError::Cancelled));
     }
 }

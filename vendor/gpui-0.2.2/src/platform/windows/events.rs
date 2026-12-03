@@ -189,6 +189,7 @@ impl WindowsWindowInner {
             if let Some(request_frame) = lock.callbacks.request_frame.take() {
                 lock.restore_from_minimized = Some(request_frame);
             }
+            lock.renderer.trim_for_background(false);
             return Some(0);
         }
 
@@ -1232,6 +1233,8 @@ impl WindowsWindowInner {
     fn handle_window_visibility_changed(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
         if wparam.0 == 1 {
             self.draw_window(handle, false);
+        } else {
+            self.state.borrow_mut().renderer.trim_for_background(true);
         }
         None
     }

@@ -58,7 +58,7 @@ pub(super) fn identity(server: &super::AuthServer, email: &str, device: &str) ->
 
 pub(super) fn load(identity: &str) -> Option<Zeroizing<String>> {
     let now = now()?;
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     if crate::local_cache::is_configured() {
         let encoded = crate::local_cache::load_two_factor(identity)?;
         let record = serde_json::from_slice::<RememberedToken>(&encoded).ok();
@@ -97,7 +97,7 @@ pub(super) fn save(identity: &str, token: &str) {
     if !record.valid(identity, issued_at) {
         return;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     if crate::local_cache::is_configured() {
         if let Ok(encoded) = serde_json::to_vec(&record).map(Zeroizing::new) {
             crate::local_cache::save_two_factor(identity, &encoded);
@@ -115,7 +115,7 @@ pub(super) fn clear(identity: &str) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(identity);
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     crate::local_cache::remove_two_factor(identity);
 }
 
@@ -169,7 +169,7 @@ mod tests {
         assert!(!record.valid("account", 101));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[test]
     fn persisted_expiry_and_binding_are_enforced_on_the_actual_load_path() {
         // Isolate the process-wide Windows storage configuration from other tests.

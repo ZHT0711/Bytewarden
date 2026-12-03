@@ -23,6 +23,7 @@ bitwarden-crypto.workspace = true
 bitwarden-crypto-sync-handler.workspace = true
 bitwarden-generators.workspace = true
 bitwarden-fido.workspace = true
+bitwarden-sensitive-value.workspace = true
 bw-sdk-core = { workspace = true, features = ["internal"] }
 bytes.workspace = true
 cbc.workspace = true
@@ -46,11 +47,13 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-bitwarden-sensitive-value.workspace = true
 win_webauthn = { path = "../../vendor/win_webauthn" }
 windows = { version = "0.62.2", features = ["Security_Credentials", "Security_Cryptography", "Storage_Streams", "UI", "Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_WinRT", "Win32_UI_WindowsAndMessaging"] }
 windows-core = "0.62.2"
 windows-future = "0.3.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 wiremock = "0.6.5"

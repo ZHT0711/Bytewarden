@@ -117,10 +117,106 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+mod platform {
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
+
+    const DESKTOP_FILE_NAME: &str = "bytewarden-gpui.desktop";
+
+    fn autostart_path() -> Option<PathBuf> {
+        let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .map(|h| h.join(".config"))
+            })?;
+        Some(config_dir.join("autostart").join(DESKTOP_FILE_NAME))
+    }
+
+    pub(super) fn desktop_exec_line(executable: &Path) -> Option<String> {
+        let exe_str = executable.to_str()?;
+        if exe_str.is_empty() || exe_str.contains(['\n', '\r', '\0']) {
+            return None;
+        }
+        let escaped = exe_str.replace('\\', "\\\\").replace('"', "\\\"");
+        Some(format!("Exec=\"{escaped}\" --start-in-tray"))
+    }
+
+    pub(super) fn desktop_entry_contents(executable: &Path) -> Option<String> {
+        let exec = desktop_exec_line(executable)?;
+        Some(format!(
+            "[Desktop Entry]\nType=Application\nVersion=1.0\nName=Bytewarden\nComment=Bytewarden Vault Client\n{exec}\nTerminal=false\nStartupNotify=false\nX-GNOME-Autostart-enabled=true\n"
+        ))
+    }
+
+    pub(super) fn entry_matches_executable(contents: &str, executable: &Path) -> bool {
+        let Some(expected_exec) = desktop_exec_line(executable) else {
+            return false;
+        };
+        let mut has_exec = false;
+        for raw_line in contents.lines() {
+            let line = raw_line.trim();
+            if line.starts_with("Hidden=") && line.eq_ignore_ascii_case("Hidden=true") {
+                return false;
+            }
+            if line.starts_with("X-GNOME-Autostart-enabled=")
+                && line.eq_ignore_ascii_case("X-GNOME-Autostart-enabled=false")
+            {
+                return false;
+            }
+            if line.starts_with("Exec=") {
+                if line != expected_exec {
+                    return false;
+                }
+                has_exec = true;
+            }
+        }
+        has_exec
+    }
+
+    pub(super) fn set_enabled(enabled: bool) -> Result<(), String> {
+        let path =
+            autostart_path().ok_or_else(|| "无法定位 XDG autostart 配置目录。".to_owned())?;
+        if enabled {
+            let executable =
+                std::env::current_exe().map_err(|e| format!("无法获取应用路径：{e}"))?;
+            let contents = desktop_entry_contents(&executable)
+                .ok_or_else(|| "应用路径包含无效字符，无法写入 XDG 自启动配置。".to_owned())?;
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("无法创建 autostart 目录：{e}"))?;
+            }
+            fs::write(&path, contents).map_err(|e| format!("写入 XDG 自启动文件失败：{e}"))
+        } else {
+            match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!("移除 XDG 自启动文件失败：{e}")),
+            }
+        }
+    }
+
+    pub(super) fn is_enabled() -> bool {
+        let Some(path) = autostart_path() else {
+            return false;
+        };
+        let Ok(contents) = fs::read_to_string(path) else {
+            return false;
+        };
+        std::env::current_exe()
+            .is_ok_and(|executable| entry_matches_executable(&contents, &executable))
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
 mod platform {
     pub(super) fn set_enabled(_: bool) -> Result<(), String> {
-        Err("Windows 自启动仅在 Windows 上可用。".into())
+        Err("当前平台暂不支持开机自启动。".into())
     }
 
     pub(super) fn is_enabled() -> bool {
@@ -181,12 +277,25 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod platform_tests {
-    #[cfg(not(windows))]
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::platform::{desktop_entry_contents, entry_matches_executable};
+    use std::path::Path;
+
     #[test]
-    fn startup_integration_is_unavailable_off_windows() {
-        assert!(!super::is_enabled());
-        assert!(super::set_enabled(true).is_err());
+    fn xdg_autostart_entry_quotes_executable_and_verifies_exact_command() {
+        let exe = Path::new("/opt/Bytewarden App/bytewarden-gpui-preview");
+        let contents = desktop_entry_contents(exe).expect("valid desktop entry");
+        assert!(
+            contents
+                .contains("Exec=\"/opt/Bytewarden App/bytewarden-gpui-preview\" --start-in-tray")
+        );
+        assert!(entry_matches_executable(&contents, exe));
+        assert!(!entry_matches_executable(
+            &contents,
+            Path::new("/usr/bin/bytewarden-gpui-preview")
+        ));
+        let disabled = format!("{contents}Hidden=true\n");
+        assert!(!entry_matches_executable(&disabled, exe));
     }
 }

@@ -5,6 +5,13 @@ pub(crate) enum CloseDecision {
     KeepOpen,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrayAction {
+    Lock,
+    Sync,
+    QuickGeneratePassword,
+}
+
 pub(crate) fn close_decision(
     keep_in_tray: bool,
     tray_registered: bool,
@@ -42,7 +49,7 @@ const WM_CONTEXTMENU: u32 = 0x007b;
 
 #[cfg(windows)]
 mod windows {
-    use super::{TrayEvent, tray_event};
+    use super::{TrayAction, TrayEvent, tray_event};
     use gpui::Window;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::{
@@ -72,6 +79,9 @@ mod windows {
     const RESTORE_COMMAND: usize = 1;
     const EXIT_COMMAND: usize = 2;
     const LOCK_COMMAND: usize = 3;
+    const SYNC_COMMAND: usize = 4;
+    const QUICK_GEN_COMMAND: usize = 5;
+    const MF_SEPARATOR: u32 = 0x0800;
     const NIM_ADD: u32 = 0;
     const NIM_DELETE: u32 = 2;
     const NIM_SETVERSION: u32 = 4;
@@ -167,7 +177,7 @@ mod windows {
         hidden: Cell<bool>,
         exit_requested: AtomicBool,
         taskbar_created: u32,
-        lock_current: Box<dyn Fn()>,
+        on_action: Box<dyn Fn(TrayAction)>,
         #[cfg(test)]
         shell_result: Cell<Option<bool>>,
         #[cfg(test)]
@@ -274,15 +284,22 @@ mod windows {
                 return;
             }
             let restore_label: Vec<u16> = "打开 Bytewarden\0".encode_utf16().collect();
+            let gen_label: Vec<u16> = "快速生成并复制强密码\0".encode_utf16().collect();
+            let sync_label: Vec<u16> = "立即同步保险库\0".encode_utf16().collect();
             let lock_label: Vec<u16> = "锁定当前账户\0".encode_utf16().collect();
             let exit_label: Vec<u16> = "退出 Bytewarden\0".encode_utf16().collect();
             let appended = unsafe {
                 AppendMenuW(menu, 0, RESTORE_COMMAND, restore_label.as_ptr()) != 0
+                    && AppendMenuW(menu, 0, QUICK_GEN_COMMAND, gen_label.as_ptr()) != 0
+                    && AppendMenuW(menu, MF_SEPARATOR, 0, null()) != 0
+                    && AppendMenuW(menu, 0, SYNC_COMMAND, sync_label.as_ptr()) != 0
                     && AppendMenuW(menu, 0, LOCK_COMMAND, lock_label.as_ptr()) != 0
+                    && AppendMenuW(menu, MF_SEPARATOR, 0, null()) != 0
                     && AppendMenuW(menu, 0, EXIT_COMMAND, exit_label.as_ptr()) != 0
             };
             let selected = if appended {
                 unsafe {
+                    SetMenuDefaultItem(menu, RESTORE_COMMAND as u32, 0);
                     SetForegroundWindow(self.app_window);
                     let selected = TrackPopupMenuEx(
                         menu,
@@ -301,7 +318,9 @@ mod windows {
             unsafe { DestroyMenu(menu) };
             match selected as usize {
                 RESTORE_COMMAND => self.restore(),
-                LOCK_COMMAND => (self.lock_current)(),
+                QUICK_GEN_COMMAND => (self.on_action)(TrayAction::QuickGeneratePassword),
+                SYNC_COMMAND => (self.on_action)(TrayAction::Sync),
+                LOCK_COMMAND => (self.on_action)(TrayAction::Lock),
                 EXIT_COMMAND => {
                     self.exit_requested.store(true, Ordering::Release);
                     unsafe { PostMessageW(self.app_window, WM_CLOSE, 0, 0) };
@@ -318,7 +337,7 @@ mod windows {
     impl Tray {
         pub(crate) fn for_window(
             window: &Window,
-            lock_current: impl Fn() + 'static,
+            on_action: impl Fn(TrayAction) + 'static,
         ) -> Option<Self> {
             let handle = HasWindowHandle::window_handle(window).ok()?;
             let RawWindowHandle::Win32(handle) = handle.as_raw() else {
@@ -348,7 +367,7 @@ mod windows {
                         let taskbar: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
                         RegisterWindowMessageW(taskbar.as_ptr())
                     },
-                    lock_current: Box::new(lock_current),
+                    on_action: Box::new(on_action),
                     #[cfg(test)]
                     shell_result: Cell::new(None),
                     #[cfg(test)]
@@ -876,6 +895,7 @@ mod windows {
         ) -> Hicon;
         fn CreatePopupMenu() -> Hmenu;
         fn AppendMenuW(menu: Hmenu, flags: u32, id: usize, label: *const u16) -> i32;
+        fn SetMenuDefaultItem(menu: Hmenu, item: u32, by_pos: u32) -> i32;
         fn DestroyMenu(menu: Hmenu) -> i32;
         fn TrackPopupMenuEx(
             menu: Hmenu,
@@ -1026,7 +1046,7 @@ mod windows {
                         hidden: Cell::new(true),
                         exit_requested: AtomicBool::new(false),
                         taskbar_created: RegisterWindowMessageW(taskbar.as_ptr()),
-                        lock_current: Box::new(|| {}),
+                        on_action: Box::new(|_| {}),
                         shell_result: Cell::new(Some(true)),
                         notification_count: Cell::new(0),
                     }),
@@ -1069,7 +1089,130 @@ pub(crate) use windows::{
     restore_window_to_front, window_hwnd_usize,
 };
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+mod unix_instance {
+    use std::{
+        fs::{self, DirBuilder, File, OpenOptions},
+        io::{Read, Write},
+        os::unix::{
+            fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+            net::{UnixListener, UnixStream},
+        },
+        path::PathBuf,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    pub(crate) fn current_scope_tag() -> String {
+        let uid = unsafe { libc::geteuid() };
+        format!("uid-{uid}")
+    }
+
+    fn runtime_dir() -> PathBuf {
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| {
+                let uid = unsafe { libc::geteuid() };
+                std::env::temp_dir().join(format!("bytewarden-uid-{uid}"))
+            });
+        base.join("bytewarden")
+    }
+
+    pub(crate) struct SingleInstance {
+        _lock_file: File,
+        sock_path: PathBuf,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl SingleInstance {
+        pub(crate) fn acquire_or_activate(activate_existing: bool) -> Option<Self> {
+            let dir = runtime_dir();
+            let mut builder = DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            let _ = builder.create(&dir);
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+
+            let lock_path = dir.join("instance.lock");
+            let sock_path = dir.join("instance.sock");
+            let Ok(lock_file) = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&lock_path)
+            else {
+                return Some(fallback_instance());
+            };
+
+            if lock_file.try_lock().is_err() {
+                if activate_existing && let Ok(mut stream) = UnixStream::connect(&sock_path) {
+                    let _ = stream.write_all(b"ACTIVATE\n");
+                    let _ = stream.flush();
+                }
+                return None;
+            }
+
+            let _ = fs::remove_file(&sock_path);
+            let stop = Arc::new(AtomicBool::new(false));
+            if let Ok(listener) = UnixListener::bind(&sock_path) {
+                let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+                let stop_bg = stop.clone();
+                let _ = std::thread::Builder::new()
+                    .name("bw-single-instance".into())
+                    .stack_size(128 * 1024)
+                    .spawn(move || {
+                        for incoming in listener.incoming() {
+                            if stop_bg.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if let Ok(mut s) = incoming {
+                                let mut buf = [0u8; 32];
+                                let _ = s.read(&mut buf);
+                            }
+                        }
+                    });
+            }
+
+            Some(Self {
+                _lock_file: lock_file,
+                sock_path,
+                stop,
+            })
+        }
+
+        pub(crate) fn attach_window(&mut self, _: &gpui::Window) {}
+    }
+
+    fn fallback_instance() -> SingleInstance {
+        let tmp = std::env::temp_dir().join(format!("bw-fallback-{}.lock", std::process::id()));
+        let file = File::create(&tmp).expect("temp lock");
+        let _ = fs::remove_file(&tmp);
+        SingleInstance {
+            _lock_file: file,
+            sock_path: PathBuf::new(),
+            stop: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    impl Drop for SingleInstance {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if !self.sock_path.as_os_str().is_empty() {
+                let _ = UnixStream::connect(&self.sock_path);
+                let _ = fs::remove_file(&self.sock_path);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) use unix_instance::{SingleInstance, current_scope_tag};
+
+#[cfg(not(any(windows, unix)))]
 pub(crate) fn current_scope_tag() -> String {
     "default".into()
 }
@@ -1088,10 +1231,10 @@ pub(crate) fn window_hwnd_usize(_: &gpui::Window) -> Option<usize> {
     None
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 pub(crate) struct SingleInstance;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 impl SingleInstance {
     pub(crate) fn acquire_or_activate(_: bool) -> Option<Self> {
         Some(Self)
@@ -1102,7 +1245,7 @@ impl SingleInstance {
 
 #[cfg(not(windows))]
 impl Tray {
-    pub(crate) fn for_window(_: &gpui::Window, _: impl Fn() + 'static) -> Option<Self> {
+    pub(crate) fn for_window(_: &gpui::Window, _: impl Fn(TrayAction) + 'static) -> Option<Self> {
         None
     }
 

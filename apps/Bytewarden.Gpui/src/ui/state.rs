@@ -87,6 +87,16 @@ pub struct CachedVaultCounts {
     pub scoped_type_counts: [usize; 9],
 }
 
+#[derive(Clone, Default)]
+pub enum BreachCheckState {
+    #[default]
+    Idle,
+    Checking,
+    Safe,
+    Exposed(u32),
+    Error(String),
+}
+
 #[derive(Clone, Copy)]
 pub struct VaultContextMenu {
     pub item_index: usize,
@@ -153,6 +163,9 @@ pub struct UiState {
     pub hovered_vault_row: Option<usize>,
     pub ctx_menu: Option<VaultContextMenu>,
     pub ctx_menu_spring: Spring,
+    pub detail_breach: BreachCheckState,
+    pub detail_breach_req: Option<bytewarden_core::desktop::Request>,
+    pub account_fingerprint: Option<(String, zeroize::Zeroizing<String>)>,
     pub vault_counts: RefCell<Option<CachedVaultCounts>>,
     pub toggle_springs: HashMap<ElementId, Spring>,
     pub collapsible_springs: HashMap<ElementId, Spring>,
@@ -227,6 +240,9 @@ impl UiState {
             hovered_vault_row: None,
             ctx_menu: None,
             ctx_menu_spring: Spring::settled(0., SpringConfig::SNAPPY, now),
+            detail_breach: BreachCheckState::Idle,
+            detail_breach_req: None,
+            account_fingerprint: None,
             vault_counts: RefCell::new(None),
             toggle_springs: HashMap::new(),
             collapsible_springs: HashMap::new(),
@@ -597,6 +613,13 @@ impl UiState {
         cache.scoped_folder = Some(folder_id.to_owned());
         cache.scoped_type_counts = counts;
         counts
+    }
+
+    pub fn clear_detail_breach(&mut self) {
+        if let Some(req) = self.detail_breach_req.take() {
+            req.cancel();
+        }
+        self.detail_breach = BreachCheckState::Idle;
     }
 
     pub fn close_popovers(&mut self, animate: bool) {

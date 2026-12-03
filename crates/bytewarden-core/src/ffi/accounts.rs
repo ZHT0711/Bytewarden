@@ -20,7 +20,7 @@ pub(super) struct AuthAccounts {
     pub(super) active: Option<AuthSession>,
     pub(super) pending: Option<AuthSession>,
     inactive: Vec<AuthSession>,
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     local_cache_loaded: bool,
 }
 
@@ -36,9 +36,9 @@ struct AccountSummary<'a> {
     needs_sign_in: bool,
     #[cfg(windows)]
     hello_enabled: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     pin_enabled: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     pin_persistent: bool,
 }
 
@@ -53,7 +53,7 @@ impl AuthAccounts {
             &self
                 .iter()
                 .map(|session| {
-                    #[cfg(windows)]
+                    #[cfg(any(windows, unix))]
                     let (pin_enabled, pin_persistent) = super::pin::status(session);
                     AccountSummary {
                         id: session.account_id,
@@ -66,9 +66,9 @@ impl AuthAccounts {
                         #[cfg(windows)]
                         hello_enabled: session.unlock_data.is_some()
                             && super::hello::is_enabled(session),
-                        #[cfg(windows)]
+                        #[cfg(any(windows, unix))]
                         pin_enabled,
-                        #[cfg(windows)]
+                        #[cfg(any(windows, unix))]
                         pin_persistent,
                     }
                 })
@@ -232,13 +232,13 @@ fn revoke_and_clear(session: &mut AuthSession) -> bool {
     session.clear_vault_keys();
     session.unlock_data = None;
     session.state = SESSION_LOCKED;
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     {
         session.restored_tokens = None;
         super::pin::clear_session(session);
         super::remove_cached_vault(session)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, unix)))]
     true
 }
 
@@ -255,7 +255,7 @@ pub(super) fn sessions() -> MutexGuard<'static, AuthAccounts> {
     let mut accounts = auth_client()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     if !accounts.local_cache_loaded && crate::local_cache::is_configured() {
         accounts.local_cache_loaded = true;
         let mut restored =

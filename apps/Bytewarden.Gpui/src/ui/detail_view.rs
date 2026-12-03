@@ -44,11 +44,11 @@ impl VaultPreview {
         let (fields_p, _) =
             self.ui
                 .detail_spring
-                .sample_staggered(now, Duration::from_millis(35), self.animate);
+                .sample_staggered(now, Duration::from_millis(15), self.animate);
         let (tools_p, _) =
             self.ui
                 .detail_spring
-                .sample_staggered(now, Duration::from_millis(70), self.animate);
+                .sample_staggered(now, Duration::from_millis(30), self.animate);
         let (fav_pulse, _) =
             self.ui
                 .favorite_pulse
@@ -88,7 +88,7 @@ impl VaultPreview {
         }
 
         let Some(detail) = detail else {
-            return if item.is_some() {
+            return if let Some(it) = item {
                 let elapsed = self
                     .ui
                     .detail_loading_since
@@ -98,8 +98,92 @@ impl VaultPreview {
                 if elapsed >= Duration::from_millis(120) {
                     container.child(detail_skeleton(0.25))
                 } else {
-                    // Hold calm canvas during fast local decryption (< 120ms) to avoid empty-state flash.
-                    container
+                    // Render the selected item's known Hero header immediately from Overview
+                    // metadata so an intermediate VSync frame never flashes an empty dark slab.
+                    let folder_label = it.folder_id.as_deref().map(|id| {
+                        self.folders
+                            .name(id, self.client.overview.as_ref())
+                            .to_owned()
+                    });
+                    let pending_hero = div()
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap(px(space::M))
+                        .pb(px(space::M))
+                        .border_b_1()
+                        .border_color(hex(pal.border_subtle))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(14.))
+                                .min_w_0()
+                                .flex_1()
+                                .child(self.render_item_tile(it, size::HERO_ICON, 12., cx))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(5.))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(font::SUBTITLE))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(hex(pal.text))
+                                                .child(it.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(badge(type_label(it.item_type), pal.info))
+                                                .when_some(folder_label, |el, name| {
+                                                    el.child(
+                                                        div()
+                                                            .px(px(8.))
+                                                            .py(px(2.))
+                                                            .rounded(px(radius::PILL))
+                                                            .bg(hex(pal.layer))
+                                                            .border_1()
+                                                            .border_color(hex(pal.border))
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(4.))
+                                                            .text_size(px(font::MICRO))
+                                                            .text_color(hex(pal.text_secondary))
+                                                            .child(glyph_icon(glyph::FOLDER, 10.))
+                                                            .child(name),
+                                                    )
+                                                })
+                                                .when(it.archived, |el| {
+                                                    el.child(badge("已归档", pal.warning))
+                                                })
+                                                .when(it.deleted, |el| {
+                                                    el.child(badge("回收站", pal.danger))
+                                                })
+                                                .when(it.reprompt, |el| {
+                                                    el.child(badge("主密码复验", pal.warning))
+                                                }),
+                                        ),
+                                ),
+                        );
+                    container.child(
+                        div()
+                            .w_full()
+                            .max_w(px(size::DETAIL_MAX))
+                            .mx_auto()
+                            .p(px(space::XL))
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::L))
+                            .child(pending_hero),
+                    )
                 }
             } else {
                 container.child(div().flex_1().flex().items_center().justify_center().child(
@@ -147,8 +231,8 @@ impl VaultPreview {
 
         let hero = div()
             .relative()
-            .top(px(12. * (1. - hero_p)))
-            .opacity(clamp_opacity(hero_p))
+            .top(px(5. * (1. - hero_p)))
+            .opacity(clamp_opacity(0.88 + 0.12 * hero_p))
             .flex()
             .items_start()
             .justify_between()
@@ -340,8 +424,8 @@ impl VaultPreview {
 
         let mut cards_stack = div()
             .relative()
-            .top(px(14. * (1. - fields_p)))
-            .opacity(clamp_opacity(fields_p))
+            .top(px(6. * (1. - fields_p)))
+            .opacity(clamp_opacity(0.84 + 0.16 * fields_p))
             .flex()
             .flex_col()
             .gap(px(space::M));
@@ -357,13 +441,75 @@ impl VaultPreview {
                 cred_card = cred_card.child(self.render_totp_row(detail, now, cx));
             }
             if let Some(score) = detail.password_strength {
+                let can_check_breach = !detail.restricted && !detail.password_hidden;
+                let checking = matches!(
+                    self.ui.detail_breach,
+                    super::state::BreachCheckState::Checking
+                );
                 cred_card = cred_card.child(
                     div()
                         .px(px(space::L))
                         .py(px(10.))
                         .border_t_1()
                         .border_color(hex(pal.border_subtle))
-                        .child(strength_meter(score)),
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(space::M))
+                                .child(div().flex_1().min_w_0().child(strength_meter(score)))
+                                .when(can_check_breach, |row| {
+                                    row.child(
+                                        btn("detail-check-breach", BtnVariant::Subtle)
+                                            .h(px(26.))
+                                            .px(px(8.))
+                                            .text_size(px(font::MICRO))
+                                            .when(checking, |b| b.opacity(0.5))
+                                            .child(glyph_icon(glyph::SHIELD, 11.))
+                                            .child(if checking {
+                                                "核验中…"
+                                            } else {
+                                                "检测泄露"
+                                            })
+                                            .tooltip(|_, cx| {
+                                                make_tooltip(
+                                                    "使用 HIBP k-匿名哈希前缀检查是否曾被公开泄露",
+                                                    None,
+                                                    cx,
+                                                )
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.check_detail_password_breach(cx);
+                                            })),
+                                    )
+                                }),
+                        )
+                        .when(
+                            !matches!(self.ui.detail_breach, super::state::BreachCheckState::Idle),
+                            |col| match &self.ui.detail_breach {
+                                super::state::BreachCheckState::Idle => col,
+                                super::state::BreachCheckState::Checking => col.child(badge(
+                                    "正在通过 SHA-1 前 5 位匿名哈希前缀核验泄露库…",
+                                    pal.accent_text,
+                                )),
+                                super::state::BreachCheckState::Safe => {
+                                    col.child(badge("安全 · 未在公开数据泄露库中发现", pal.success))
+                                }
+                                super::state::BreachCheckState::Exposed(n) => col.child(badge(
+                                    format!(
+                                        "警告：该密码已在公开数据泄露中出现 {n} 次，建议立即更换！"
+                                    ),
+                                    pal.danger,
+                                )),
+                                super::state::BreachCheckState::Error(msg) => {
+                                    col.child(badge(msg.clone(), pal.warning))
+                                }
+                            },
+                        ),
                 );
             }
             cards_stack = cards_stack.child(cred_card);
@@ -389,11 +535,11 @@ impl VaultPreview {
             cards_stack = cards_stack.child(note_card);
         }
 
-        // 3. Tools / Passkeys / Attachments / Collapsible Meta (stagger +70ms).
+        // 3. Tools / Passkeys / Attachments / Collapsible Meta (stagger +30ms).
         let tools_section = div()
             .relative()
-            .top(px(16. * (1. - tools_p)))
-            .opacity(clamp_opacity(tools_p))
+            .top(px(7. * (1. - tools_p)))
+            .opacity(clamp_opacity(0.84 + 0.16 * tools_p))
             .flex()
             .flex_col()
             .gap(px(space::M))

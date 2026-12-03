@@ -13,6 +13,38 @@ cargo run --locked --manifest-path apps/Bytewarden.Gpui/Cargo.toml
 cargo test --locked --manifest-path apps/Bytewarden.Gpui/Cargo.toml
 ```
 
+如需生成本机自签名代码签名证书并对可执行文件签名：
+
+```powershell
+./scripts/self-sign-windows.ps1
+```
+
+## 在各个 Linux 发行版（Wayland / X11）构建与运行
+
+GPUI 原生支持 Wayland 与 X11（基于 Vulkan 硬件加速渲染），本地加密缓存优先接入 FreeDesktop Secret Service（GNOME Keyring / KDE KWallet / KeePassXC）并回退至 `0600` 权限 `AES-256-GCM` 密封密钥，同时支持 PIN 快速解锁、安全剪贴板自动清理、XDG 开机自启与全浏览器 Unix Domain Socket 原生通信联动。
+
+- **Debian / Ubuntu / Mint 依赖**：
+  ```bash
+  sudo apt install pkg-config libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig1-dev glslang-tools spirv-tools
+  ```
+- **Fedora / RHEL 依赖**：
+  ```bash
+  sudo dnf install pkgconf-pkg-config libxcb-devel libxkbcommon-devel libxkbcommon-x11-devel wayland-devel vulkan-loader-devel fontconfig-devel glslang spirv-tools
+  ```
+- **Arch Linux 依赖**：
+  ```bash
+  sudo pacman -S --needed pkgconf libxcb libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader fontconfig glslang spirv-tools
+  ```
+
+构建全发行版通用便携包与自签名浏览器扩展：
+
+```bash
+cargo build --locked --release --manifest-path apps/Bytewarden.Gpui/Cargo.toml
+bash scripts/package-linux-release.sh
+```
+
+解压生成的 `Bytewarden-GPUI-linux-x86_64.tar.gz` 后执行 `./install-user.sh` 即可无 `root` 安装至 `~/.local/bin` 并注册桌面图标。
+
 ## 登录与解锁
 
 首次登录或重新连接账户时，GPUI 会在同一流程中完成服务器认证和同步。重启后恢复的账户可选「解锁并同步」或「仅离线解锁」。服务器认证成功但同步失败时，已有快照以只读方式打开，之后可直接重试同步。

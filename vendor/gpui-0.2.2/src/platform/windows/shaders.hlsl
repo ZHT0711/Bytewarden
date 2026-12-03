@@ -238,7 +238,9 @@ float gaussian(float x, float sigma) {
 float4 over(float4 below, float4 above) {
     float4 result;
     float alpha = above.a + below.a * (1.0 - above.a);
-    result.rgb = (above.rgb * above.a + below.rgb * below.a * (1.0 - above.a)) / alpha;
+    result.rgb = alpha > 0.0
+        ? (above.rgb * above.a + below.rgb * below.a * (1.0 - above.a)) / alpha
+        : float3(0.0, 0.0, 0.0);
     result.a = alpha;
     return result;
 }

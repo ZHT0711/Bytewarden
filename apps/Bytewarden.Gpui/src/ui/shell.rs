@@ -258,7 +258,7 @@ impl VaultPreview {
                             ),
                     )
                     .when(
-                        alpha > 0.3 && self.write_available() && !self.selection.active,
+                        alpha > 0.3 && self.write_chrome_visible(now) && !self.selection.active,
                         |el| {
                             el.child(
                                 btn("sidebar-new-item", BtnVariant::Tinted)
@@ -892,10 +892,9 @@ impl VaultPreview {
             return;
         }
         self.sidebar.dismiss();
-        let changed = self.page != Page::Vault
-            || self.filter != filter
-            || self.client.selected_folder != folder;
-        if self.page != Page::Vault {
+        let was_vault = self.page == Page::Vault;
+        let changed = !was_vault || self.filter != filter || self.client.selected_folder != folder;
+        if !was_vault {
             self.open_page(Page::Vault, cx);
         }
         if changed {
@@ -903,7 +902,9 @@ impl VaultPreview {
             self.filter = filter;
             self.client.selected_folder = folder;
             self.invalidate_query();
-            self.ui.trigger_list_motion(self.animate);
+            if was_vault {
+                self.ui.trigger_list_motion(self.animate);
+            }
         }
         cx.notify();
     }
@@ -1146,14 +1147,17 @@ impl VaultPreview {
                     ("复制用户名", "Ctrl+Shift+U"),
                     ("复制密码", "Ctrl+Shift+P"),
                     ("复制验证码 (TOTP)", "Ctrl+Shift+T"),
+                    ("在浏览器打开条目网址", "Ctrl+Shift+L"),
                 ],
             ),
             (
-                "批量选择",
+                "批量与搜索语法",
                 &[
                     ("进入 / 退出批量模式", "Ctrl+Shift+S"),
                     ("全选当前筛选结果", "Ctrl+Shift+A"),
                     ("清除已选条目", "Ctrl+Shift+D"),
+                    ("按域名/账号/类型检索", "host: user: type:"),
+                    ("状态筛选与排除词", "is:fav is:org -词"),
                     ("关闭弹窗或取消", "Esc"),
                 ],
             ),
@@ -1440,7 +1444,7 @@ impl VaultPreview {
                 .opacity(clamp_opacity(banner_p))
                 .child(bar)
         };
-        if self.client.pending.is_some() {
+        if self.client.pending.is_some() && !self.is_quiet_detail_load(now) {
             let label = self
                 .client
                 .busy

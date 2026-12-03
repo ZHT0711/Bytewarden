@@ -36,7 +36,14 @@ use crate::{VaultPreview, input::Input, theme, ui};
 
 pub const NATIVE_HOST_NAME: &str = "com.bytewarden.desktop";
 pub const FIREFOX_EXTENSION_ID: &str = "bytewarden@zht0711.github.io";
+pub const DEFAULT_CHROMIUM_EXTENSION_ID: &str = "ngeifpkgffpohaikdeghckojcppkblmn";
+pub const DEFAULT_CHROMIUM_PUBLIC_KEY: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyoXYnBob2p8rYPolUEA/8sguodlSKPUqvqC4qgKEm7fY2XCpbFenbL7qlpzFFrN3Bt6pkwP4FiULgf8IJ5r+RHz6PSab9XVAVORUoM93LWRkV/l06fSkwsHBlbUj4bNeNTKHrTMCWplltmlRooFAYI+/8OiW2I70yKV1HyMue6q48YEhxQXDJiDU/jK4EncTV/syXKehrohQ8+wKy7DesD8P4kZj4COBoKybdR96A5tsfuAMqCdracXV0qTg8smHbe+h+wH2GYDlMCaEUKAy7hE6whRLxhbtBC6HI4Indv38Z+XDRmHUxO10qOfKZZqJH5ovQJHKlXcx5quqFqsqTQIDAQAB";
 const MAX_FRAME_BYTES: usize = 256 * 1024;
+
+#[cfg(unix)]
+use unix_pipe as ipc_pipe;
+#[cfg(windows)]
+use win_pipe as ipc_pipe;
 
 pub fn read_native_frame(reader: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 4];
@@ -71,7 +78,28 @@ pub fn write_native_frame(writer: &mut impl Write, payload: &[u8]) -> io::Result
 }
 
 pub fn pipe_name_for_scope(scope_tag: &str) -> String {
-    format!(r"\\.\pipe\LOCAL\Bytewarden.BrowserBridge.{scope_tag}")
+    #[cfg(windows)]
+    {
+        format!(r"\\.\pipe\LOCAL\Bytewarden.BrowserBridge.{scope_tag}")
+    }
+    #[cfg(unix)]
+    {
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| {
+                let uid = unsafe { libc::geteuid() };
+                std::env::temp_dir().join(format!("bytewarden-uid-{uid}"))
+            });
+        base.join("bytewarden")
+            .join(format!("bridge-{scope_tag}.sock"))
+            .to_string_lossy()
+            .into_owned()
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        format!("bytewarden-bridge-{scope_tag}")
+    }
 }
 
 fn default_pipe_name() -> String {
@@ -116,32 +144,20 @@ pub fn extract_url_host(raw: &str) -> Option<String> {
     (!normalized.is_empty()).then_some(normalized)
 }
 
-/// Compute registrable base domain (handling common two-level public suffixes like `.co.uk`, `.com.cn`).
+/// Compute the registrable domain using the SDK's embedded Mozilla PSL, including
+/// private suffixes (github.io, appspot.com, ...). Never guess tenant boundaries.
 pub fn registrable_domain(host: &str) -> &str {
+    use public_suffix::EffectiveTLDProvider;
+
     if host.parse::<std::net::IpAddr>().is_ok() {
         return host;
     }
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() <= 2 {
-        return host;
+    if !host.is_ascii() {
+        return "";
     }
-    let last = parts[parts.len() - 1];
-    let second_last = parts[parts.len() - 2];
-    let multi_part_tld = last.len() == 2
-        && matches!(
-            second_last,
-            "co" | "com" | "org" | "net" | "gov" | "edu" | "ac" | "ne" | "or"
-        );
-    let keep = if multi_part_tld { 3 } else { 2 };
-    if parts.len() <= keep {
-        return host;
-    }
-    let skip = parts.len() - keep;
-    let mut byte_offset = 0;
-    for part in &parts[..skip] {
-        byte_offset += part.len() + 1;
-    }
-    &host[byte_offset..]
+    public_suffix::DEFAULT_PROVIDER
+        .effective_tld_plus_one(host)
+        .unwrap_or("")
 }
 
 /// Zero-allocation ASCII case-insensitive substring check, falling back to Unicode
@@ -244,8 +260,8 @@ pub struct BrowserBridgeState {
     pub host_registered: bool,
     pub connected_clients: usize,
     pub pending_approval: Option<PendingBrowserApproval>,
-    #[cfg(windows)]
-    server: Option<win_pipe::BridgeServer>,
+    #[cfg(any(windows, unix))]
+    server: Option<ipc_pipe::BridgeServer>,
     task: Option<Task<()>>,
 }
 
@@ -255,7 +271,7 @@ impl Default for BrowserBridgeState {
             host_registered: is_firefox_host_registered(),
             connected_clients: 0,
             pending_approval: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, unix))]
             server: None,
             task: None,
         }
@@ -268,28 +284,63 @@ impl BrowserBridgeState {
     }
 }
 
+fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE").map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME").map(PathBuf::from)
+    }
+}
+
 pub fn locate_extension_directory() -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let bundled = dir.join("Extension");
-        if bundled.join("manifest.json").is_file() {
-            return bundled;
+        for candidate in [
+            dir.join("Extension"),
+            dir.join("../share/bytewarden/extension"),
+            dir.join("../../apps/Bytewarden.Extension"),
+        ] {
+            if candidate.join("manifest.json").is_file() {
+                return candidate;
+            }
         }
     }
-    let workspace = PathBuf::from(r"e:\Bytewarden\apps\Bytewarden.Extension");
-    if workspace.exists() {
-        return workspace;
+    #[cfg(windows)]
+    {
+        let workspace = PathBuf::from(r"e:\Bytewarden\apps\Bytewarden.Extension");
+        if workspace.exists() {
+            return workspace;
+        }
     }
-    std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
+    if let Ok(cwd) = std::env::current_dir() {
+        let local = cwd.join("apps").join("Bytewarden.Extension");
+        if local.join("manifest.json").is_file() {
+            return local;
+        }
+    }
+    user_home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".bytewarden")
-        .join("firefox-extension")
+        .join("chromium-extension")
+}
+
+pub fn open_directory_in_file_manager(dir: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
 }
 
 pub fn native_manifest_path() -> Option<PathBuf> {
-    let home = std::env::var_os("USERPROFILE").map(PathBuf::from)?;
+    let home = user_home_dir()?;
     Some(
         home.join(".bytewarden")
             .join("native-messaging")
@@ -297,15 +348,155 @@ pub fn native_manifest_path() -> Option<PathBuf> {
     )
 }
 
-#[cfg(windows)]
-pub fn is_firefox_host_registered() -> bool {
-    let Some(manifest) = native_manifest_path() else {
-        return false;
-    };
-    manifest.is_file() && win_pipe::registry_points_to(&manifest)
+pub fn chromium_native_manifest_path() -> Option<PathBuf> {
+    let home = user_home_dir()?;
+    Some(
+        home.join(".bytewarden")
+            .join("native-messaging")
+            .join(format!("{NATIVE_HOST_NAME}.chromium.json")),
+    )
 }
 
-#[cfg(not(windows))]
+pub fn discover_chromium_extension_meta(ext_dir: &std::path::Path) -> (Vec<String>, String) {
+    let mut ids = vec![DEFAULT_CHROMIUM_EXTENSION_ID.to_owned()];
+    let mut pub_key = DEFAULT_CHROMIUM_PUBLIC_KEY.to_owned();
+    let ids_path = ext_dir.join("extension-ids.json");
+    if let Ok(raw) = std::fs::read_to_string(&ids_path)
+        && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+    {
+        if let Some(custom_id) = parsed.get("chromiumExtensionId").and_then(Value::as_str) {
+            let trimmed = custom_id.trim().to_ascii_lowercase();
+            if trimmed.len() == 32
+                && trimmed.bytes().all(|b| (b'a'..=b'p').contains(&b))
+                && !ids.contains(&trimmed)
+            {
+                ids.push(trimmed);
+            }
+        }
+        if let Some(custom_key) = parsed.get("chromiumPublicKey").and_then(Value::as_str)
+            && !custom_key.trim().is_empty()
+        {
+            pub_key = custom_key.trim().to_owned();
+        }
+    }
+    (ids, pub_key)
+}
+
+pub fn build_firefox_host_manifest(host_exe: &std::path::Path) -> Value {
+    json!({
+        "name": NATIVE_HOST_NAME,
+        "description": "Bytewarden Desktop Native Messaging Bridge",
+        "path": host_exe.to_string_lossy(),
+        "type": "stdio",
+        "allowed_extensions": [FIREFOX_EXTENSION_ID]
+    })
+}
+
+pub fn build_chromium_host_manifest(host_exe: &std::path::Path, ext_ids: &[String]) -> Value {
+    let origins: Vec<String> = ext_ids
+        .iter()
+        .map(|id| format!("chrome-extension://{id}/"))
+        .collect();
+    json!({
+        "name": NATIVE_HOST_NAME,
+        "description": "Bytewarden Desktop Native Messaging Bridge",
+        "path": host_exe.to_string_lossy(),
+        "type": "stdio",
+        "allowed_origins": origins
+    })
+}
+
+fn stage_chromium_unpacked_extension(ext_src: &std::path::Path, pub_key: &str) {
+    let Some(home) = user_home_dir() else {
+        return;
+    };
+    let src_manifest_path = ext_src.join("manifest.json");
+    if !src_manifest_path.is_file() {
+        return;
+    }
+    let dst_dir = home.join(".bytewarden").join("chromium-extension");
+    if dst_dir == ext_src {
+        return;
+    }
+    let Ok(raw_manifest) = std::fs::read_to_string(&src_manifest_path) else {
+        return;
+    };
+    let Ok(mut manifest_json) = serde_json::from_str::<Value>(&raw_manifest) else {
+        return;
+    };
+    if let Some(obj) = manifest_json.as_object_mut() {
+        obj.remove("browser_specific_settings");
+        if let Some(action) = obj.get_mut("action").and_then(Value::as_object_mut) {
+            action.remove("theme_icons");
+        }
+        obj.insert(
+            "background".into(),
+            json!({ "service_worker": "background.js" }),
+        );
+        obj.insert("minimum_chrome_version".into(), json!("116"));
+        obj.insert("key".into(), Value::String(pub_key.to_owned()));
+    }
+    if std::fs::create_dir_all(dst_dir.join("icons")).is_err() {
+        return;
+    }
+    for file_name in [
+        "background.js",
+        "content.js",
+        "popup.html",
+        "popup.css",
+        "popup.js",
+    ] {
+        let src = ext_src.join(file_name);
+        if src.is_file() {
+            let _ = std::fs::copy(&src, dst_dir.join(file_name));
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(ext_src.join("icons")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && let Some(name) = path.file_name()
+            {
+                let _ = std::fs::copy(&path, dst_dir.join("icons").join(name));
+            }
+        }
+    }
+    if let Ok(serialized) = serde_json::to_vec_pretty(&manifest_json) {
+        let _ = std::fs::write(dst_dir.join("manifest.json"), serialized);
+    }
+}
+
+#[cfg(windows)]
+pub fn is_firefox_host_registered() -> bool {
+    let (Some(ff_manifest), Some(cr_manifest)) =
+        (native_manifest_path(), chromium_native_manifest_path())
+    else {
+        return false;
+    };
+    ff_manifest.is_file()
+        && cr_manifest.is_file()
+        && win_pipe::registry_points_to(&ff_manifest)
+        && win_pipe::chromium_registry_points_to(&cr_manifest)
+}
+
+#[cfg(unix)]
+pub fn is_firefox_host_registered() -> bool {
+    let Some(home) = user_home_dir() else {
+        return false;
+    };
+    let ff_path = home
+        .join(".mozilla")
+        .join("native-messaging-hosts")
+        .join(format!("{NATIVE_HOST_NAME}.json"));
+    let cr_path = home
+        .join(".config")
+        .join("chromium")
+        .join("NativeMessagingHosts")
+        .join(format!("{NATIVE_HOST_NAME}.json"));
+    ff_path.is_file() && cr_path.is_file()
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn is_firefox_host_registered() -> bool {
     false
 }
@@ -313,41 +504,101 @@ pub fn is_firefox_host_registered() -> bool {
 #[cfg(windows)]
 pub fn register_firefox_native_host() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
-    let manifest_path =
+    let ff_manifest_path =
         native_manifest_path().ok_or_else(|| "无法读取 USERPROFILE 目录".to_owned())?;
-    if let Some(parent) = manifest_path.parent() {
+    let cr_manifest_path =
+        chromium_native_manifest_path().ok_or_else(|| "无法读取 USERPROFILE 目录".to_owned())?;
+    if let Some(parent) = ff_manifest_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("无法创建清单目录：{e}"))?;
     }
-    // Firefox on Windows requires `path` to point to an executable or `.cmd` wrapper when passing CLI flags.
-    // Because Native Messaging manifests do NOT support an `args` field, we generate a zero-window
-    // tiny `.cmd` trampoline OR a dedicated `--native-messaging` shim!
-    // EVEN BETTER: a tiny compiled/hardlinked `bytewarden-native-host.exe` (hardlink to the same exe,
-    // which detects its own filename `bytewarden-native-host` so NO `.cmd` console flash ever happens!).
-    let host_exe = create_or_update_native_host_binary(&exe, manifest_path.parent().unwrap())?;
-    let manifest = json!({
-        "name": NATIVE_HOST_NAME,
-        "description": "Bytewarden Desktop Native Messaging Bridge",
-        "path": host_exe.to_string_lossy(),
-        "type": "stdio",
-        "allowed_extensions": [FIREFOX_EXTENSION_ID]
-    });
-    let serialized = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
-    std::fs::write(&manifest_path, serialized).map_err(|e| format!("写入原生通信清单失败：{e}"))?;
-    win_pipe::write_firefox_registry_key(&manifest_path)?;
-    Ok(manifest_path)
+    let host_exe = create_or_update_native_host_binary(&exe, ff_manifest_path.parent().unwrap())?;
+    let ext_dir = locate_extension_directory();
+    let (chromium_ids, pub_key) = discover_chromium_extension_meta(&ext_dir);
+    stage_chromium_unpacked_extension(&ext_dir, &pub_key);
+
+    let ff_manifest = build_firefox_host_manifest(&host_exe);
+    let ff_bytes = serde_json::to_vec_pretty(&ff_manifest).map_err(|e| e.to_string())?;
+    std::fs::write(&ff_manifest_path, ff_bytes)
+        .map_err(|e| format!("写入 Firefox 原生通信清单失败：{e}"))?;
+
+    let cr_manifest = build_chromium_host_manifest(&host_exe, &chromium_ids);
+    let cr_bytes = serde_json::to_vec_pretty(&cr_manifest).map_err(|e| e.to_string())?;
+    std::fs::write(&cr_manifest_path, cr_bytes)
+        .map_err(|e| format!("写入 Chromium 原生通信清单失败：{e}"))?;
+
+    win_pipe::write_firefox_registry_key(&ff_manifest_path)?;
+    win_pipe::write_chromium_registry_keys(&cr_manifest_path)?;
+    Ok(ff_manifest_path)
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 pub fn register_firefox_native_host() -> Result<PathBuf, String> {
-    Err("当前平台暂不支持注册 Windows Firefox 原生通信清单".into())
+    let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
+    let home = user_home_dir().ok_or_else(|| "无法读取 HOME 目录".to_owned())?;
+    let shim_dir = home.join(".bytewarden").join("native-messaging");
+    std::fs::create_dir_all(&shim_dir).map_err(|e| format!("无法创建宿主目录：{e}"))?;
+    let host_exe = create_or_update_native_host_binary(&exe, &shim_dir)?;
+
+    let ext_dir = locate_extension_directory();
+    let (chromium_ids, pub_key) = discover_chromium_extension_meta(&ext_dir);
+    stage_chromium_unpacked_extension(&ext_dir, &pub_key);
+
+    let ff_bytes = serde_json::to_vec_pretty(&build_firefox_host_manifest(&host_exe))
+        .map_err(|e| e.to_string())?;
+    let cr_bytes =
+        serde_json::to_vec_pretty(&build_chromium_host_manifest(&host_exe, &chromium_ids))
+            .map_err(|e| e.to_string())?;
+
+    let primary_ff = home
+        .join(".mozilla")
+        .join("native-messaging-hosts")
+        .join(format!("{NATIVE_HOST_NAME}.json"));
+    if let Some(p) = primary_ff.parent() {
+        std::fs::create_dir_all(p).map_err(|e| format!("创建 Mozilla 清单目录失败：{e}"))?;
+    }
+    std::fs::write(&primary_ff, &ff_bytes).map_err(|e| format!("写入 Firefox 清单失败：{e}"))?;
+
+    let librewolf_root = home.join(".librewolf");
+    if librewolf_root.is_dir() {
+        let lw_dir = librewolf_root.join("native-messaging-hosts");
+        if std::fs::create_dir_all(&lw_dir).is_ok() {
+            let _ = std::fs::write(lw_dir.join(format!("{NATIVE_HOST_NAME}.json")), &ff_bytes);
+        }
+    }
+
+    let config_root = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".config"));
+    for rel in [
+        "google-chrome/NativeMessagingHosts",
+        "chromium/NativeMessagingHosts",
+        "microsoft-edge/NativeMessagingHosts",
+        "BraveSoftware/Brave-Browser/NativeMessagingHosts",
+    ] {
+        let dir = config_root.join(rel);
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let _ = std::fs::write(dir.join(format!("{NATIVE_HOST_NAME}.json")), &cr_bytes);
+        }
+    }
+    Ok(primary_ff)
 }
 
-#[cfg(windows)]
+#[cfg(not(any(windows, unix)))]
+pub fn register_firefox_native_host() -> Result<PathBuf, String> {
+    Err("当前平台暂不支持注册浏览器原生通信清单".into())
+}
+
+#[cfg(any(windows, unix))]
 fn create_or_update_native_host_binary(
     current_exe: &std::path::Path,
     target_dir: &std::path::Path,
 ) -> Result<PathBuf, String> {
+    #[cfg(windows)]
     let host_exe = target_dir.join("bytewarden-native-host.exe");
+    #[cfg(unix)]
+    let host_exe = target_dir.join("bytewarden-native-host");
+
     let needs_copy = match (std::fs::metadata(current_exe), std::fs::metadata(&host_exe)) {
         (Ok(src), Ok(dst)) => src.len() != dst.len() || src.modified().ok() != dst.modified().ok(),
         _ => true,
@@ -359,13 +610,18 @@ fn create_or_update_native_host_binary(
             std::fs::copy(current_exe, &host_exe)
                 .map_err(|e| format!("创建原生通信宿主程序失败：{e}"))?;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&host_exe, std::fs::Permissions::from_mode(0o755));
+        }
     }
     Ok(host_exe)
 }
 
-/// Check at line 1 of `main()` whether this process was invoked by Firefox Native Messaging
-/// (either via `--native-messaging` flag OR via the `bytewarden-native-host.exe` binary name).
-/// Runs with zero GPUI/DirectX/core initialization (< 2 MB private working set).
+/// Check at line 1 of `main()` whether this process was invoked by Browser Native Messaging
+/// (either via `--native-messaging` flag OR via the `bytewarden-native-host` binary name).
+/// Runs with zero GPUI/DirectX/Vulkan/core initialization (< 2 MB private working set).
 pub fn maybe_run_native_messaging_cli() -> bool {
     let explicit_flag = std::env::args_os().any(|arg| arg == "--native-messaging");
     let by_exe_name = std::env::current_exe()
@@ -375,9 +631,9 @@ pub fn maybe_run_native_messaging_cli() -> bool {
     if !explicit_flag && !by_exe_name {
         return false;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     {
-        let _ = win_pipe::run_stdio_relay(&default_pipe_name());
+        let _ = ipc_pipe::run_stdio_relay(&default_pipe_name());
     }
     true
 }
@@ -397,19 +653,19 @@ impl VaultPreview {
             self.stop_browser_bridge(cx);
             return;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         if self.browser_bridge.server.is_some() {
             self.broadcast_browser_state();
             return;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         {
-            // Keep `bytewarden-native-host.exe` in sync silently if already registered.
+            // Keep `bytewarden-native-host` in sync silently if already registered.
             if self.browser_bridge.host_registered {
                 let _ = register_firefox_native_host();
             }
             let (tx, mut rx) = mpsc::unbounded::<InboundBridgeEvent>();
-            match win_pipe::BridgeServer::start(&default_pipe_name(), tx) {
+            match ipc_pipe::BridgeServer::start(&default_pipe_name(), tx) {
                 Ok(server) => {
                     self.browser_bridge.server = Some(server);
                     self.browser_bridge.task = Some(cx.spawn_in(window, async move |weak, app| {
@@ -443,7 +699,7 @@ impl VaultPreview {
         self.cancel_browser_approval(cx);
         self.browser_bridge.task = None;
         self.browser_bridge.connected_clients = 0;
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         {
             if let Some(server) = self.browser_bridge.server.take() {
                 let locked = Self::serialize_event(
@@ -465,7 +721,7 @@ impl VaultPreview {
     }
 
     pub(crate) fn broadcast_browser_state(&self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         if let Some(server) = &self.browser_bridge.server {
             if server.client_count() == 0 {
                 return;
@@ -498,6 +754,7 @@ impl VaultPreview {
             "enabled": self.settings.browser_integration,
             "session": session,
             "accountEmail": email,
+            "accountId": active.map(|account| account.id.as_str()),
             "helloEnabled": hello_enabled,
             "pinEnabled": pin_enabled,
             "biometricGate": self.settings.browser_biometric_gate,
@@ -545,6 +802,36 @@ impl VaultPreview {
                 let reply = weak
                     .update(app, |this, _| {
                         Self::serialize_ok(id, this.current_browser_status_json())
+                    })
+                    .unwrap_or_else(|_| Self::serialize_err(id, "closed", "桌面端已关闭"));
+                let _ = responder.send(reply);
+            }
+            "copy_clipboard" => {
+                let text = Zeroizing::new(
+                    req.payload
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                );
+                let reply = weak
+                    .update(app, |this, cx| {
+                        if !this.settings.browser_integration {
+                            return Self::serialize_err(id, "disabled", "浏览器联动已关闭");
+                        }
+                        if text.is_empty() {
+                            return Self::serialize_err(id, "validation", "复制内容为空");
+                        }
+                        if !this.clipboard.copy(&text) {
+                            return Self::serialize_err(
+                                id,
+                                "clipboardUnavailable",
+                                "桌面端安全剪贴板暂不可用",
+                            );
+                        }
+                        let delay = this.settings.clipboard_seconds;
+                        this.schedule_clipboard_clear(Duration::from_secs(delay), cx);
+                        Self::serialize_ok(id, json!({ "copied": true, "ttlSeconds": delay }))
                     })
                     .unwrap_or_else(|_| Self::serialize_err(id, "closed", "桌面端已关闭"));
                 let _ = responder.send(reply);
@@ -850,6 +1137,9 @@ impl VaultPreview {
             "create_login" => {
                 Self::handle_create_login(weak, app, id, &req.payload, responder).await;
             }
+            "update_login_password" => {
+                Self::handle_update_login_password(weak, app, id, &req.payload, responder).await;
+            }
             "unlock_pin" => {
                 Self::handle_unlock_pin(weak, app, id, &req.payload, responder).await;
             }
@@ -867,23 +1157,39 @@ impl VaultPreview {
                     .unwrap_or_default()
                     .trim()
                     .to_owned();
-                let reply = weak
-                    .update(app, |this, _| {
+                let submitted_pw = Zeroizing::new(
+                    req.payload
+                        .get("password")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                );
+                enum CandidatePlan {
+                    Skip,
+                    PromptCreate(String),
+                    CheckUpdate {
+                        item_id: String,
+                        item_name: String,
+                        bg: gpui::BackgroundExecutor,
+                    },
+                }
+                let plan = weak
+                    .update(app, |this, cx| {
                         if !this.settings.browser_integration
                             || this.client.state() != Session::Unlocked
                         {
-                            return Self::serialize_ok(id, json!({ "shouldPrompt": false }));
+                            return CandidatePlan::Skip;
                         }
                         let Some(overview) = &this.client.overview else {
-                            return Self::serialize_ok(id, json!({ "shouldPrompt": false }));
+                            return CandidatePlan::Skip;
                         };
                         if overview.read_only {
-                            return Self::serialize_ok(id, json!({ "shouldPrompt": false }));
+                            return CandidatePlan::Skip;
                         }
                         let Some(tab_host) = extract_url_host(&url) else {
-                            return Self::serialize_ok(id, json!({ "shouldPrompt": false }));
+                            return CandidatePlan::Skip;
                         };
-                        let already_saved = overview.items.iter().any(|item| {
+                        let existing = overview.items.iter().find(|item| {
                             !item.deleted
                                 && !item.restricted
                                 && item.item_type == 1
@@ -894,15 +1200,76 @@ impl VaultPreview {
                                 && (username.is_empty()
                                     || item.subtitle.trim().eq_ignore_ascii_case(&username))
                         });
-                        Self::serialize_ok(
-                            id,
-                            json!({
-                                "shouldPrompt": !already_saved,
-                                "suggestedName": tab_host,
-                            }),
-                        )
+                        match existing {
+                            None => CandidatePlan::PromptCreate(tab_host),
+                            Some(item) if !item.reprompt && !submitted_pw.is_empty() => {
+                                CandidatePlan::CheckUpdate {
+                                    item_id: item.id.clone(),
+                                    item_name: item.name.clone(),
+                                    bg: cx.background_executor().clone(),
+                                }
+                            }
+                            Some(_) => CandidatePlan::Skip,
+                        }
                     })
-                    .unwrap_or_else(|_| Self::serialize_err(id, "closed", "桌面端已关闭"));
+                    .ok();
+
+                let reply = match plan {
+                    None => Self::serialize_err(id, "closed", "桌面端已关闭"),
+                    Some(CandidatePlan::Skip) => {
+                        Self::serialize_ok(id, json!({ "shouldPrompt": false }))
+                    }
+                    Some(CandidatePlan::PromptCreate(host)) => Self::serialize_ok(
+                        id,
+                        json!({
+                            "shouldPrompt": true,
+                            "mode": "create",
+                            "suggestedName": host,
+                        }),
+                    ),
+                    Some(CandidatePlan::CheckUpdate {
+                        item_id,
+                        item_name,
+                        bg,
+                    }) => {
+                        let cid = item_id.clone();
+                        let differs = bg
+                            .spawn(async move {
+                                let Ok(mut detail) = Request::begin().detail(&cid, "") else {
+                                    return false;
+                                };
+                                let mut changed = false;
+                                if !detail.restricted && !detail.password_hidden {
+                                    for field in &mut detail.fields {
+                                        if field.label == "密码" {
+                                            changed = field.value != submitted_pw.as_str();
+                                        }
+                                        field.value.zeroize();
+                                    }
+                                } else {
+                                    for field in &mut detail.fields {
+                                        field.value.zeroize();
+                                    }
+                                }
+                                detail.revoke();
+                                changed
+                            })
+                            .await;
+                        if differs {
+                            Self::serialize_ok(
+                                id,
+                                json!({
+                                    "shouldPrompt": true,
+                                    "mode": "update",
+                                    "existingId": item_id,
+                                    "suggestedName": item_name,
+                                }),
+                            )
+                        } else {
+                            Self::serialize_ok(id, json!({ "shouldPrompt": false }))
+                        }
+                    }
+                };
                 let _ = responder.send(reply);
             }
             "query_autofill_profiles" => {
@@ -1288,6 +1655,91 @@ impl VaultPreview {
                     let msg = crate::client::status_text(&err);
                     Self::serialize_err(req_id, err.code(), &msg)
                 }
+            })
+            .unwrap_or_else(|_| Self::serialize_err(req_id, "closed", "桌面端已关闭"));
+        let _ = responder.send(reply);
+    }
+
+    async fn handle_update_login_password(
+        weak: &gpui::WeakEntity<Self>,
+        app: &mut gpui::AsyncWindowContext,
+        req_id: u64,
+        payload: &Value,
+        responder: oneshot::Sender<Vec<u8>>,
+    ) {
+        let item_id = payload
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let password = Zeroizing::new(
+            payload
+                .get("password")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        );
+        if item_id.is_empty() || password.is_empty() {
+            let _ = responder.send(Self::serialize_err(req_id, "validation", "缺少更新参数"));
+            return;
+        }
+        let prep = weak
+            .update(app, |this, cx| {
+                if !this.settings.browser_integration {
+                    return Err(("disabled", "浏览器联动已关闭"));
+                }
+                if this.client.state() != Session::Unlocked {
+                    return Err(("locked", "请先解锁桌面端保险库"));
+                }
+                if this.client.overview.as_ref().is_none_or(|ov| ov.read_only) {
+                    return Err(("readOnly", "当前离线只读快照不可写入，请先在桌面端同步"));
+                }
+                Ok(cx.background_executor().clone())
+            })
+            .unwrap_or(Err(("closed", "桌面端已关闭")));
+
+        let bg = match prep {
+            Ok(bg) => bg,
+            Err((code, msg)) => {
+                let _ = responder.send(Self::serialize_err(req_id, code, msg));
+                return;
+            }
+        };
+
+        let updated: Result<desktop::Mutation, (String, String)> = bg
+            .spawn(async move {
+                let mut draft = Request::begin()
+                    .editor(&item_id, "")
+                    .map_err(|e| (e.code().to_owned(), crate::client::status_text(&e)))?;
+                if !draft.can_edit || draft.is_deleted {
+                    return Err(("validation".into(), "该条目只读或位于回收站中".into()));
+                }
+                draft
+                    .values
+                    .insert("password".into(), password.as_str().to_owned());
+                Request::begin()
+                    .save_item(&draft, "")
+                    .map_err(|e| (e.code().to_owned(), crate::client::status_text(&e)))
+            })
+            .await;
+
+        let reply = weak
+            .update(app, |this, cx| match updated {
+                Ok(mutation) => {
+                    let id_out = mutation.id.clone();
+                    this.accept_synced_overview(mutation.overview);
+                    this.broadcast_browser_state();
+                    this.ui.toast.show(
+                        ui::toast::ToastKind::Success,
+                        "已更新来自 Firefox 扩展的登录密码",
+                        std::time::Instant::now(),
+                        this.animate,
+                    );
+                    cx.notify();
+                    Self::serialize_ok(req_id, json!({ "id": id_out }))
+                }
+                Err((code, msg)) => Self::serialize_err(req_id, &code, &msg),
             })
             .unwrap_or_else(|_| Self::serialize_err(req_id, "closed", "桌面端已关闭"));
         let _ = responder.send(reply);
@@ -2405,9 +2857,12 @@ mod win_pipe {
         Ok(())
     }
 
-    pub fn write_firefox_registry_key(manifest_path: &std::path::Path) -> Result<(), String> {
+    fn write_registry_host_key(
+        vendor_prefix: &str,
+        manifest_path: &std::path::Path,
+    ) -> Result<(), String> {
         let subkey = wide_null(&format!(
-            "Software\\Mozilla\\NativeMessagingHosts\\{NATIVE_HOST_NAME}"
+            "Software\\{vendor_prefix}\\NativeMessagingHosts\\{NATIVE_HOST_NAME}"
         ));
         let value = wide_null(&manifest_path.to_string_lossy());
         let mut hkey: isize = 0;
@@ -2446,9 +2901,25 @@ mod win_pipe {
         Ok(())
     }
 
-    pub fn registry_points_to(expected: &std::path::Path) -> bool {
+    pub fn write_firefox_registry_key(manifest_path: &std::path::Path) -> Result<(), String> {
+        write_registry_host_key("Mozilla", manifest_path)
+    }
+
+    pub fn write_chromium_registry_keys(manifest_path: &std::path::Path) -> Result<(), String> {
+        for vendor in [
+            "Google\\Chrome",
+            "Microsoft\\Edge",
+            "BraveSoftware\\Brave-Browser",
+            "Chromium",
+        ] {
+            write_registry_host_key(vendor, manifest_path)?;
+        }
+        Ok(())
+    }
+
+    fn registry_vendor_points_to(vendor_prefix: &str, expected: &std::path::Path) -> bool {
         let subkey = wide_null(&format!(
-            "Software\\Mozilla\\NativeMessagingHosts\\{NATIVE_HOST_NAME}"
+            "Software\\{vendor_prefix}\\NativeMessagingHosts\\{NATIVE_HOST_NAME}"
         ));
         let mut hkey: isize = 0;
         if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) } != 0
@@ -2479,6 +2950,15 @@ mod win_pipe {
         actual
             .trim_end_matches('\0')
             .eq_ignore_ascii_case(&expected.to_string_lossy())
+    }
+
+    pub fn registry_points_to(expected: &std::path::Path) -> bool {
+        registry_vendor_points_to("Mozilla", expected)
+    }
+
+    pub fn chromium_registry_points_to(expected: &std::path::Path) -> bool {
+        registry_vendor_points_to("Google\\Chrome", expected)
+            && registry_vendor_points_to("Microsoft\\Edge", expected)
     }
 
     #[link(name = "kernel32")]
@@ -2653,6 +3133,444 @@ mod win_pipe {
     }
 }
 
+#[cfg(unix)]
+mod unix_pipe {
+    use super::*;
+    use std::{
+        fs::DirBuilder,
+        net::Shutdown,
+        os::unix::{
+            fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+            io::AsRawFd,
+            net::{UnixListener, UnixStream},
+        },
+        path::Path,
+        sync::atomic::AtomicUsize,
+    };
+
+    fn ensure_secure_socket_parent(socket_path: &Path) -> Result<(), String> {
+        let parent = socket_path
+            .parent()
+            .ok_or_else(|| "无效的 Unix Socket 路径".to_owned())?;
+        if !parent.exists() {
+            let mut builder = DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder
+                .create(parent)
+                .map_err(|e| format!("无法创建桥接运行时目录：{e}"))?;
+        }
+        let meta = std::fs::symlink_metadata(parent)
+            .map_err(|e| format!("读取桥接运行时目录元数据失败：{e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("桥接运行时目录不是合法的独立目录".into());
+        }
+        let own_uid = unsafe { libc::geteuid() };
+        if meta.uid() != own_uid {
+            return Err("桥接运行时目录归属 UID 不匹配".into());
+        }
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        Ok(())
+    }
+
+    fn verify_peer_same_uid(stream: &UnixStream) -> bool {
+        let own_uid = unsafe { libc::geteuid() };
+        #[cfg(target_os = "linux")]
+        {
+            let mut cred = libc::ucred {
+                pid: 0,
+                uid: u32::MAX,
+                gid: u32::MAX,
+            };
+            let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_PEERCRED,
+                    (&mut cred as *mut libc::ucred).cast(),
+                    &mut len,
+                )
+            };
+            rc == 0 && cred.uid == own_uid
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (stream, own_uid);
+            true
+        }
+    }
+
+    struct UnixClientWriter {
+        raw: UnixStream,
+        write_lock: Mutex<UnixStream>,
+    }
+
+    impl UnixClientWriter {
+        fn new(stream: UnixStream) -> io::Result<Self> {
+            let writer = stream.try_clone()?;
+            Ok(Self {
+                raw: stream,
+                write_lock: Mutex::new(writer),
+            })
+        }
+
+        fn send(&self, payload: &[u8]) -> bool {
+            let Ok(mut guard) = self.write_lock.lock() else {
+                return false;
+            };
+            write_native_frame(&mut *guard, payload).is_ok()
+        }
+
+        fn shutdown(&self) {
+            let _ = self.raw.shutdown(Shutdown::Both);
+        }
+    }
+
+    pub struct BridgeServer {
+        socket_path: PathBuf,
+        stop_flag: Arc<AtomicBool>,
+        clients: Arc<Mutex<Vec<Arc<UnixClientWriter>>>>,
+        client_count: Arc<AtomicUsize>,
+    }
+
+    impl BridgeServer {
+        pub fn start(
+            pipe_name: &str,
+            inbound: mpsc::UnboundedSender<InboundBridgeEvent>,
+        ) -> Result<Self, String> {
+            let socket_path = PathBuf::from(pipe_name);
+            ensure_secure_socket_parent(&socket_path)?;
+            let _ = std::fs::remove_file(&socket_path);
+            let listener = UnixListener::bind(&socket_path)
+                .map_err(|e| format!("监听 Unix Socket 失败：{e}"))?;
+            let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let clients: Arc<Mutex<Vec<Arc<UnixClientWriter>>>> = Arc::new(Mutex::new(Vec::new()));
+            let client_count = Arc::new(AtomicUsize::new(0));
+
+            let stop_bg = stop_flag.clone();
+            let clients_bg = clients.clone();
+            let count_bg = client_count.clone();
+
+            std::thread::Builder::new()
+                .name("bw-browser-bridge".into())
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    for incoming in listener.incoming() {
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let Ok(stream) = incoming else {
+                            if stop_bg.load(Ordering::Acquire) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                            continue;
+                        };
+                        if !verify_peer_same_uid(&stream) {
+                            let _ = stream.shutdown(Shutdown::Both);
+                            continue;
+                        }
+                        let Ok(mut reader_stream) = stream.try_clone() else {
+                            continue;
+                        };
+                        let Ok(writer_raw) = UnixClientWriter::new(stream) else {
+                            continue;
+                        };
+                        let writer = Arc::new(writer_raw);
+                        if let Ok(mut list) = clients_bg.lock() {
+                            list.push(writer.clone());
+                            let len = list.len();
+                            count_bg.store(len, Ordering::Release);
+                            let _ = inbound.unbounded_send(InboundBridgeEvent::ClientCount(len));
+                        }
+
+                        let inbound_client = inbound.clone();
+                        let clients_cleanup = clients_bg.clone();
+                        let count_cleanup = count_bg.clone();
+                        let stop_client = stop_bg.clone();
+                        std::thread::Builder::new()
+                            .name("bw-browser-client".into())
+                            .stack_size(256 * 1024)
+                            .spawn(move || {
+                                while !stop_client.load(Ordering::Acquire) {
+                                    let Ok(Some(frame)) = read_native_frame(&mut reader_stream)
+                                    else {
+                                        break;
+                                    };
+                                    let Ok(req) = serde_json::from_slice::<WireRequest>(&frame)
+                                    else {
+                                        continue;
+                                    };
+                                    let (tx, rx) = oneshot::channel::<Vec<u8>>();
+                                    if inbound_client
+                                        .unbounded_send(InboundBridgeEvent::Request {
+                                            request: req,
+                                            responder: tx,
+                                        })
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                    if let Ok(reply) = futures::executor::block_on(rx)
+                                        && !writer.send(&reply)
+                                    {
+                                        break;
+                                    }
+                                }
+                                writer.shutdown();
+                                if let Ok(mut list) = clients_cleanup.lock() {
+                                    list.retain(|item| !Arc::ptr_eq(item, &writer));
+                                    let len = list.len();
+                                    count_cleanup.store(len, Ordering::Release);
+                                    let _ = inbound_client
+                                        .unbounded_send(InboundBridgeEvent::ClientCount(len));
+                                }
+                            })
+                            .ok();
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+
+            Ok(Self {
+                socket_path,
+                stop_flag,
+                clients,
+                client_count,
+            })
+        }
+
+        pub fn client_count(&self) -> usize {
+            self.client_count.load(Ordering::Acquire)
+        }
+
+        pub fn broadcast(&self, payload: &[u8]) {
+            let snapshot: Vec<Arc<UnixClientWriter>> = self
+                .clients
+                .lock()
+                .map(|list| list.clone())
+                .unwrap_or_default();
+            for client in snapshot {
+                let _ = client.send(payload);
+            }
+        }
+
+        pub fn stop(&self) {
+            self.stop_flag.store(true, Ordering::Release);
+            let _ = UnixStream::connect(&self.socket_path);
+            let _ = std::fs::remove_file(&self.socket_path);
+            if let Ok(mut list) = self.clients.lock() {
+                for client in list.drain(..) {
+                    client.shutdown();
+                }
+            }
+            self.client_count.store(0, Ordering::Release);
+        }
+    }
+
+    impl Drop for BridgeServer {
+        impl_drop_stop!();
+    }
+
+    macro_rules! impl_drop_stop {
+        () => {
+            fn drop(&mut self) {
+                self.stop();
+            }
+        };
+    }
+    use impl_drop_stop;
+
+    fn spawn_desktop_app() {
+        if let Ok(cur) = std::env::current_exe() {
+            if let Some(dir) = cur.parent() {
+                for candidate in [dir.join("bytewarden-gpui-preview"), dir.join("bytewarden")] {
+                    if candidate.is_file() {
+                        let _ = std::process::Command::new(candidate).spawn();
+                        return;
+                    }
+                }
+            }
+            // If `bytewarden-native-host` is a hardlink/copy of the GPUI binary itself,
+            // invoking it via `exec_arg0` or spawning `bytewarden-gpui-preview` from PATH works cleanly!
+        }
+        let _ = std::process::Command::new("bytewarden-gpui-preview").spawn();
+    }
+
+    pub fn run_stdio_relay(pipe_name: &str) -> io::Result<()> {
+        let sock_path = PathBuf::from(pipe_name);
+        let stdout_mutex = Arc::new(Mutex::new(io::stdout()));
+
+        let try_attach = |stdout_mutex: &Arc<Mutex<io::Stdout>>| -> Option<UnixStream> {
+            let stream = UnixStream::connect(&sock_path).ok()?;
+            let mut reader = stream.try_clone().ok()?;
+            let stdout_reader = stdout_mutex.clone();
+            std::thread::Builder::new()
+                .name("bw-relay-reader".into())
+                .stack_size(192 * 1024)
+                .spawn(move || {
+                    while let Ok(Some(frame)) = read_native_frame(&mut reader) {
+                        let Ok(mut out) = stdout_reader.lock() else {
+                            break;
+                        };
+                        if write_native_frame(&mut *out, &frame).is_err() {
+                            break;
+                        }
+                    }
+                    if let Ok(mut out) = stdout_reader.lock() {
+                        let offline = serde_json::to_vec(&json!({
+                            "type": "event",
+                            "event": "state_changed",
+                            "data": {
+                                "desktopRunning": false,
+                                "enabled": true,
+                                "session": "offline",
+                                "accountEmail": Value::Null,
+                                "helloEnabled": false,
+                                "biometricGate": false,
+                                "itemCount": 0,
+                            }
+                        }))
+                        .unwrap_or_default();
+                        let _ = write_native_frame(&mut *out, &offline);
+                    }
+                })
+                .ok()?;
+            Some(stream)
+        };
+
+        let mut active_stream = try_attach(&stdout_mutex);
+        let mut stdin = io::stdin().lock();
+        while let Some(frame) = read_native_frame(&mut stdin)? {
+            if let Some(stream) = active_stream.as_mut()
+                && write_native_frame(stream, &frame).is_ok()
+            {
+                continue;
+            }
+            active_stream = try_attach(&stdout_mutex);
+            if let Some(stream) = active_stream.as_mut()
+                && write_native_frame(stream, &frame).is_ok()
+            {
+                continue;
+            }
+
+            let parsed = serde_json::from_slice::<WireRequest>(&frame).ok();
+            let req_id = parsed.as_ref().map_or(0, |r| r.id);
+            let kind = parsed.as_ref().map_or("", |r| r.kind.as_str());
+            if matches!(kind, "launch_desktop" | "focus_desktop") {
+                spawn_desktop_app();
+                for _ in 0..25 {
+                    std::thread::sleep(Duration::from_millis(200));
+                    active_stream = try_attach(&stdout_mutex);
+                    if active_stream.is_some() {
+                        break;
+                    }
+                }
+                if let Some(stream) = active_stream.as_mut() {
+                    let focus_req = serde_json::to_vec(&json!({
+                        "id": req_id,
+                        "type": "focus_desktop",
+                        "payload": {}
+                    }))
+                    .unwrap_or_default();
+                    if write_native_frame(stream, &focus_req).is_ok() {
+                        continue;
+                    }
+                }
+            }
+
+            let offline_reply = if matches!(
+                kind,
+                "ping" | "get_status" | "launch_desktop" | "focus_desktop"
+            ) {
+                serde_json::to_vec(&json!({
+                    "id": req_id,
+                    "ok": true,
+                    "data": {
+                        "desktopRunning": false,
+                        "enabled": true,
+                        "session": "offline",
+                        "accountEmail": Value::Null,
+                        "helloEnabled": false,
+                        "biometricGate": false,
+                        "itemCount": 0,
+                    }
+                }))
+                .unwrap_or_default()
+            } else {
+                serde_json::to_vec(&json!({
+                    "id": req_id,
+                    "ok": false,
+                    "error": "desktopOffline",
+                    "message": "Bytewarden 桌面端未运行，请点击启动桌面端"
+                }))
+                .unwrap_or_default()
+            };
+            if let Ok(mut out) = stdout_mutex.lock() {
+                write_native_frame(&mut *out, &offline_reply)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod pipe_tests {
+        use super::*;
+
+        #[test]
+        fn unix_socket_bridge_supports_rpc_and_realtime_broadcast() {
+            let tag = format!("test-{}", uuid::Uuid::new_v4().simple());
+            let sock_path = pipe_name_for_scope(&tag);
+            let (tx, mut rx) = mpsc::unbounded();
+            let server = BridgeServer::start(&sock_path, tx).expect("unix bridge server starts");
+
+            let responder_handle = std::thread::spawn(move || {
+                while let Some(ev) = futures::executor::block_on(rx.next()) {
+                    if let InboundBridgeEvent::Request { request, responder } = ev {
+                        let out = serde_json::to_vec(&json!({
+                            "id": request.id,
+                            "ok": true,
+                            "echo": request.kind,
+                        }))
+                        .unwrap();
+                        let _ = responder.send(out);
+                        break;
+                    }
+                }
+            });
+
+            let mut client = UnixStream::connect(&sock_path).expect("client connects");
+            let req_bytes = serde_json::to_vec(&json!({
+                "id": 7,
+                "type": "ping",
+                "payload": {}
+            }))
+            .unwrap();
+            write_native_frame(&mut client, &req_bytes).unwrap();
+            let reply_bytes = read_native_frame(&mut client).unwrap().unwrap();
+            let reply: Value = serde_json::from_slice(&reply_bytes).unwrap();
+            assert_eq!(reply["id"], 7);
+            assert_eq!(reply["echo"], "ping");
+
+            let push_bytes = serde_json::to_vec(&json!({
+                "type": "event",
+                "event": "state_changed",
+                "data": { "session": "locked" }
+            }))
+            .unwrap();
+            server.broadcast(&push_bytes);
+            let pushed = read_native_frame(&mut client).unwrap().unwrap();
+            let pushed_json: Value = serde_json::from_slice(&pushed).unwrap();
+            assert_eq!(pushed_json["event"], "state_changed");
+            assert_eq!(pushed_json["data"]["session"], "locked");
+
+            responder_handle.join().unwrap();
+            server.stop();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2699,9 +3617,46 @@ mod tests {
             80
         );
         assert_eq!(domain_match_score("a.com.cn", "b.com.cn", false), 0);
+        for (left, right) in [
+            ("alice.github.io", "bob.github.io"),
+            ("alice.appspot.com", "bob.appspot.com"),
+            ("alice.vercel.app", "bob.vercel.app"),
+            ("alice.s3.amazonaws.com", "bob.s3.amazonaws.com"),
+            ("a.k12.ca.us", "b.k12.ca.us"),
+        ] {
+            assert_eq!(
+                domain_match_score(left, right, false),
+                0,
+                "{left} / {right}"
+            );
+        }
+        assert_eq!(
+            domain_match_score("login.alice.github.io", "alice.github.io", false),
+            80
+        );
         assert_eq!(
             domain_match_score("passport.jd.com.cn", "jd.com.cn", false),
             80
         );
+    }
+
+    #[test]
+    fn firefox_and_chromium_native_manifests_match_browser_schemas() {
+        let shim = std::path::Path::new("/opt/bytewarden/bytewarden-native-host");
+        let ff = build_firefox_host_manifest(shim);
+        assert_eq!(ff["name"], NATIVE_HOST_NAME);
+        assert_eq!(ff["type"], "stdio");
+        assert_eq!(ff["allowed_extensions"][0], FIREFOX_EXTENSION_ID);
+        assert!(ff.get("allowed_origins").is_none());
+
+        let ids = vec![DEFAULT_CHROMIUM_EXTENSION_ID.to_owned()];
+        let cr = build_chromium_host_manifest(shim, &ids);
+        assert_eq!(cr["name"], NATIVE_HOST_NAME);
+        assert_eq!(cr["type"], "stdio");
+        assert_eq!(
+            cr["allowed_origins"][0],
+            format!("chrome-extension://{DEFAULT_CHROMIUM_EXTENSION_ID}/")
+        );
+        assert!(cr.get("allowed_extensions").is_none());
     }
 }

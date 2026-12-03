@@ -1,17 +1,39 @@
-# Bytewarden Firefox 轻量级浏览器扩展
+# Bytewarden 轻量级多浏览器扩展（Firefox & Chrome / Edge / Brave / Chromium）
 
-与 Bytewarden GPUI 原生桌面端实时联动的零常驻内存 Firefox WebExtension（Manifest V3）。
+与 Bytewarden GPUI 原生桌面端实时联动的零常驻内存 WebExtension（Manifest V3），原生支持 **Windows** 与 **全系 Linux 发行版**，采用**自签名 / 自托管分发**路线。
 
 ## 架构特点
 
 - **零重复核心、极低内存**：扩展端不存储任何加密快照、不加载庞大 WASM 加密库（常驻内存 `< 2 MB`），所有密钥管理与加解密均保留在 Rust 桌面端核心。
-- **实时双向同步**：通过 `com.bytewarden.desktop` 原生通信通道与桌面端全双工命名管道连接；桌面端解锁、锁定或同步时，Firefox 状态与图标角标毫秒级同步。
-- **生物识别填充门禁**：支持在桌面端直接发起 Windows Hello 解锁，以及可选的「填充前要求生物识别或手动授权」与条目主密码二次确认（Reprompt）。
+- **实时双向同步**：通过 `com.bytewarden.desktop` 原生通信通道与桌面端全双工 IPC（Windows 命名管道 / Linux Unix Domain Socket）连接；桌面端解锁、锁定或同步时，浏览器状态与图标角标毫秒级同步。
+- **生物识别与安全剪贴板联动**：支持 PIN 码解锁、系统生物识别解锁、可选的「填充前要求生物识别或手动授权」、条目主密码复验（Reprompt），以及由桌面端统一托管的自动过期安全剪贴板。
 - **零卡顿网页内填充**：内容脚本不挂载全局 `MutationObserver`，仅在聚焦登录框时通过隔离的 Shadow DOM 渲染轻量级填充盾牌图标；同时支持 `Alt+Shift+L` 快捷键与右键菜单一键填充。
 
-## 在 Firefox 中安装使用
+## 一键生成自签名包
 
-1. 打开 Bytewarden 桌面端 → **设置 → 安全与超时 → Firefox 浏览器扩展联动**，点击 **注册到 Firefox**。
-2. 在 Firefox 地址栏打开 `about:debugging#/runtime/this-firefox`。
-3. 点击 **临时载入附加组件…（Load Temporary Add-on…）**，选择本目录下的 `manifest.json`（或打包生成的 `bytewarden-firefox.zip`）。
-   - 若使用 **Firefox Developer Edition / Nightly**，可在 `about:config` 将 `xpinstall.signatures.required` 设为 `false`，直接拖入同目录下的 `bytewarden-firefox.xpi` 永久安装。
+```bash
+python3 scripts/package-extensions.py --self-test
+```
+
+默认使用本机持久化的 `work/keys/bytewarden-chromium.pem`（未提交至 Git；CI 中可通过 `BYTEWARDEN_CHROMIUM_PEM` Secret 注入同一把私钥）生成固定 32 位扩展 ID 并签名产出：
+
+- **Firefox 自托管产物**：`bytewarden-firefox.xpi`、`bytewarden-firefox.zip`、`firefox-updates.json`
+- **Chrome / Edge / Brave / Chromium 自签名产物**：`bytewarden-chromium.crx`（CRX3 v3 签名包）、`bytewarden-chromium-unpacked.zip`、`chromium-updates.xml` 及 `dist/chromium/`（含固定公钥 `key` 的永久解压目录）
+
+## 安装与自托管分发指南
+
+### 1. 先在桌面端一键注册原生通信清单
+打开 Bytewarden GPUI 桌面端 → **设置 → 安全与超时 → 浏览器扩展联动**，点击 **一键注册全部浏览器**（自动写入 Firefox、Chrome、Edge、Chromium、Brave 的本机通信清单，并将固定 ID 的 Chromium 扩展同步释放至 `~/.bytewarden/chromium-extension`）。
+
+### 2. Chrome / Edge / Brave / Chromium（Windows & Linux）
+- **通用永久安装（推荐，免商店、重启不失效）**：
+  1. 打开 `chrome://extensions` 或 `edge://extensions`，开启右上角 **开发者模式**。
+  2. 点击 **加载已解压的扩展程序（Load unpacked）**，选择 `~/.bytewarden/chromium-extension`（Windows 为 `%USERPROFILE%\.bytewarden\chromium-extension`，或仓库 `apps/Bytewarden.Extension/dist/chromium`）。由于清单内置固定 RSA 公钥，扩展 ID 与桌面端白名单永久一致。
+- **Linux / 企业策略 CRX3 自托管安装**：
+  - Linux 下 Chromium 系浏览器可在开发者模式下直接拖入 `bytewarden-chromium.crx`，或通过 `/etc/chromium/policies/managed/` / `/etc/opt/chrome/policies/managed/` 配置 `ExtensionInstallForcelist` 指向自托管 `chromium-updates.xml` 实现静默安装与自动更新。
+
+### 3. Firefox / LibreWolf / Zen Browser（Windows & Linux）
+- **自托管正式版永久安装**：在 GitHub Actions 配置免费的 Mozilla AMO API 密钥（`AMO_JWT_ISSUER` / `AMO_JWT_SECRET`）执行 `web-ext sign --channel=unlisted`，产出的自托管签名版 `bytewarden-firefox.xpi` 可直接拖入任何正式版 Firefox 永久安装并通过 `firefox-updates.json` 自动更新。
+- **开发版 / 免 AMO 本地安装**：
+  - Firefox Developer Edition / Nightly / LibreWolf：在 `about:config` 将 `xpinstall.signatures.required` 设为 `false`，直接拖入 `bytewarden-firefox.xpi` 永久安装。
+  - 普通正式版临时调试：打开 `about:debugging#/runtime/this-firefox` → **临时载入附加组件** → 选择 `dist/firefox/manifest.json`。

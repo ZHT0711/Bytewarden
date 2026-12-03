@@ -1,15 +1,17 @@
-//! Windows per-user protection for locally persisted, server-encrypted vault snapshots.
+//! Per-user OS protection for locally persisted, server-encrypted vault snapshots
+//! (Windows DPAPI on Windows; Secret Service keyring + 0600 AES-256-GCM on Unix/Linux).
+#[cfg(windows)]
+use std::{ffi::c_void, os::windows::fs::OpenOptionsExt};
 use std::{
-    ffi::c_void,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{OnceLock, RwLock},
 };
 
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
+#[cfg(windows)]
 use windows::{
     core::PCWSTR,
     Win32::{
@@ -39,14 +41,22 @@ fn root() -> &'static RwLock<Option<CacheRoot>> {
 fn acquire_writer(root: &Path) -> std::io::Result<File> {
     let directory = root.join(CACHE_DIRECTORY);
     fs::create_dir_all(&directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&directory, fs::Permissions::from_mode(0o700));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
     // FILE_SHARE_READ | FILE_SHARE_WRITE, but no deletion of the lock file while open.
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(0x3)
-        .open(directory.join("writer.lock"))?;
+    #[cfg(windows)]
+    opts.share_mode(0x3);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(directory.join("writer.lock"))?;
     file.try_lock().map_err(std::io::Error::from)?;
     Ok(file)
 }
@@ -114,11 +124,13 @@ fn cache_path(root: &Path, digest: &[u8; 32]) -> PathBuf {
     root.join(CACHE_DIRECTORY).join(format!("{filename}.bin"))
 }
 
+#[cfg(windows)]
 struct DpapiBuffer {
     pointer: *mut u8,
     length: u32,
 }
 
+#[cfg(windows)]
 impl DpapiBuffer {
     fn bytes(&self) -> Result<&[u8], ()> {
         if self.pointer.is_null() || self.length == 0 || u64::from(self.length) > MAX_STATE_BYTES {
@@ -128,6 +140,7 @@ impl DpapiBuffer {
     }
 }
 
+#[cfg(windows)]
 impl Drop for DpapiBuffer {
     fn drop(&mut self) {
         if !self.pointer.is_null() {
@@ -139,7 +152,9 @@ impl Drop for DpapiBuffer {
     }
 }
 
+#[cfg(windows)]
 fn dpapi(
+    _directory: &Path,
     input_bytes: &[u8],
     entropy_bytes: &[u8],
     encrypt: bool,
@@ -187,15 +202,209 @@ fn dpapi(
     Ok(Zeroizing::new(output.bytes()?.to_vec()))
 }
 
+#[cfg(unix)]
+mod unix_seal {
+    use super::*;
+    use aes_gcm::{
+        aead::{Aead, KeyInit, Payload},
+        Aes256Gcm, Nonce,
+    };
+    use rand::{rngs::OsRng, RngCore};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    const UNIX_MAGIC: &[u8; 4] = b"BWU1";
+    const KEY_FILE_NAME: &str = ".master.key";
+
+    #[cfg(not(test))]
+    fn try_secret_service_master_key(directory: &Path) -> Option<Zeroizing<[u8; 32]>> {
+        use std::process::{Command, Stdio};
+
+        std::env::var_os("DBUS_SESSION_BUS_ADDRESS")?;
+        let mut dir_hash = Sha256::new();
+        dir_hash.update(b"Bytewarden/UnixSecretServiceScope/v1/");
+        dir_hash.update(directory.as_os_str().as_encoded_bytes());
+        let scope_hex: String = dir_hash
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let lookup = Command::new("secret-tool")
+            .args([
+                "lookup",
+                "service",
+                "com.bytewarden.vault-cache",
+                "scope",
+                &scope_hex,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+
+        if lookup.status.success() {
+            let text = Zeroizing::new(String::from_utf8_lossy(&lookup.stdout).trim().to_owned());
+            if text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let mut key = Zeroizing::new([0u8; 32]);
+                for (dst, pair) in key.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+                    *dst = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+                }
+                return Some(key);
+            }
+        }
+
+        let mut fresh = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *fresh);
+        let hex_secret =
+            Zeroizing::new(fresh.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let mut child = Command::new("secret-tool")
+            .args([
+                "store",
+                "--label=Bytewarden Local Cache Key",
+                "service",
+                "com.bytewarden.vault-cache",
+                "scope",
+                &scope_hex,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            if stdin.write_all(hex_secret.as_bytes()).is_err() {
+                let _ = child.kill();
+                return None;
+            }
+        }
+        let status = child.wait().ok()?;
+        status.success().then_some(fresh)
+    }
+
+    fn load_or_create_master_key(
+        directory: &Path,
+        create: bool,
+    ) -> Result<Zeroizing<[u8; 32]>, ()> {
+        #[cfg(not(test))]
+        if let Some(keyring_key) = try_secret_service_master_key(directory) {
+            return Ok(keyring_key);
+        }
+
+        fs::create_dir_all(directory).map_err(|_| ())?;
+        let _ = fs::set_permissions(directory, fs::Permissions::from_mode(0o700));
+        let key_path = directory.join(KEY_FILE_NAME);
+        let own_uid = unsafe { libc::geteuid() };
+
+        match fs::symlink_metadata(&key_path) {
+            Ok(meta) => {
+                if !meta.is_file()
+                    || meta.file_type().is_symlink()
+                    || meta.uid() != own_uid
+                    || (meta.mode() & 0o077) != 0
+                    || meta.len() != 32
+                {
+                    return Err(());
+                }
+                let mut f = File::open(&key_path).map_err(|_| ())?;
+                let mut raw = Zeroizing::new([0u8; 32]);
+                f.read_exact(&mut *raw).map_err(|_| ())?;
+                Ok(raw)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && create => {
+                let mut fresh = Zeroizing::new([0u8; 32]);
+                OsRng.fill_bytes(&mut *fresh);
+                let mut tmp = NamedTempFile::new_in(directory).map_err(|_| ())?;
+                fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))
+                    .map_err(|_| ())?;
+                tmp.write_all(&*fresh).map_err(|_| ())?;
+                tmp.as_file().sync_all().map_err(|_| ())?;
+                tmp.persist(&key_path).map_err(|_| ())?;
+                Ok(fresh)
+            }
+            Err(_) => Err(()),
+        }
+    }
+
+    fn derive_record_key(master: &[u8; 32], entropy_bytes: &[u8]) -> Zeroizing<[u8; 32]> {
+        let mut hasher = Sha256::new();
+        hasher.update(b"Bytewarden/UnixVaultCacheKey/v1/");
+        hasher.update(master);
+        hasher.update(entropy_bytes);
+        Zeroizing::new(hasher.finalize().into())
+    }
+
+    pub(super) fn protect(
+        directory: &Path,
+        input_bytes: &[u8],
+        entropy_bytes: &[u8],
+        encrypt: bool,
+    ) -> Result<Zeroizing<Vec<u8>>, ()> {
+        if input_bytes.is_empty() || input_bytes.len() as u64 > MAX_STATE_BYTES {
+            return Err(());
+        }
+        let master = load_or_create_master_key(directory, encrypt)?;
+        let derived = derive_record_key(&master, entropy_bytes);
+        let cipher = Aes256Gcm::new_from_slice(&*derived).map_err(|_| ())?;
+
+        if encrypt {
+            let mut nonce_bytes = [0u8; 12];
+            OsRng.fill_bytes(&mut nonce_bytes);
+            let ct = cipher
+                .encrypt(
+                    Nonce::from_slice(&nonce_bytes),
+                    Payload {
+                        msg: input_bytes,
+                        aad: entropy_bytes,
+                    },
+                )
+                .map_err(|_| ())?;
+            let mut out = Vec::with_capacity(4 + 12 + ct.len());
+            out.extend_from_slice(UNIX_MAGIC);
+            out.extend_from_slice(&nonce_bytes);
+            out.extend_from_slice(&ct);
+            Ok(Zeroizing::new(out))
+        } else {
+            if input_bytes.len() <= 4 + 12 + 16 || &input_bytes[..4] != UNIX_MAGIC {
+                return Err(());
+            }
+            let nonce = Nonce::from_slice(&input_bytes[4..16]);
+            let pt = cipher
+                .decrypt(
+                    nonce,
+                    Payload {
+                        msg: &input_bytes[16..],
+                        aad: entropy_bytes,
+                    },
+                )
+                .map_err(|_| ())?;
+            Ok(Zeroizing::new(pt))
+        }
+    }
+}
+
+#[cfg(unix)]
+use unix_seal::protect as dpapi;
+
 fn pending_path(root: &Path, digest: &[u8; 32]) -> PathBuf {
     cache_path(root, digest).with_extension("pending")
 }
 
 fn save_protected_at(path: &Path, digest: &[u8; 32], plaintext: &[u8]) -> Result<(), ()> {
-    let encrypted = dpapi(plaintext, &account_entropy(digest), true)?;
     let directory = path.parent().ok_or(())?;
     fs::create_dir_all(directory).map_err(|_| ())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(directory, fs::Permissions::from_mode(0o700));
+    }
+    let encrypted = dpapi(directory, plaintext, &account_entropy(digest), true)?;
     let mut temporary = NamedTempFile::new_in(directory).map_err(|_| ())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(temporary.path(), fs::Permissions::from_mode(0o600)).map_err(|_| ())?;
+    }
     temporary.write_all(&encrypted).map_err(|_| ())?;
     temporary.as_file().sync_all().map_err(|_| ())?;
     temporary.persist(path).map_err(|_| ())?;
@@ -316,7 +525,8 @@ fn load_protected_bounded(
         let _ = fs::remove_file(path);
         return Ok(None);
     }
-    match dpapi(&encrypted, &account_entropy(digest), false) {
+    let directory = path.parent().ok_or(())?;
+    match dpapi(directory, &encrypted, &account_entropy(digest), false) {
         Ok(plaintext) => Ok(Some(plaintext)),
         Err(()) => {
             let _ = fs::remove_file(path);
@@ -601,6 +811,7 @@ mod tests {
         assert!(acquire_writer(directory.path()).is_ok());
     }
 
+    #[cfg(windows)]
     #[test]
     fn revocation_blocks_a_snapshot_even_when_a_handle_prevents_deletion() {
         let directory = tempfile::tempdir().unwrap();
@@ -630,6 +841,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn hello_revocation_is_independent_of_the_snapshot_and_fails_closed() {
         let directory = tempfile::tempdir().unwrap();
@@ -667,6 +879,7 @@ mod tests {
         assert!(!path.exists() && !marker.exists());
     }
 
+    #[cfg(windows)]
     #[test]
     fn pin_revocation_is_independent_of_the_snapshot_and_fails_closed() {
         let directory = tempfile::tempdir().unwrap();
@@ -704,6 +917,7 @@ mod tests {
         assert!(!path.exists() && !marker.exists());
     }
 
+    #[cfg(windows)]
     #[test]
     fn session_token_revocation_is_independent_of_the_snapshot_and_fails_closed() {
         let directory = tempfile::tempdir().unwrap();

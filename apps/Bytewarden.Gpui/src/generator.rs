@@ -91,6 +91,8 @@ pub(super) struct Generator {
     request: Option<desktop::Request>,
     revision: u64,
     strength: Option<u8>,
+    breach_state: crate::ui::state::BreachCheckState,
+    breach_request: Option<desktop::Request>,
     history: History,
     rendered_secrets: crate::sensitive_text::Registry,
     username: bool,
@@ -498,6 +500,8 @@ impl Generator {
             request: None,
             revision: 0,
             strength: None,
+            breach_state: Default::default(),
+            breach_request: None,
             history: History::default(),
             rendered_secrets: Default::default(),
             username: false,
@@ -626,9 +630,13 @@ impl Generator {
         if let Some(request) = self.request.take() {
             request.cancel();
         }
+        if let Some(breach_req) = self.breach_request.take() {
+            breach_req.cancel();
+        }
         self.worker = None;
         self.result = None;
         self.strength = None;
+        self.breach_state = Default::default();
         self.error = None;
     }
 
@@ -826,6 +834,7 @@ impl VaultPreview {
                         this.generator.history.record(&value, kind);
                         this.generator.result = Some(value);
                         this.generator.strength = strength;
+                        this.generator.breach_state = Default::default();
                         this.generator.error = None;
                         this.ui.trigger_generator_refresh(this.animate);
                     }
@@ -838,6 +847,58 @@ impl VaultPreview {
             .ok();
         }));
         cx.notify();
+    }
+
+    fn check_generated_breach(&mut self, cx: &mut Context<Self>) {
+        if self.generator.username
+            || matches!(
+                self.generator.breach_state,
+                crate::ui::state::BreachCheckState::Checking
+            )
+            || self.closing
+            || self.lock_queued
+        {
+            return;
+        }
+        let Some(secret) = self
+            .generator
+            .result
+            .as_ref()
+            .filter(|v| !v.is_empty())
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(prev) = self.generator.breach_request.take() {
+            prev.cancel();
+        }
+        let revision = self.generator.revision;
+        let req = desktop::Request::begin();
+        self.generator.breach_request = Some(req);
+        self.generator.breach_state = crate::ui::state::BreachCheckState::Checking;
+        cx.notify();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |weak, app| {
+            let outcome = bg
+                .spawn(async move { req.check_password_exposed(&secret) })
+                .await;
+            let _ = weak.update(app, |this, cx| {
+                if this.generator.revision != revision || this.generator.result.is_none() {
+                    return;
+                }
+                this.generator.breach_request = None;
+                this.generator.breach_state = match outcome {
+                    Ok(0) => crate::ui::state::BreachCheckState::Safe,
+                    Ok(count) => crate::ui::state::BreachCheckState::Exposed(count),
+                    Err(e) if e.code() == "cancelled" => crate::ui::state::BreachCheckState::Idle,
+                    Err(_) => crate::ui::state::BreachCheckState::Error(
+                        "泄露核验请求失败，请检查网络连接".into(),
+                    ),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn generator_count(&self, count: Count, cx: &Context<Self>) -> gpui::Div {
@@ -1425,6 +1486,29 @@ impl VaultPreview {
                         el.child(strength_meter(score))
                     })
                     .when(
+                        !self.generator.username && self.generator.result.is_some(),
+                        |el| {
+                            use crate::ui::{components::badge, state::BreachCheckState};
+                            match &self.generator.breach_state {
+                                BreachCheckState::Idle => el,
+                                BreachCheckState::Checking => el.child(badge(
+                                    "正在通过 k-匿名哈希前缀核验泄露库…",
+                                    pal.accent_text,
+                                )),
+                                BreachCheckState::Safe => {
+                                    el.child(badge("安全 · 未在公开数据泄露库中发现", pal.success))
+                                }
+                                BreachCheckState::Exposed(n) => el.child(badge(
+                                    format!("警告：该密码已在公开泄露库出现 {n} 次！"),
+                                    pal.danger,
+                                )),
+                                BreachCheckState::Error(msg) => {
+                                    el.child(badge(msg.clone(), pal.warning))
+                                }
+                            }
+                        },
+                    )
+                    .when(
                         self.generator.worker.is_some() || self.generator.regeneration.is_some(),
                         |el| {
                             el.child(
@@ -1496,6 +1580,28 @@ impl VaultPreview {
                                         this.generator.cancel_generation();
                                         cx.notify();
                                     })),
+                            )
+                            .when(
+                                !self.generator.username && self.generator.result.is_some(),
+                                |bar| {
+                                    let checking = matches!(
+                                        self.generator.breach_state,
+                                        crate::ui::state::BreachCheckState::Checking
+                                    );
+                                    bar.child(
+                                        btn("check-gen-breach", BtnVariant::Subtle)
+                                            .when(checking, |b| b.opacity(0.5))
+                                            .child(glyph_icon(glyph::SHIELD, 13.))
+                                            .child(if checking {
+                                                "核验中…"
+                                            } else {
+                                                "检查泄露"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.check_generated_breach(cx);
+                                            })),
+                                    )
+                                },
                             ),
                     ),
             )

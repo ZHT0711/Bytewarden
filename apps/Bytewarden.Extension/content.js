@@ -1,4 +1,4 @@
-// Bytewarden Firefox Extension — Lightweight Focus-Driven Content Script.
+// Bytewarden WebExtension (Firefox & Chromium) — Lightweight Focus-Driven Content Script.
 // Zero MutationObserver overhead: activates ONLY when focusing a login field,
 // submitting a login form, or executing autofill (Logins / TOTP / Cards / Identities).
 
@@ -6,11 +6,16 @@
   if (window.__bytewardenInjected) return;
   window.__bytewardenInjected = true;
 
+  const browser = globalThis.browser ?? globalThis.chrome;
+  const sendRuntimeMessage = (payload) =>
+    Promise.resolve(browser.runtime.sendMessage(payload)).catch(() => null);
+
   let activeInput = null;
   let hostEl = null;
   let shadow = null;
   let menuOpen = false;
   let repositionRaf = 0;
+  let listenersBound = false;
 
   const USERNAME_HINTS = /user|email|login|account|acct|phone|mobile|id|账号|邮箱|手机|用户名/i;
   const OTP_HINTS = /otp|totp|2fa|mfa|token|auth.?code|verify|verification|验证码|动态码|安全码/i;
@@ -335,8 +340,35 @@
     (document.documentElement || document.body).appendChild(hostEl);
   }
 
+  const scheduleReposition = () => {
+    if (!activeInput || repositionRaf) return;
+    repositionRaf = requestAnimationFrame(() => {
+      repositionRaf = 0;
+      positionBadgeAndMenu();
+    });
+  };
+
+  function bindViewportListeners() {
+    if (listenersBound) return;
+    listenersBound = true;
+    window.addEventListener("scroll", scheduleReposition, { capture: true, passive: true });
+    window.addEventListener("resize", scheduleReposition, { passive: true });
+  }
+
+  function unbindViewportListeners() {
+    if (!listenersBound) return;
+    listenersBound = false;
+    window.removeEventListener("scroll", scheduleReposition, { capture: true });
+    window.removeEventListener("resize", scheduleReposition);
+    if (repositionRaf) {
+      cancelAnimationFrame(repositionRaf);
+      repositionRaf = 0;
+    }
+  }
+
   function hideOverlay() {
     menuOpen = false;
+    unbindViewportListeners();
     if (shadow) {
       const root = shadow.getElementById("bw-root");
       if (root) root.replaceChildren();
@@ -350,18 +382,19 @@
     }
   }
 
-  function renderSaveBanner(host, username) {
+  function renderSaveBanner(host, username, mode = "create") {
     if (window !== window.top) return;
     ensureOverlay();
     const br = shadow.getElementById("bw-banner-root");
     if (!br) return;
     br.replaceChildren();
 
+    const isUpdate = mode === "update";
     const card = document.createElement("div");
     card.className = "bw-save-banner";
     const t = document.createElement("div");
     t.className = "bw-banner-title";
-    t.textContent = "保存到 Bytewarden 保险库？";
+    t.textContent = isUpdate ? "更新 Bytewarden 中已保存的密码？" : "保存到 Bytewarden 保险库？";
     const sub = document.createElement("div");
     sub.className = "bw-banner-sub";
     sub.textContent = username ? `${host} · ${username}` : host;
@@ -373,14 +406,14 @@
     cancelBtn.textContent = "忽略";
     cancelBtn.addEventListener("click", () => {
       hideSaveBanner();
-      browser.runtime.sendMessage({ type: "bw:dismiss_save_banner" }).catch(() => {});
+      sendRuntimeMessage({ type: "bw:dismiss_save_banner" });
     });
     const saveBtn = document.createElement("button");
     saveBtn.className = "bw-action-btn";
-    saveBtn.textContent = "保存登录项";
+    saveBtn.textContent = isUpdate ? "更新密码" : "保存登录项";
     saveBtn.addEventListener("click", async () => {
-      saveBtn.textContent = "保存中…";
-      await browser.runtime.sendMessage({ type: "bw:confirm_save_banner" }).catch(() => {});
+      saveBtn.textContent = isUpdate ? "更新中…" : "保存中…";
+      await sendRuntimeMessage({ type: "bw:confirm_save_banner" });
       hideSaveBanner();
     });
     actions.append(cancelBtn, saveBtn);
@@ -434,6 +467,7 @@
       toggleInlineMenu();
     });
     root.appendChild(btn);
+    bindViewportListeners();
     positionBadgeAndMenu();
   }
 
@@ -457,9 +491,7 @@
     head.textContent = "Bytewarden 快速填充";
     pop.appendChild(head);
 
-    const res = await browser.runtime
-      .sendMessage({ type: "bw:inline_query", url: location.href })
-      .catch(() => null);
+    const res = await sendRuntimeMessage({ type: "bw:inline_query", url: location.href });
 
     const state = res && res.state ? res.state : { session: "offline" };
     if (!state.desktopRunning || state.session === "offline") {
@@ -470,7 +502,7 @@
       launchBtn.className = "bw-action-btn";
       launchBtn.textContent = "启动 Bytewarden 桌面端";
       launchBtn.addEventListener("click", async () => {
-        await browser.runtime.sendMessage({ type: "bw:native", command: "launch_desktop" });
+        await sendRuntimeMessage({ type: "bw:native", command: "launch_desktop" });
         hideOverlay();
       });
       box.appendChild(launchBtn);
@@ -481,10 +513,10 @@
       box.textContent = "保险库已锁定";
       const unlockBtn = document.createElement("button");
       unlockBtn.className = "bw-action-btn";
-      unlockBtn.textContent = state.helloEnabled ? "Windows Hello 解锁" : "打开桌面端解锁";
+      unlockBtn.textContent = state.helloEnabled ? "生物识别 / Hello 解锁" : "打开桌面端解锁";
       unlockBtn.addEventListener("click", async () => {
         const cmd = state.helloEnabled ? "unlock_hello" : "focus_desktop";
-        const r = await browser.runtime.sendMessage({ type: "bw:native", command: cmd });
+        const r = await sendRuntimeMessage({ type: "bw:native", command: cmd });
         if (r && r.ok && cmd === "unlock_hello") {
           existing && existing.remove();
           menuOpen = false;
@@ -517,7 +549,7 @@
           row.appendChild(sub);
           row.addEventListener("click", async () => {
             hideOverlay();
-            await browser.runtime.sendMessage({
+            await sendRuntimeMessage({
               type: "bw:fill_item",
               itemId: item.id,
               tabUrl: location.href,
@@ -525,6 +557,40 @@
           });
           pop.appendChild(row);
         }
+      }
+      if (isPasswordField(activeInput)) {
+        const genRow = document.createElement("button");
+        genRow.type = "button";
+        genRow.className = "bw-item";
+        genRow.style.borderTop = "1px solid rgba(128, 128, 138, 0.18)";
+        genRow.style.marginTop = "4px";
+        const gTitle = document.createElement("div");
+        gTitle.className = "bw-item-title";
+        gTitle.textContent = "生成高强度密码并填入";
+        const gSub = document.createElement("div");
+        gSub.className = "bw-item-sub";
+        gSub.textContent = "自动生成 20 位随机密码并复制到剪贴板";
+        genRow.append(gTitle, gSub);
+        const targetInput = activeInput;
+        genRow.addEventListener("click", async () => {
+          const gen = await sendRuntimeMessage({
+            type: "bw:native",
+            command: "generate_password",
+            payload: {
+              length: 20,
+              uppercase: true,
+              lowercase: true,
+              numbers: true,
+              symbols: true,
+            },
+          });
+          if (gen && gen.ok && gen.data && gen.data.value) {
+            setNativeControlValue(targetInput, gen.data.value);
+            await sendRuntimeMessage({ type: "bw:copy_secret", text: gen.data.value });
+          }
+          hideOverlay();
+        });
+        pop.appendChild(genRow);
       }
     }
 
@@ -540,15 +606,13 @@
       if (!(form instanceof HTMLFormElement)) return;
       const { usernameEl, passwordEl } = findFormPair(form.querySelector('input[type="password"]'));
       if (passwordEl && passwordEl.value) {
-        browser.runtime
-          .sendMessage({
-            type: "bw:form_submitted",
-            url: location.href,
-            title: document.title || "",
-            username: usernameEl ? usernameEl.value.trim() : "",
-            password: passwordEl.value,
-          })
-          .catch(() => {});
+        sendRuntimeMessage({
+          type: "bw:form_submitted",
+          url: location.href,
+          title: document.title || "",
+          username: usernameEl ? usernameEl.value.trim() : "",
+          password: passwordEl.value,
+        });
       }
     },
     true
@@ -579,18 +643,21 @@
     true
   );
 
-  const scheduleReposition = () => {
-    if (!activeInput || repositionRaf) return;
-    repositionRaf = requestAnimationFrame(() => {
-      repositionRaf = 0;
-      positionBadgeAndMenu();
-    });
-  };
-  window.addEventListener("scroll", scheduleReposition, true);
-  window.addEventListener("resize", scheduleReposition, { passive: true });
-
-  browser.runtime.onMessage.addListener((msg) => {
+  browser.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || typeof msg !== "object") return undefined;
+    if (!sender || sender.id !== browser.runtime.id) return undefined;
+    if (
+      msg.type === "bw:perform_fill" ||
+      msg.type === "bw:show_save_banner" ||
+      msg.type === "bw:perform_profile_fill" ||
+      msg.type === "bw:fill_generated_password"
+    ) {
+      if (!msg.expectedOrigin || msg.expectedOrigin !== location.origin ||
+          (location.protocol !== "https:" && location.protocol !== "http:")) {
+        sendResponse({ ok: false, error: "originChanged" });
+        return false;
+      }
+    }
 
     if (msg.type === "bw:vault_locked") {
       hideOverlay();
@@ -599,7 +666,7 @@
     }
 
     if (msg.type === "bw:show_save_banner") {
-      renderSaveBanner(msg.host || location.hostname, msg.username || "");
+      renderSaveBanner(msg.host || location.hostname, msg.username || "", msg.mode || "create");
       return undefined;
     }
 
@@ -620,13 +687,15 @@
         setNativeControlValue(otpEl, msg.totp);
       }
       hideOverlay();
-      return Promise.resolve({ ok: true });
+      sendResponse({ ok: true });
+      return false;
     }
 
     if (msg.type === "bw:perform_profile_fill") {
       fillCardOrIdentity(msg.kind, msg.fields || {});
       hideOverlay();
-      return Promise.resolve({ ok: true });
+      sendResponse({ ok: true });
+      return false;
     }
 
     if (msg.type === "bw:fill_generated_password") {
@@ -636,17 +705,19 @@
       if (target && isVisibleControl(target) && msg.password) {
         setNativeControlValue(target, msg.password);
       }
-      return Promise.resolve({ ok: true });
+      sendResponse({ ok: true });
+      return false;
     }
 
     if (msg.type === "bw:inspect_page_form") {
       const { usernameEl, passwordEl } = findFormPair(activeInput);
-      return Promise.resolve({
+      sendResponse({
         title: document.title || "",
         url: location.href,
         username: usernameEl ? usernameEl.value : "",
         password: passwordEl ? passwordEl.value : "",
       });
+      return false;
     }
 
     return undefined;

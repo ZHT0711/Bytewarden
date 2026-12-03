@@ -66,6 +66,7 @@ struct DirectXResources {
 
     // Allocate full-window path textures only while a scene needs paths.
     path_resources: Option<PathResources>,
+    swap_chain_trimmed: bool,
 
     // Cached window size and viewport
     width: u32,
@@ -321,11 +322,46 @@ impl DirectXRenderer {
         Ok(())
     }
 
+    pub(crate) fn trim_for_background(&mut self, shrink_swap_chain: bool) {
+        unsafe {
+            self.devices.device_context.OMSetRenderTargets(None, None);
+            self.devices
+                .device_context
+                .PSSetShaderResources(0, Some(&[None]));
+            self.devices
+                .device_context
+                .VSSetShaderResources(0, Some(&[None]));
+        }
+        self.resources.release_targets();
+        if shrink_swap_chain
+            && !self.resources.swap_chain_trimmed
+            && let Some(swap_chain) = self.resources.swap_chain.as_ref()
+            && unsafe {
+                swap_chain.ResizeBuffers(
+                    BUFFER_COUNT as u32,
+                    1,
+                    1,
+                    RENDER_TARGET_FORMAT,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                )
+            }
+            .is_ok()
+        {
+            self.resources.swap_chain_trimmed = true;
+        }
+        unsafe {
+            self.devices.device_context.Flush();
+            if let Ok(dxgi_device3) = self.devices.device.cast::<IDXGIDevice3>() {
+                dxgi_device3.Trim();
+            }
+        }
+    }
+
     pub(crate) fn draw(&mut self, scene: &Scene) -> Result<()> {
         if self.resources.swap_chain.is_none() {
             return Ok(());
         }
-        if self.resources.render_target.is_none() {
+        if self.resources.render_target.is_none() || self.resources.swap_chain_trimmed {
             self.resize_buffers(self.resources.width, self.resources.height)?;
         }
         if scene.paths.is_empty() && self.resources.path_resources.take().is_some() {
@@ -373,6 +409,7 @@ impl DirectXRenderer {
         if self.resources.width == width
             && self.resources.height == height
             && self.resources.render_target.is_some()
+            && !self.resources.swap_chain_trimmed
         {
             return Ok(());
         }
@@ -415,6 +452,7 @@ impl DirectXRenderer {
                 )
                 .context("Failed to resize swap chain")?;
         }
+        self.resources.swap_chain_trimmed = false;
 
         self.resources
             .recreate_resources(&self.devices, width, height)?;
@@ -761,6 +799,7 @@ impl DirectXResources {
             render_target: Some(render_target),
             render_target_view,
             path_resources: None,
+            swap_chain_trimmed: false,
             viewport,
             width,
             height,
@@ -1281,7 +1320,7 @@ fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
     desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
     desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
     desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
     unsafe {
         let mut state = None;
@@ -1321,7 +1360,7 @@ fn create_blend_state_for_path_sprite(device: &ID3D11Device) -> Result<ID3D11Ble
     desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
     desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
     desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
     desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
     unsafe {
         let mut state = None;

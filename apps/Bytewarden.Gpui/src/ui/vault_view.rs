@@ -186,8 +186,10 @@ impl VaultPreview {
                                 )),
                             )
                             .when(
-                                (self.selection_ready()
-                                    || (self.selection.active && self.client.ready()))
+                                (self.selection_chrome_visible(now)
+                                    || (self.selection.active
+                                        && (self.client.ready()
+                                            || self.is_quiet_detail_load(now))))
                                     && self.selection.pending.is_none(),
                                 |el| {
                                     el.child(
@@ -211,52 +213,62 @@ impl VaultPreview {
                                     )
                                 },
                             )
-                            .when(self.write_available() && !self.selection.active, |el| {
-                                el.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .child(
-                                            btn("new-item", BtnVariant::Primary)
-                                                .h(px(28.))
-                                                .px(px(10.))
-                                                .rounded_r_none()
-                                                .text_size(px(font::CAPTION))
-                                                .child(glyph_icon(glyph::ADD, 12.))
-                                                .child("新增")
-                                                .tooltip(|_, cx| {
-                                                    make_tooltip("新增条目", Some("Ctrl+N"), cx)
-                                                })
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.ui.close_popovers(this.animate);
-                                                    this.new_item(window, cx)
-                                                })),
-                                        )
-                                        .child(
-                                            btn("new-item-menu", BtnVariant::Primary)
-                                                .h(px(28.))
-                                                .w(px(22.))
-                                                .px_0()
-                                                .rounded_l_none()
-                                                .border_l_1()
-                                                .border_color(gpui::hsla(0., 0., 1., 0.22))
-                                                .child(glyph_icon(glyph::CHEVRON_DOWN, 9.))
-                                                .tooltip(|_, cx| {
-                                                    make_tooltip("按类型新建条目", None, cx)
-                                                })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    let now = Instant::now();
-                                                    this.ui.new_menu_open = !this.ui.new_menu_open;
-                                                    this.ui.new_menu_spring.retarget(
-                                                        if this.ui.new_menu_open { 1. } else { 0. },
-                                                        now,
-                                                        this.animate,
-                                                    );
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                )
-                            }),
+                            .when(
+                                self.write_chrome_visible(now) && !self.selection.active,
+                                |el| {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                btn("new-item", BtnVariant::Primary)
+                                                    .h(px(28.))
+                                                    .px(px(10.))
+                                                    .rounded_r_none()
+                                                    .text_size(px(font::CAPTION))
+                                                    .child(glyph_icon(glyph::ADD, 12.))
+                                                    .child("新增")
+                                                    .tooltip(|_, cx| {
+                                                        make_tooltip("新增条目", Some("Ctrl+N"), cx)
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.ui.close_popovers(this.animate);
+                                                            this.new_item(window, cx)
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                btn("new-item-menu", BtnVariant::Primary)
+                                                    .h(px(28.))
+                                                    .w(px(22.))
+                                                    .px_0()
+                                                    .rounded_l_none()
+                                                    .border_l_1()
+                                                    .border_color(gpui::hsla(0., 0., 1., 0.22))
+                                                    .child(glyph_icon(glyph::CHEVRON_DOWN, 9.))
+                                                    .tooltip(|_, cx| {
+                                                        make_tooltip("按类型新建条目", None, cx)
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let now = Instant::now();
+                                                        this.ui.new_menu_open =
+                                                            !this.ui.new_menu_open;
+                                                        this.ui.new_menu_spring.retarget(
+                                                            if this.ui.new_menu_open {
+                                                                1.
+                                                            } else {
+                                                                0.
+                                                            },
+                                                            now,
+                                                            this.animate,
+                                                        );
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                },
+                            ),
                     ),
             )
             // Type Filter Chips row (when in All / Kind / Folder views and not batch selecting).
@@ -312,8 +324,8 @@ impl VaultPreview {
                 el.child(self.render_selection_folders(now, cx))
             });
 
-        let list_opacity = clamp_opacity(0.45 + 0.55 * list_progress);
-        let list_y = 8. * (1. - list_progress);
+        let list_opacity = clamp_opacity(0.80 + 0.20 * list_progress);
+        let list_y = 5. * (1. - list_progress);
 
         let list_body = if count == 0 {
             let (icon_code, empty_title, empty_desc) = if !self.query.trim().is_empty() {
@@ -576,31 +588,41 @@ impl VaultPreview {
                 .copy_pulse
                 .sample_staggered(now, Duration::ZERO, self.animate);
 
-        let can_quick_copy =
-            !self.selection.active && !restricted && !item.deleted && item.item_type == 1;
+        let can_quick_copy = !self.selection.active
+            && !restricted
+            && !item.deleted
+            && matches!(item.item_type, 1..=5);
         let is_hovered = self.ui.hovered_vault_row == Some(index);
-        let (user_copied, pass_copied, totp_copied) =
+        let (primary_copied, secondary_copied, totp_copied) =
             if can_quick_copy && self.ui.has_active_copied_tag(now) {
                 (
                     self.ui
-                        .is_recently_copied(&format!("row-user-{}", item.id), now),
+                        .is_recently_copied(&format!("row-pri-{}", item.id), now)
+                        || self
+                            .ui
+                            .is_recently_copied(&format!("row-user-{}", item.id), now),
                     self.ui
-                        .is_recently_copied(&format!("row-pass-{}", item.id), now),
+                        .is_recently_copied(&format!("row-sec-{}", item.id), now)
+                        || self
+                            .ui
+                            .is_recently_copied(&format!("row-pass-{}", item.id), now),
                     self.ui
                         .is_recently_copied(&format!("row-totp-{}", item.id), now),
                 )
             } else {
                 (false, false, false)
             };
-        let any_copied = user_copied || pass_copied || totp_copied;
+        let any_copied = primary_copied || secondary_copied || totp_copied;
         let mount_quick_copy = can_quick_copy && (is_hovered || any_copied);
         let show_totp_quick_copy = mount_quick_copy
+            && item.item_type == 1
             && self.selected_item_id.as_deref() == Some(item.id.as_str())
             && self
                 .client
                 .detail
                 .as_ref()
                 .is_some_and(|detail| detail.totp.is_some());
+        let has_launch_host = item.item_type == 1 && item.website_host.is_some();
         let quick_bg = if is_selected {
             hex(pal.card)
         } else {
@@ -766,9 +788,47 @@ impl VaultPreview {
             // Mount quick-copy pill cluster ONLY on the hovered (or recently-copied) row so
             // scrolling 10,000 items pays zero hidden button/closure/string overhead per row.
             .when(mount_quick_copy, |row| {
-                let username_id = item.id.clone();
-                let password_id = item.id.clone();
+                let pri_id = item.id.clone();
+                let sec_id = item.id.clone();
                 let totp_id = item.id.clone();
+                let launch_id = item.id.clone();
+                let (pri_action, pri_icon, pri_tip, sec_opt): (
+                    QuickCopyAction,
+                    &'static str,
+                    &'static str,
+                    Option<(QuickCopyAction, &'static str, &'static str)>,
+                ) = match item.item_type {
+                    2 => (
+                        QuickCopyAction::NoteBody,
+                        glyph::COPY,
+                        "复制安全备注内容",
+                        None,
+                    ),
+                    3 => (
+                        QuickCopyAction::CardNumber,
+                        "\u{e8c7}",
+                        "复制银行卡号",
+                        Some((QuickCopyAction::CardCode, glyph::SHIELD, "复制安全码 (CVV)")),
+                    ),
+                    4 => (
+                        QuickCopyAction::IdentityEmail,
+                        glyph::PERSON,
+                        "复制身份邮箱",
+                        None,
+                    ),
+                    5 => (
+                        QuickCopyAction::SshPublicKey,
+                        glyph::COPY,
+                        "复制 SSH 公钥",
+                        Some((QuickCopyAction::SshFingerprint, glyph::KEY, "复制 SSH 指纹")),
+                    ),
+                    _ => (
+                        QuickCopyAction::Username,
+                        glyph::PERSON,
+                        "复制此条目用户名",
+                        Some((QuickCopyAction::Password, glyph::KEY, "复制此条目密码")),
+                    ),
+                };
                 row.child(
                     div()
                         .absolute()
@@ -785,17 +845,17 @@ impl VaultPreview {
                         .gap(px(2.))
                         .child(
                             icon_btn(
-                                ("row-copy-user", index),
-                                if user_copied {
+                                ("row-copy-pri", index),
+                                if primary_copied {
                                     glyph::CHECK
                                 } else {
-                                    glyph::PERSON
+                                    pri_icon
                                 },
-                                "复制此条目用户名",
+                                pri_tip,
                                 None,
                             )
                             .size(px(24.))
-                            .when(user_copied, |b| {
+                            .when(primary_copied, |b| {
                                 b.relative()
                                     .top(px(-copy_pulse * 2.5))
                                     .text_color(hex(pal.success))
@@ -803,42 +863,36 @@ impl VaultPreview {
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.request_quick_copy(
-                                        username_id.clone(),
-                                        QuickCopyAction::Username,
-                                        cx,
-                                    );
+                                    this.request_quick_copy(pri_id.clone(), pri_action, cx);
                                 },
                             )),
                         )
-                        .child(
-                            icon_btn(
-                                ("row-copy-pass", index),
-                                if pass_copied {
-                                    glyph::CHECK
-                                } else {
-                                    glyph::KEY
-                                },
-                                "复制此条目密码",
-                                None,
+                        .when_some(sec_opt, |cluster, (sec_action, sec_icon, sec_tip)| {
+                            cluster.child(
+                                icon_btn(
+                                    ("row-copy-sec", index),
+                                    if secondary_copied {
+                                        glyph::CHECK
+                                    } else {
+                                        sec_icon
+                                    },
+                                    sec_tip,
+                                    None,
+                                )
+                                .size(px(24.))
+                                .when(secondary_copied, |b| {
+                                    b.relative()
+                                        .top(px(-copy_pulse * 2.5))
+                                        .text_color(hex(pal.success))
+                                })
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.request_quick_copy(sec_id.clone(), sec_action, cx);
+                                    },
+                                )),
                             )
-                            .size(px(24.))
-                            .when(pass_copied, |b| {
-                                b.relative()
-                                    .top(px(-copy_pulse * 2.5))
-                                    .text_color(hex(pal.success))
-                            })
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.request_quick_copy(
-                                        password_id.clone(),
-                                        QuickCopyAction::Password,
-                                        cx,
-                                    );
-                                },
-                            )),
-                        )
+                        })
                         .when(show_totp_quick_copy || totp_copied, |cluster| {
                             cluster.child(
                                 icon_btn(
@@ -863,6 +917,27 @@ impl VaultPreview {
                                         this.request_quick_copy(
                                             totp_id.clone(),
                                             QuickCopyAction::Totp,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                        })
+                        .when(has_launch_host, |cluster| {
+                            cluster.child(
+                                icon_btn(
+                                    ("row-launch-uri", index),
+                                    glyph::OPEN_EXTERNAL,
+                                    "在浏览器中打开网站",
+                                    Some("Ctrl+Shift+L"),
+                                )
+                                .size(px(24.))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.request_quick_copy(
+                                            launch_id.clone(),
+                                            QuickCopyAction::LaunchUri,
                                             cx,
                                         );
                                     },
@@ -1134,17 +1209,67 @@ impl VaultPreview {
         }
         match pending.action {
             QuickCopyAction::Username => {
-                self.quick_copy_named_field("用户名", &format!("row-user-{}", pending.item_id), cx)
+                self.quick_copy_named_field("用户名", &format!("row-pri-{}", pending.item_id), cx)
             }
             QuickCopyAction::Password => {
-                self.quick_copy_named_field("密码", &format!("row-pass-{}", pending.item_id), cx)
+                self.quick_copy_named_field("密码", &format!("row-sec-{}", pending.item_id), cx)
             }
             QuickCopyAction::Totp => {
                 self.quick_copy_totp_with_tag(&format!("row-totp-{}", pending.item_id), cx)
             }
+            QuickCopyAction::LaunchUri => {
+                self.launch_detail_primary_uri(cx);
+            }
+            QuickCopyAction::CardNumber => {
+                self.quick_copy_named_field("卡号", &format!("row-pri-{}", pending.item_id), cx)
+            }
+            QuickCopyAction::CardCode => {
+                self.quick_copy_named_field("安全码", &format!("row-sec-{}", pending.item_id), cx)
+            }
+            QuickCopyAction::SshPublicKey => {
+                self.quick_copy_named_field("公钥", &format!("row-pri-{}", pending.item_id), cx)
+            }
+            QuickCopyAction::SshFingerprint => {
+                self.quick_copy_named_field("指纹", &format!("row-sec-{}", pending.item_id), cx)
+            }
+            QuickCopyAction::IdentityEmail => {
+                self.quick_copy_named_field("邮箱", &format!("row-pri-{}", pending.item_id), cx)
+            }
+            QuickCopyAction::NoteBody => {
+                self.quick_copy_named_field("备注", &format!("row-pri-{}", pending.item_id), cx)
+            }
         }
         self.close_detail();
         cx.notify();
+    }
+
+    pub fn quick_launch_selected_uri(&mut self, cx: &mut Context<Self>) {
+        if self.client.detail.is_some() {
+            self.launch_detail_primary_uri(cx);
+            return;
+        }
+        if let Some(id) = self
+            .selected
+            .and_then(|idx| self.client.overview.as_ref()?.items.get(idx))
+            .filter(|it| !it.deleted && !it.restricted && it.item_type == 1)
+            .map(|it| it.id.clone())
+        {
+            self.request_quick_copy(id, QuickCopyAction::LaunchUri, cx);
+        }
+    }
+
+    fn launch_detail_primary_uri(&mut self, cx: &mut Context<Self>) {
+        let uri = self
+            .client
+            .detail
+            .as_ref()
+            .and_then(|detail| detail.fields.iter().find_map(|f| f.launch_uri.clone()));
+        if let Some(url) = uri {
+            cx.open_url(&url);
+        } else {
+            self.client.notice = "该条目没有可在浏览器打开的网址。".into();
+            cx.notify();
+        }
     }
 
     /// Quick-copy helper for shortcuts and item-row actions.
@@ -1288,12 +1413,14 @@ impl VaultPreview {
         let index = menu.item_index;
         let item_id = item.id.clone();
         let is_login = item.item_type == 1;
+        let item_kind = item.item_type;
+        let has_website = is_login && item.website_host.is_some();
         let is_favorite = item.favorite;
         let is_archived = item.archived;
         let is_deleted = item.deleted;
         let is_restricted = item.restricted;
         let can_mutate = self.write_available();
-        let can_quick_copy = !is_restricted && !is_deleted && is_login;
+        let can_quick_copy = !is_restricted && !is_deleted && matches!(item_kind, 1..=5);
         let show_totp = can_quick_copy
             && self.selected_item_id.as_deref() == Some(item.id.as_str())
             && self
@@ -1327,49 +1454,193 @@ impl VaultPreview {
             let uid = item_id.clone();
             let pid = item_id.clone();
             let tid = item_id.clone();
-            card = card
-                .child(
-                    btn("ctx-copy-user", BtnVariant::Subtle)
-                        .w_full()
-                        .justify_start()
-                        .h(px(30.))
-                        .text_size(px(13.))
-                        .child(glyph_icon(glyph::PERSON, 13.))
-                        .child("复制用户名")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.ui.close_popovers(this.animate);
-                            this.request_quick_copy(uid.clone(), QuickCopyAction::Username, cx);
-                        })),
-                )
-                .child(
-                    btn("ctx-copy-pass", BtnVariant::Subtle)
-                        .w_full()
-                        .justify_start()
-                        .h(px(30.))
-                        .text_size(px(13.))
-                        .child(glyph_icon(glyph::KEY, 13.))
-                        .child("复制密码")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.ui.close_popovers(this.animate);
-                            this.request_quick_copy(pid.clone(), QuickCopyAction::Password, cx);
-                        })),
-                )
-                .when(show_totp, |el| {
-                    el.child(
-                        btn("ctx-copy-totp", BtnVariant::Subtle)
+            let lid = item_id.clone();
+            match item_kind {
+                2 => {
+                    card = card.child(
+                        btn("ctx-copy-note", BtnVariant::Subtle)
                             .w_full()
                             .justify_start()
                             .h(px(30.))
                             .text_size(px(13.))
-                            .child(glyph_icon(glyph::CLOCK, 13.))
-                            .child("复制验证码")
+                            .child(glyph_icon(glyph::COPY, 13.))
+                            .child("复制安全备注")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.ui.close_popovers(this.animate);
-                                this.request_quick_copy(tid.clone(), QuickCopyAction::Totp, cx);
+                                this.request_quick_copy(uid.clone(), QuickCopyAction::NoteBody, cx);
                             })),
-                    )
-                })
-                .child(div().h(px(1.)).my(px(2.)).bg(hex(pal.border_subtle)));
+                    );
+                }
+                3 => {
+                    card = card
+                        .child(
+                            btn("ctx-copy-card-num", BtnVariant::Subtle)
+                                .w_full()
+                                .justify_start()
+                                .h(px(30.))
+                                .text_size(px(13.))
+                                .child(glyph_icon("\u{e8c7}", 13.))
+                                .child("复制银行卡号")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.ui.close_popovers(this.animate);
+                                    this.request_quick_copy(
+                                        uid.clone(),
+                                        QuickCopyAction::CardNumber,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            btn("ctx-copy-card-cvv", BtnVariant::Subtle)
+                                .w_full()
+                                .justify_start()
+                                .h(px(30.))
+                                .text_size(px(13.))
+                                .child(glyph_icon(glyph::SHIELD, 13.))
+                                .child("复制安全码 (CVV)")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.ui.close_popovers(this.animate);
+                                    this.request_quick_copy(
+                                        pid.clone(),
+                                        QuickCopyAction::CardCode,
+                                        cx,
+                                    );
+                                })),
+                        );
+                }
+                4 => {
+                    card = card.child(
+                        btn("ctx-copy-id-email", BtnVariant::Subtle)
+                            .w_full()
+                            .justify_start()
+                            .h(px(30.))
+                            .text_size(px(13.))
+                            .child(glyph_icon(glyph::PERSON, 13.))
+                            .child("复制身份邮箱")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.ui.close_popovers(this.animate);
+                                this.request_quick_copy(
+                                    uid.clone(),
+                                    QuickCopyAction::IdentityEmail,
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+                5 => {
+                    card = card
+                        .child(
+                            btn("ctx-copy-ssh-pub", BtnVariant::Subtle)
+                                .w_full()
+                                .justify_start()
+                                .h(px(30.))
+                                .text_size(px(13.))
+                                .child(glyph_icon(glyph::COPY, 13.))
+                                .child("复制 SSH 公钥")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.ui.close_popovers(this.animate);
+                                    this.request_quick_copy(
+                                        uid.clone(),
+                                        QuickCopyAction::SshPublicKey,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            btn("ctx-copy-ssh-fp", BtnVariant::Subtle)
+                                .w_full()
+                                .justify_start()
+                                .h(px(30.))
+                                .text_size(px(13.))
+                                .child(glyph_icon(glyph::KEY, 13.))
+                                .child("复制 SSH 指纹")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.ui.close_popovers(this.animate);
+                                    this.request_quick_copy(
+                                        pid.clone(),
+                                        QuickCopyAction::SshFingerprint,
+                                        cx,
+                                    );
+                                })),
+                        );
+                }
+                _ => {
+                    card = card
+                        .child(
+                            btn("ctx-copy-user", BtnVariant::Subtle)
+                                .w_full()
+                                .justify_start()
+                                .h(px(30.))
+                                .text_size(px(13.))
+                                .child(glyph_icon(glyph::PERSON, 13.))
+                                .child("复制用户名")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.ui.close_popovers(this.animate);
+                                    this.request_quick_copy(
+                                        uid.clone(),
+                                        QuickCopyAction::Username,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            btn("ctx-copy-pass", BtnVariant::Subtle)
+                                .w_full()
+                                .justify_start()
+                                .h(px(30.))
+                                .text_size(px(13.))
+                                .child(glyph_icon(glyph::KEY, 13.))
+                                .child("复制密码")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.ui.close_popovers(this.animate);
+                                    this.request_quick_copy(
+                                        pid.clone(),
+                                        QuickCopyAction::Password,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .when(show_totp, |el| {
+                            el.child(
+                                btn("ctx-copy-totp", BtnVariant::Subtle)
+                                    .w_full()
+                                    .justify_start()
+                                    .h(px(30.))
+                                    .text_size(px(13.))
+                                    .child(glyph_icon(glyph::CLOCK, 13.))
+                                    .child("复制验证码")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.ui.close_popovers(this.animate);
+                                        this.request_quick_copy(
+                                            tid.clone(),
+                                            QuickCopyAction::Totp,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
+                        .when(has_website, |el| {
+                            el.child(
+                                btn("ctx-launch-uri", BtnVariant::Subtle)
+                                    .w_full()
+                                    .justify_start()
+                                    .h(px(30.))
+                                    .text_size(px(13.))
+                                    .child(glyph_icon(glyph::OPEN_EXTERNAL, 13.))
+                                    .child("在浏览器中打开")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.ui.close_popovers(this.animate);
+                                        this.request_quick_copy(
+                                            lid.clone(),
+                                            QuickCopyAction::LaunchUri,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        });
+                }
+            }
+            card = card.child(div().h(px(1.)).my(px(2.)).bg(hex(pal.border_subtle)));
         }
 
         if self.selected != Some(index) {

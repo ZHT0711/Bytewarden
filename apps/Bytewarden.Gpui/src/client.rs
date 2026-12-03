@@ -208,7 +208,13 @@ impl Client {
         });
     }
 
-    pub fn new(cx: &mut Context<VaultPreview>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<VaultPreview>) -> Self {
+        let server = cx.new(|cx| Input::new("https://vault.example.com", false, cx));
+        let server_focus = server.read(cx).focus_handle().clone();
+        cx.on_blur(&server_focus, window, |this, _, cx| {
+            this.client.normalize_server_input(cx);
+        })
+        .detach();
         Self {
             accounts: Vec::new(),
             overview: None,
@@ -242,7 +248,7 @@ impl Client {
             device: None,
             search: cx.new(|cx| Input::new("搜索保险库", false, cx)),
             email: cx.new(|cx| Input::new("电子邮箱", false, cx)),
-            server: cx.new(|cx| Input::new("https://vault.example.com", false, cx)),
+            server,
             password: cx.new(|cx| Input::new("主密码", true, cx)),
             pin: cx.new(|cx| Input::new("输入 PIN 码（至少 4 位）", true, cx)),
             pin_require_mp_on_restart: false,
@@ -300,6 +306,20 @@ impl Client {
         self.initialized && self.busy.is_none()
     }
 
+    pub(crate) fn server_input_focused(&self, window: &Window, cx: &Context<VaultPreview>) -> bool {
+        self.server.read(cx).is_focused(window)
+    }
+
+    pub(crate) fn normalize_server_input(&self, cx: &mut Context<VaultPreview>) {
+        if self.region == Region::Custom
+            && self.reconnect_account.is_none()
+            && let Some(url) = desktop::normalize_self_hosted_url(self.server.read(cx).value())
+            && url != self.server.read(cx).value()
+        {
+            self.server.update(cx, |field, cx| field.set(&url, cx));
+        }
+    }
+
     fn freeze_auth_inputs(&self, read_only: bool, cx: &mut Context<VaultPreview>) {
         for field in [
             &self.email,
@@ -353,13 +373,35 @@ fn snapshot() -> Result<Snapshot, Error> {
 }
 
 pub(crate) fn profile_directory() -> io::Result<PathBuf> {
+    if let Some(custom) = std::env::var_os("BYTEWARDEN_PROFILE_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return Ok(custom);
+    }
     #[cfg(windows)]
-    let home = std::env::var_os("LOCALAPPDATA");
+    {
+        let home = std::env::var_os("LOCALAPPDATA")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing profile directory"))?;
+        Ok(PathBuf::from(home).join("Bytewarden.GPUI"))
+    }
     #[cfg(not(windows))]
-    let home = std::env::var_os("HOME");
-    let home =
-        home.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing profile directory"))?;
-    Ok(PathBuf::from(home).join("Bytewarden.GPUI"))
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            return Ok(xdg.join("bytewarden"));
+        }
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing profile directory"))?;
+        let legacy = home.join("Bytewarden.GPUI");
+        if legacy.is_dir() {
+            return Ok(legacy);
+        }
+        Ok(home.join(".local").join("share").join("bytewarden"))
+    }
 }
 
 fn device_id(root: &Path) -> io::Result<Uuid> {
@@ -468,6 +510,8 @@ impl VaultPreview {
                 finish(this, result, cx);
                 if std::mem::take(&mut this.lock_queued) {
                     this.request_lock(cx);
+                } else if this.page == crate::Page::Health {
+                    this.ensure_health_scan(cx);
                 }
                 this.update_vault_timeouts(cx);
                 cx.notify();
@@ -610,12 +654,25 @@ impl VaultPreview {
         self.confirm_attachment = None;
         self.pending_quick_copy = None;
         self.ui.detail_loading_since = None;
+        self.ui.clear_detail_breach();
         self.client.redact_detail();
         self.detail_motion = None;
     }
 
     pub fn clear_account_view(&mut self, cx: &mut Context<Self>) {
         self.favicon_cache.clear();
+        let retired = self.favicon_cache.take_retired();
+        if !retired.is_empty() {
+            let handle = self.window_handle;
+            cx.defer(move |app| {
+                let _ = handle.update(app, |_, window, _| {
+                    for image in retired {
+                        let _ = window.drop_image(image);
+                    }
+                });
+            });
+        }
+        self.ui.account_fingerprint = None;
         self.close_detail();
         self.clear_clipboard(cx);
         self.flush_generator_preferences(cx);
@@ -838,6 +895,7 @@ impl VaultPreview {
         let Some(device) = self.client.device else {
             return;
         };
+        self.client.normalize_server_input(cx);
         let (email, url, region) = match self.client.reconnect() {
             Some(account) => (
                 account.email.clone(),
@@ -855,7 +913,12 @@ impl VaultPreview {
             || self.client.password.read(cx).value().is_empty()
             || !region.server(&url).is_valid()
         {
-            self.client.notice = "请检查电子邮箱、主密码和服务器地址。".into();
+            self.client.notice =
+                if self.client.region == Region::Custom && !region.server(&url).is_valid() {
+                    "请输入有效的服务器根地址（例如 vault.example.com），需使用 HTTPS。".into()
+                } else {
+                    "请检查电子邮箱、主密码和服务器地址。".into()
+                };
             cx.notify();
             return;
         }
@@ -1513,7 +1576,10 @@ impl VaultPreview {
         }
         let Some(index) = self.client.overview.as_ref().and_then(|overview| {
             overview.items.iter().position(|item| {
-                item.id == item_id && !item.deleted && !item.restricted && item.item_type == 1
+                item.id == item_id
+                    && !item.deleted
+                    && !item.restricted
+                    && matches!(item.item_type, 1..=5)
             })
         }) else {
             return;
@@ -1584,6 +1650,66 @@ impl VaultPreview {
                 }
             },
         );
+    }
+
+    pub(crate) fn check_detail_password_breach(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.ui.detail_breach,
+            crate::ui::state::BreachCheckState::Checking
+        ) || self.closing
+            || self.lock_queued
+        {
+            return;
+        }
+        let Some(expected_id) = self.selected_item_id.clone() else {
+            return;
+        };
+        let Some(detail) = self
+            .client
+            .detail
+            .as_ref()
+            .filter(|d| !d.restricted && !d.password_hidden)
+        else {
+            return;
+        };
+        let Some(pw) = detail
+            .fields
+            .iter()
+            .find(|f| f.label == "密码" && !f.value.is_empty())
+            .map(|f| Zeroizing::new(f.value.clone()))
+        else {
+            return;
+        };
+        self.ui.clear_detail_breach();
+        let req = Request::begin();
+        self.ui.detail_breach_req = Some(req);
+        self.ui.detail_breach = crate::ui::state::BreachCheckState::Checking;
+        cx.notify();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |weak, app| {
+            let outcome = bg
+                .spawn(async move { req.check_password_exposed(&pw) })
+                .await;
+            let _ = weak.update(app, |this, cx| {
+                if this.selected_item_id.as_deref() != Some(expected_id.as_str())
+                    || this.client.detail.is_none()
+                    || this.lock_queued
+                {
+                    return;
+                }
+                this.ui.detail_breach_req = None;
+                this.ui.detail_breach = match outcome {
+                    Ok(0) => crate::ui::state::BreachCheckState::Safe,
+                    Ok(count) => crate::ui::state::BreachCheckState::Exposed(count),
+                    Err(e) if e.code() == "cancelled" => crate::ui::state::BreachCheckState::Idle,
+                    Err(_) => crate::ui::state::BreachCheckState::Error(
+                        "泄露核验请求失败，请检查网络连接后重试".into(),
+                    ),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn begin_action(&mut self, action: ItemAction, cx: &mut Context<Self>) {

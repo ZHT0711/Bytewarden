@@ -90,6 +90,39 @@ async fn loopback_identity_and_api_return_redirects_without_following_them() {
     assert!(other.received_requests().await.unwrap().is_empty());
 }
 
+// Debug permits a plain HTTP mock without the loopback opt-in. This exercises
+// the normal Identity transport; the opt-in transport already forbids redirects.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn identity_transport_never_replays_credentials_through_redirects() {
+    let service = MockServer::start().await;
+    let other = MockServer::start().await;
+    let client = loopback_client(&service.uri(), false);
+    let config = client.internal.get_api_configurations();
+    for status in [301, 302, 303, 307, 308] {
+        let endpoint = format!("/redirect-{status}");
+        Mock::given(method("POST"))
+            .and(path(endpoint.as_str()))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("Location", format!("{}/capture", other.uri())),
+            )
+            .expect(1)
+            .mount(&service)
+            .await;
+        let response = config
+            .identity_config
+            .client
+            .post(format!("{}{endpoint}", service.uri()))
+            .body("grant_type=password&password=synthetic-secret&twoFactorToken=123456")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status);
+    }
+    assert!(other.received_requests().await.unwrap().is_empty());
+}
+
 #[test]
 fn loopback_transports_bypass_configured_proxies() {
     // Isolate proxy variables in a child process; parallel tests keep their own environment.

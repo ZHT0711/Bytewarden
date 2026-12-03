@@ -292,7 +292,9 @@ fn accepted(value: &str, multiline: bool) -> bool {
 impl Input {
     pub fn new(placeholder: &'static str, masked: bool, cx: &mut Context<Self>) -> Self {
         Self {
-            focus: cx.focus_handle(),
+            // With an externally tracked handle GPUI reads tab eligibility from
+            // the handle itself; Div::tab_index only configures generated handles.
+            focus: cx.focus_handle().tab_stop(true),
             placeholder,
             value: Zeroizing::default(),
             anchor: 0,
@@ -336,6 +338,12 @@ impl Input {
     }
     pub fn committed(&self) -> bool {
         self.marked.is_none()
+    }
+    pub(crate) fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
+    }
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
     }
     pub fn focus(&self, window: &mut Window) {
         self.focus.focus(window);

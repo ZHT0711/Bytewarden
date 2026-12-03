@@ -29,7 +29,8 @@ impl VaultPreview {
         let session = self.client.state();
         let active_account = self.client.active();
         let is_maximized = window.is_maximized();
-        let is_busy = self.client.busy.is_some();
+        let quiet_detail = self.is_quiet_detail_load(now);
+        let is_busy = self.client.busy.is_some() && !quiet_detail;
         let is_read_only = self
             .client
             .overview
@@ -232,23 +233,24 @@ impl VaultPreview {
             .when(self.client.form.is_none(), |el| el.child(search_pill));
 
         // Right action cluster + native Windows 11 caption buttons.
-        let sync_tooltip: gpui::SharedString = if let Some(busy_label) = self.client.busy {
-            format!("{busy_label}…").into()
-        } else if self.client.reconnect_available() {
-            "重新连接账户并同步".into()
-        } else if is_read_only {
-            "离线只读 · 点击重新同步".into()
-        } else if let Some(last) = self
-            .client
-            .overview
-            .as_ref()
-            .map(|o| o.last_sync.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            format!("同步保险库 · 上次同步 {last}").into()
-        } else {
-            "同步保险库".into()
-        };
+        let sync_tooltip: gpui::SharedString =
+            if let Some(busy_label) = self.client.busy.filter(|_| !quiet_detail) {
+                format!("{busy_label}…").into()
+            } else if self.client.reconnect_available() {
+                "重新连接账户并同步".into()
+            } else if is_read_only {
+                "离线只读 · 点击重新同步".into()
+            } else if let Some(last) = self
+                .client
+                .overview
+                .as_ref()
+                .map(|o| o.last_sync.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                format!("同步保险库 · 上次同步 {last}").into()
+            } else {
+                "同步保险库".into()
+            };
 
         let status_dot_color = if is_read_only {
             Some(pal.warning)
@@ -286,7 +288,9 @@ impl VaultPreview {
                         )
                     }),
             );
-        } else if (self.client.sync_available() || self.client.reconnect_available())
+        } else if (self.client.sync_available()
+            || self.client.reconnect_available()
+            || (quiet_detail && session == Session::Unlocked))
             && self.client.form.is_none()
             && self.selection.pending.is_none()
         {

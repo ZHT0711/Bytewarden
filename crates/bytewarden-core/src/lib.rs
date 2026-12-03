@@ -1,7 +1,7 @@
 mod auth_request;
 mod crypto;
 mod ffi;
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 mod local_cache;
 mod model;
 #[cfg(windows)]

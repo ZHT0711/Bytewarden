@@ -5,15 +5,17 @@ edition = "2024"
 license = "GPL-3.0-only"
 
 [dependencies]
-gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
+gpui = { version = "=0.2.2", default-features = false, features = ["wayland", "x11", "windows-manifest"] }
 futures = "=0.3.34"
 image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
-rqrr = "0.9"
+rqrr = "=0.11.0"
 bytewarden-core = { path = "../../crates/bytewarden-core" }
 zeroize = "1"
 uuid = { version = "1", features = ["v4"] }
 unicode-segmentation = "1"
 raw-window-handle = "0.6"
+# Reuse the PSL already linked by the Bitwarden FIDO stack; no second table.
+public-suffix = { git = "https://github.com/bitwarden/passkey-rs", rev = "043279e92e2eb5f509bf87eb7fa50987fd377e32" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -23,6 +25,11 @@ serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Registry", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+sha2 = "0.11"
+x11-clipboard = "0.9.3"
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_Security", "Win32_System_StationsAndDesktops", "Win32_System_Threading"] }

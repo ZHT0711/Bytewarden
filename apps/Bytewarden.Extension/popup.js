@@ -1,9 +1,44 @@
+const browser = globalThis.browser ?? globalThis.chrome;
 const $ = (id) => document.getElementById(id);
+
+function sendRuntime(payload) {
+  return Promise.resolve(browser.runtime.sendMessage(payload));
+}
+
+async function copySecret(text) {
+  if (!text) return false;
+  const nativeRes = await sendRuntime({
+    type: "bw:native",
+    command: "copy_clipboard",
+    payload: { text },
+    timeoutMs: 2500,
+  }).catch(() => null);
+  return !!(nativeRes && nativeRes.ok);
+}
 
 let activeTab = null;
 let currentState = null;
 let searchDebounce = null;
 let toastTimer = null;
+let kbSelectedIndex = 0;
+
+function syncKeyboardHighlight() {
+  const rows = Array.from(
+    document.querySelectorAll("#list-tab-matches .vault-row, #list-results .vault-row")
+  );
+  if (rows.length === 0) {
+    kbSelectedIndex = 0;
+    return;
+  }
+  kbSelectedIndex = Math.max(0, Math.min(kbSelectedIndex, rows.length - 1));
+  rows.forEach((row, idx) => {
+    const active = idx === kbSelectedIndex;
+    row.classList.toggle("kb-active", active);
+    if (active) {
+      row.scrollIntoView({ block: "nearest" });
+    }
+  });
+}
 
 function showToast(text) {
   const el = $("toast");
@@ -14,7 +49,7 @@ function showToast(text) {
 }
 
 async function nativeCall(command, payload = {}) {
-  return browser.runtime.sendMessage({
+  return sendRuntime({
     type: "bw:native",
     command,
     payload,
@@ -37,7 +72,7 @@ function renderState(state, rawError = null) {
   if (!state || !state.desktopRunning || state.session === "offline") {
     sub.textContent = "桌面端未连接";
     if (rawError && rawError.includes("未检测到")) {
-      $("offline-title").textContent = "尚未注册 Firefox 原生通信";
+      $("offline-title").textContent = "尚未注册浏览器原生通信";
       $("offline-desc").textContent = rawError;
     } else {
       $("offline-title").textContent = "桌面端尚未运行";
@@ -52,7 +87,7 @@ function renderState(state, rawError = null) {
     sub.textContent = "桌面端已关闭浏览器联动";
     $("offline-title").textContent = "浏览器联动已关闭";
     $("offline-desc").textContent =
-      "请在 Bytewarden 桌面端「设置 → 安全与超时 → Firefox 浏览器扩展联动」中开启开关。";
+      "请在 Bytewarden 桌面端「设置 → 安全与超时 → 浏览器扩展联动」中开启开关。";
     viewOffline.classList.remove("hidden");
     return;
   }
@@ -63,7 +98,7 @@ function renderState(state, rawError = null) {
     $("locked-desc").textContent =
       state.session === "signedOut"
         ? "请先在 Bytewarden 桌面端登录账户。"
-        : `账户 ${state.accountEmail || ""} 已锁定，支持 PIN 码或 Windows Hello 直接解锁。`;
+        : `账户 ${state.accountEmail || ""} 已锁定，支持 PIN 码或系统生物识别直接解锁。`;
     const showPin = state.session === "locked" && Boolean(state.pinEnabled);
     $("pin-unlock-box").classList.toggle("hidden", !showPin);
     $("btn-hello-unlock").classList.toggle("hidden", !state.helloEnabled);
@@ -78,6 +113,7 @@ function renderState(state, rawError = null) {
   unlockedActions.classList.remove("hidden");
   viewUnlocked.classList.remove("hidden");
   refreshVaultList();
+  setTimeout(() => $("search-input").focus(), 30);
 }
 
 function createVaultRow(item) {
@@ -132,8 +168,8 @@ function createVaultRow(item) {
       action: "copy_username",
     });
     if (res && res.ok && res.data && res.data.username) {
-      await navigator.clipboard.writeText(res.data.username);
-      showToast("已复制用户名");
+      const copied = await copySecret(res.data.username);
+      showToast(copied ? "已复制用户名" : "安全复制失败，请检查桌面端连接");
     } else {
       showToast("该条目没有用户名");
     }
@@ -150,8 +186,8 @@ function createVaultRow(item) {
       action: "copy_password",
     });
     if (res && res.ok && res.data && res.data.password) {
-      await navigator.clipboard.writeText(res.data.password);
-      showToast("已复制密码");
+      const copied = await copySecret(res.data.password);
+      showToast(copied ? "已复制密码" : "安全复制失败，请检查桌面端连接");
     } else {
       showToast((res && res.message) || "无可用密码");
     }
@@ -168,8 +204,8 @@ function createVaultRow(item) {
       action: "copy_totp",
     });
     if (res && res.ok && res.data && res.data.totp) {
-      await navigator.clipboard.writeText(res.data.totp);
-      showToast(`已复制验证码 (${res.data.totp})`);
+      const copied = await copySecret(res.data.totp);
+      showToast(copied ? "已复制验证码" : "安全复制失败，请检查桌面端连接");
     } else {
       showToast((res && res.message) || "该条目未配置 TOTP 验证码");
     }
@@ -230,8 +266,8 @@ function createProfileRow(item, kind) {
         tabUrl: (activeTab && activeTab.url) || "",
       });
       if (res && res.ok && res.data && res.data.fields && res.data.fields.number) {
-        await navigator.clipboard.writeText(res.data.fields.number);
-        showToast("已复制银行卡号");
+        const copied = await copySecret(res.data.fields.number);
+        showToast(copied ? "已复制银行卡号" : "安全复制失败，请检查桌面端连接");
       } else {
         showToast("无法读取卡号");
       }
@@ -280,6 +316,8 @@ async function refreshVaultList() {
 
   const empty = tabMatches.length === 0 && results.length === 0;
   $("vault-empty").classList.toggle("hidden", !empty);
+  kbSelectedIndex = 0;
+  syncKeyboardHighlight();
 }
 
 async function refreshProfilesList() {
@@ -361,6 +399,26 @@ document.addEventListener("DOMContentLoaded", async () => {
     clearTimeout(searchDebounce);
     searchDebounce = setTimeout(refreshVaultList, 90);
   });
+  searchInput.addEventListener("keydown", (e) => {
+    const rows = Array.from(
+      document.querySelectorAll("#list-tab-matches .vault-row, #list-results .vault-row")
+    );
+    if (rows.length === 0) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      kbSelectedIndex = (kbSelectedIndex + 1) % rows.length;
+      syncKeyboardHighlight();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      kbSelectedIndex = (kbSelectedIndex - 1 + rows.length) % rows.length;
+      syncKeyboardHighlight();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      const target = rows[kbSelectedIndex];
+      const mainArea = target && target.querySelector(".row-main");
+      if (mainArea) mainArea.click();
+    }
+  });
   clearBtn.addEventListener("mousedown", (e) => {
     e.preventDefault();
     searchInput.value = "";
@@ -402,9 +460,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   $("btn-hello-unlock").addEventListener("click", async () => {
-    $("btn-hello-unlock").textContent = "请在 Windows Hello 弹窗验证…";
+    $("btn-hello-unlock").textContent = "请在系统生物识别弹窗验证…";
     const res = await nativeCall("unlock_hello");
-    $("btn-hello-unlock").textContent = "Windows Hello 解锁";
+    $("btn-hello-unlock").textContent = "系统生物识别 / Hello 解锁";
     if (res && res.ok && res.data) {
       renderState(res.data);
     } else if (res && res.message) {
@@ -448,18 +506,27 @@ document.addEventListener("DOMContentLoaded", async () => {
   $("btn-gen-copy").addEventListener("click", async () => {
     const text = $("gen-output").textContent;
     if (text) {
-      await navigator.clipboard.writeText(text);
-      showToast("密码已复制");
+      const copied = await copySecret(text);
+      showToast(copied ? "密码已复制" : "安全复制失败，请检查桌面端连接");
     }
   });
   $("btn-gen-fill").addEventListener("click", async () => {
     const text = $("gen-output").textContent;
     if (activeTab && activeTab.id != null && text) {
-      await browser.tabs
-        .sendMessage(activeTab.id, { type: "bw:fill_generated_password", password: text })
-        .catch(() => {});
-      await navigator.clipboard.writeText(text).catch(() => {});
-      showToast("已填入当前输入框并复制");
+      let target;
+      try { target = new URL(activeTab.url); } catch { return; }
+      if (target.protocol !== "https:" && target.protocol !== "http:") return;
+      const filled = await browser.tabs
+        .sendMessage(activeTab.id, {
+          type: "bw:fill_generated_password", password: text, expectedOrigin: target.origin,
+        }, { frameId: 0 })
+        .catch(() => null);
+      if (!filled || !filled.ok) {
+        showToast("目标页面已变更或无法填充");
+        return;
+      }
+      const copied = await copySecret(text);
+      showToast(copied ? "已填入当前输入框并复制" : "已填入，安全复制失败");
     }
   });
 

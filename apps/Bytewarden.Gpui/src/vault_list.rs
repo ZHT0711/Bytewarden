@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 
 use bytewarden_core::desktop::Item;
+use zeroize::Zeroize;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Filter {
@@ -78,40 +79,99 @@ impl Sort {
     }
 }
 
-/// Normalized display metadata and one lazily selected order per vault snapshot.
-/// Query changes only filter indices; item IDs and secret detail never enter search.
+#[derive(Clone, Copy)]
+struct Span {
+    name_start: u32,
+    sub_start: u32,
+    host_start: u32,
+    end: u32,
+}
+
+/// Contiguous-arena normalized display metadata and one lazily selected order per snapshot.
+/// Packs all lowercased `name`, `subtitle`, and `website_host` slices into a single `String`
+/// buffer (2 heap allocations for 10,000 items instead of 30,000), zeroized on drop.
+/// Item IDs and secret detail never enter search.
 #[derive(Default)]
 pub struct Index {
-    keys: Vec<(String, String)>,
+    arena: String,
+    spans: Vec<Span>,
     order: Vec<usize>,
     sort: Option<Sort>,
     palette: Option<(String, Vec<usize>)>,
 }
 
+impl Drop for Index {
+    fn drop(&mut self) {
+        self.arena.zeroize();
+    }
+}
+
 impl Index {
     pub fn new(items: &[Item]) -> Self {
+        let estimated_bytes: usize = items
+            .iter()
+            .map(|it| {
+                it.name.len() + it.subtitle.len() + it.website_host.as_deref().map_or(0, str::len)
+            })
+            .sum();
+        let mut arena = String::with_capacity(estimated_bytes);
+        let mut spans = Vec::with_capacity(items.len());
+
+        for item in items {
+            let name_start = arena.len() as u32;
+            push_lowercase(&mut arena, &item.name);
+            let sub_start = arena.len() as u32;
+            push_lowercase(&mut arena, &item.subtitle);
+            let host_start = arena.len() as u32;
+            if let Some(host) = item.website_host.as_deref() {
+                push_lowercase(&mut arena, host);
+            }
+            let end = arena.len() as u32;
+            spans.push(Span {
+                name_start,
+                sub_start,
+                host_start,
+                end,
+            });
+        }
+
         Self {
-            keys: items
-                .iter()
-                .map(|item| (item.name.to_lowercase(), item.subtitle.to_lowercase()))
-                .collect(),
+            arena,
+            spans,
             order: (0..items.len()).collect(),
             sort: None,
             palette: None,
         }
     }
 
+    #[inline]
+    fn slices(&self, index: usize) -> (&str, &str, &str) {
+        let s = self.spans[index];
+        (
+            &self.arena[s.name_start as usize..s.sub_start as usize],
+            &self.arena[s.sub_start as usize..s.host_start as usize],
+            &self.arena[s.host_start as usize..s.end as usize],
+        )
+    }
+
     pub fn palette_items(&mut self, items: &[Item], query: &str) -> &[usize] {
         if !matches!(&self.palette, Some((previous, _)) if previous == query) {
+            let parsed = parse_query(query);
             let hits = items
                 .iter()
-                .zip(&self.keys)
                 .enumerate()
-                .filter(|(_, (item, (name, subtitle)))| {
-                    !item.deleted && (name.contains(query) || subtitle.contains(query))
+                .filter(|(index, item)| {
+                    if item.deleted {
+                        return false;
+                    }
+                    if parsed.is_empty() {
+                        return true;
+                    }
+                    let (name, subtitle, host) = self.slices(*index);
+                    matches_terms(item, name, subtitle, host, &parsed)
                 })
                 .map(|(index, _)| index)
-                .take(if query.is_empty() { 4 } else { 6 })
+                .take(if query.is_empty() { 4 } else { 8 })
                 .collect();
             self.palette = Some((query.to_owned(), hits));
         }
@@ -127,9 +187,15 @@ impl Index {
         query: &str,
     ) -> Vec<usize> {
         if self.sort != Some(sort) {
+            let arena = &self.arena;
+            let spans = &self.spans;
             self.order.sort_unstable_by(|i, j| {
                 let (a, b) = (&items[*i], &items[*j]);
-                let name = self.keys[*i].0.cmp(&self.keys[*j].0);
+                let si = spans[*i];
+                let sj = spans[*j];
+                let name_a = &arena[si.name_start as usize..si.sub_start as usize];
+                let name_b = &arena[sj.name_start as usize..sj.sub_start as usize];
+                let name = name_a.cmp(name_b);
                 let order = match sort {
                     Sort::NameAsc => name,
                     Sort::NameDesc => name.reverse(),
@@ -140,21 +206,251 @@ impl Index {
             });
             self.sort = Some(sort);
         }
-        let terms = terms(query);
+        let parsed = parse_query(query);
         self.order
             .iter()
             .copied()
             .filter(|index| {
                 let item = &items[*index];
-                category(item, filter)
-                    && folder.is_none_or(|folder| item.folder_id.as_deref().unwrap_or("") == folder)
-                    && terms.iter().all(|word| {
-                        let (name, subtitle) = &self.keys[*index];
-                        name.contains(word) || subtitle.contains(word)
-                    })
+                if !category(item, filter) {
+                    return false;
+                }
+                if !folder.is_none_or(|f| item.folder_id.as_deref().unwrap_or("") == f) {
+                    return false;
+                }
+                if parsed.is_empty() {
+                    return true;
+                }
+                let (name, subtitle, host) = self.slices(*index);
+                matches_terms(item, name, subtitle, host, &parsed)
             })
             .collect()
     }
+}
+
+#[inline]
+fn push_lowercase(out: &mut String, text: &str) {
+    if text.is_ascii() {
+        let start = out.len();
+        out.push_str(text);
+        // SAFETY: `text` is pure ASCII, so lowercasing bytes in place preserves UTF-8 validity.
+        unsafe { out.as_bytes_mut()[start..].make_ascii_lowercase() };
+    } else {
+        for ch in text.chars() {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+        }
+    }
+}
+
+enum TermKind {
+    Any(String),
+    Name(String),
+    Subtitle(String),
+    Host(String),
+    Kind(u8),
+    Favorite,
+    Reprompt,
+    Organization,
+    Personal,
+    Archived,
+}
+
+struct QueryTerm {
+    negated: bool,
+    kind: TermKind,
+}
+
+fn matches_terms(item: &Item, name: &str, subtitle: &str, host: &str, terms: &[QueryTerm]) -> bool {
+    terms.iter().all(|term| {
+        let hit = match &term.kind {
+            TermKind::Any(w) => name.contains(w.as_str()) || subtitle.contains(w.as_str()),
+            TermKind::Name(w) => name.contains(w.as_str()),
+            TermKind::Subtitle(w) => subtitle.contains(w.as_str()),
+            TermKind::Host(w) => !host.is_empty() && host.contains(w.as_str()),
+            TermKind::Kind(k) => item.item_type == *k,
+            TermKind::Favorite => item.favorite,
+            TermKind::Reprompt => item.reprompt,
+            TermKind::Organization => item.organization_id.is_some(),
+            TermKind::Personal => item.organization_id.is_none(),
+            TermKind::Archived => item.archived,
+        };
+        if term.negated { !hit } else { hit }
+    })
+}
+
+fn parse_type_token(val: &str) -> Option<u8> {
+    match val {
+        "1" | "login" | "logins" | "登录" => Some(1),
+        "2" | "note" | "notes" | "笔记" | "安全笔记" => Some(2),
+        "3" | "card" | "cards" | "银行卡" => Some(3),
+        "4" | "id" | "identity" | "身份" | "身份信息" => Some(4),
+        "5" | "ssh" | "key" | "密钥" => Some(5),
+        "6" | "bank" | "银行" | "银行账户" => Some(6),
+        "7" | "driver" | "license" | "驾照" | "驾驶执照" => Some(7),
+        "8" | "passport" | "护照" => Some(8),
+        _ => None,
+    }
+}
+
+fn parse_query(query: &str) -> Vec<QueryTerm> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut raw_tokens: Vec<(bool, bool, String)> = Vec::new();
+    let mut quoted = false;
+    let mut token_was_quoted = false;
+    let mut buffer = String::new();
+
+    for ch in query.chars() {
+        if ch == '"' {
+            if quoted {
+                if !buffer.is_empty() {
+                    let mut lower = String::with_capacity(buffer.len());
+                    push_lowercase(&mut lower, &buffer);
+                    buffer.clear();
+                    raw_tokens.push((true, false, lower));
+                }
+                quoted = false;
+                token_was_quoted = false;
+            } else {
+                if !buffer.is_empty() && buffer != "-" {
+                    let mut lower = String::with_capacity(buffer.len());
+                    push_lowercase(&mut lower, &buffer);
+                    buffer.clear();
+                    raw_tokens.push((token_was_quoted, false, lower));
+                }
+                let negated_quote = buffer == "-";
+                buffer.clear();
+                quoted = true;
+                token_was_quoted = true;
+                if negated_quote {
+                    // Track leading `-` before a quoted phrase via a marker.
+                    buffer.push('\0');
+                }
+            }
+        } else if !quoted && ch.is_whitespace() {
+            if !buffer.is_empty() {
+                let mut lower = String::with_capacity(buffer.len());
+                push_lowercase(&mut lower, &buffer);
+                buffer.clear();
+                raw_tokens.push((token_was_quoted, false, lower));
+            }
+            token_was_quoted = false;
+        } else {
+            buffer.push(ch);
+        }
+    }
+    if !buffer.is_empty() {
+        let mut lower = String::with_capacity(buffer.len());
+        push_lowercase(&mut lower, &buffer);
+        raw_tokens.push((token_was_quoted, false, lower));
+    }
+
+    let mut out = Vec::with_capacity(raw_tokens.len());
+    for (was_quoted, _, token) in raw_tokens {
+        if let Some(rest) = token.strip_prefix('\0') {
+            if !rest.is_empty() {
+                out.push(QueryTerm {
+                    negated: true,
+                    kind: TermKind::Any(rest.to_owned()),
+                });
+            }
+            continue;
+        }
+        if was_quoted {
+            out.push(QueryTerm {
+                negated: false,
+                kind: TermKind::Any(token),
+            });
+            continue;
+        }
+        let (negated, body) = match token.strip_prefix('-') {
+            Some(stripped) if !stripped.is_empty() => (true, stripped),
+            _ => (false, token.as_str()),
+        };
+        if let Some((prefix, val)) = body.split_once(':')
+            && !val.is_empty()
+        {
+            match prefix {
+                "host" | "uri" | "site" | "domain" => {
+                    out.push(QueryTerm {
+                        negated,
+                        kind: TermKind::Host(val.to_owned()),
+                    });
+                    continue;
+                }
+                "name" | "title" => {
+                    out.push(QueryTerm {
+                        negated,
+                        kind: TermKind::Name(val.to_owned()),
+                    });
+                    continue;
+                }
+                "user" | "username" | "sub" | "subtitle" => {
+                    out.push(QueryTerm {
+                        negated,
+                        kind: TermKind::Subtitle(val.to_owned()),
+                    });
+                    continue;
+                }
+                "type" | "kind" => {
+                    if let Some(k) = parse_type_token(val) {
+                        out.push(QueryTerm {
+                            negated,
+                            kind: TermKind::Kind(k),
+                        });
+                        continue;
+                    }
+                }
+                "is" | "has" => match val {
+                    "fav" | "favorite" | "starred" => {
+                        out.push(QueryTerm {
+                            negated,
+                            kind: TermKind::Favorite,
+                        });
+                        continue;
+                    }
+                    "reprompt" | "protected" => {
+                        out.push(QueryTerm {
+                            negated,
+                            kind: TermKind::Reprompt,
+                        });
+                        continue;
+                    }
+                    "org" | "shared" | "organization" => {
+                        out.push(QueryTerm {
+                            negated,
+                            kind: TermKind::Organization,
+                        });
+                        continue;
+                    }
+                    "personal" | "mine" => {
+                        out.push(QueryTerm {
+                            negated,
+                            kind: TermKind::Personal,
+                        });
+                        continue;
+                    }
+                    "archived" => {
+                        out.push(QueryTerm {
+                            negated,
+                            kind: TermKind::Archived,
+                        });
+                        continue;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        out.push(QueryTerm {
+            negated,
+            kind: TermKind::Any(body.to_owned()),
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -188,28 +484,6 @@ fn category(item: &Item, filter: Filter) -> bool {
     }
 }
 
-fn terms(query: &str) -> Vec<String> {
-    let mut result = Vec::new();
-    let mut quoted = false;
-    let mut buffer = String::new();
-    for ch in query.chars() {
-        if ch == '"' || (!quoted && ch.is_whitespace()) {
-            if !buffer.is_empty() {
-                result.push(std::mem::take(&mut buffer).to_lowercase());
-            }
-            if ch == '"' {
-                quoted = !quoted;
-            }
-        } else {
-            buffer.push(ch);
-        }
-    }
-    if !buffer.is_empty() {
-        result.push(buffer.to_lowercase());
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,11 +513,18 @@ mod tests {
         items[3].archived = true;
         let mut index = Index::new(&items);
         assert_eq!(index.palette_items(&items, ""), &[0, 1, 3, 4]);
-        assert_eq!(index.palette_items(&items, "équipe"), &[1, 3, 4, 5, 6, 7]);
-        assert_eq!(index.palette_items(&items, "équipe"), &[1, 3, 4, 5, 6, 7]);
-        assert_eq!(index.palette_items(&items, "user"), &[1, 3, 4, 5, 6, 7]);
+        assert_eq!(
+            index.palette_items(&items, "équipe"),
+            &[1, 3, 4, 5, 6, 7, 8]
+        );
+        assert_eq!(
+            index.palette_items(&items, "équipe"),
+            &[1, 3, 4, 5, 6, 7, 8]
+        );
+        assert_eq!(index.palette_items(&items, "user"), &[1, 3, 4, 5, 6, 7, 8]);
         assert!(index.palette_items(&items, "no-match").is_empty());
     }
+
     #[test]
     fn ten_thousand_items_keep_order_and_exact_search_results() {
         let items = (0..10_000)
@@ -373,5 +654,53 @@ mod tests {
             ),
             [1]
         );
+    }
+
+    #[test]
+    fn structured_search_operators_filter_host_field_type_flags_and_negation() {
+        let mut gh = item("1", "GitHub Prod", "alice@company.com");
+        gh.website_host = Some("github.com".into());
+        gh.favorite = true;
+        gh.organization_id = Some("org-1".into());
+
+        let mut ssh = item("2", "Deploy Key", "SHA256:abcd");
+        ssh.item_type = 5;
+        ssh.reprompt = true;
+
+        let mut gitlab = item("3", "GitLab Personal", "alice@home.org");
+        gitlab.website_host = Some("gitlab.com".into());
+
+        let items = [gh, ssh, gitlab];
+        let mut index = Index::new(&items);
+
+        assert_eq!(
+            index.visible(&items, Filter::All, None, Sort::NameAsc, "host:github"),
+            [0]
+        );
+        assert_eq!(
+            index.visible(
+                &items,
+                Filter::All,
+                None,
+                Sort::NameAsc,
+                "type:ssh is:reprompt"
+            ),
+            [1]
+        );
+        assert_eq!(
+            index.visible(
+                &items,
+                Filter::All,
+                None,
+                Sort::NameAsc,
+                "user:alice -is:org"
+            ),
+            [2]
+        );
+        assert_eq!(
+            index.visible(&items, Filter::All, None, Sort::NameAsc, "is:fav name:prod"),
+            [0]
+        );
+        assert_eq!(index.palette_items(&items, "type:ssh"), &[1]);
     }
 }
