@@ -19,6 +19,8 @@ use super::{
 
 /// Crisp Segoe Fluent Icons glyph element.
 pub fn glyph_icon(code: &'static str, icon_size: f32) -> Div {
+    #[cfg(not(windows))]
+    let code = super::tokens::portable_icon(code);
     div()
         .font_family(family::ICONS)
         .text_size(px(icon_size))

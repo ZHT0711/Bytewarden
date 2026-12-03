@@ -23,10 +23,9 @@ use bw_sdk_core::{
     key_management::MasterPasswordAuthenticationData,
     Client, ClientBuilder,
 };
-#[cfg(not(any(windows, unix)))]
-use serde::Serialize;
 #[cfg(any(windows, unix))]
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde::Serialize;
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 

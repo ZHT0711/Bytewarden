@@ -822,7 +822,7 @@ impl VaultPreview {
                         if text.is_empty() {
                             return Self::serialize_err(id, "validation", "复制内容为空");
                         }
-                        if !this.clipboard.copy(&text) {
+                        if !this.clipboard.copy_in(&text, cx) {
                             return Self::serialize_err(
                                 id,
                                 "clipboardUnavailable",

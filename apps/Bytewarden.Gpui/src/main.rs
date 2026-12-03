@@ -430,7 +430,7 @@ impl VaultPreview {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 let cleared = view
-                    .update(app, |this, _| this.clipboard.clear())
+                    .update(app, |this, cx| this.clipboard.clear_in(cx))
                     .unwrap_or(true);
                 if !should_retry_clipboard_clear(cleared, Instant::now(), deadline) {
                     break;
@@ -1417,7 +1417,7 @@ impl VaultPreview {
         label: &str,
         cx: &mut Context<Self>,
     ) {
-        if !self.clipboard.copy(&text) {
+        if !self.clipboard.copy_in(&text, cx) {
             self.client.notice = "无法使用安全剪贴板。".into();
             self.ui.toast.show(
                 ui::toast::ToastKind::Error,
@@ -1443,7 +1443,7 @@ impl VaultPreview {
     }
 
     fn clear_clipboard(&mut self, cx: &mut Context<Self>) {
-        if !self.clipboard.clear() {
+        if !self.clipboard.clear_in(cx) {
             self.schedule_clipboard_clear(std::time::Duration::ZERO, cx);
         } else {
             self.clipboard_generation = self.clipboard_generation.wrapping_add(1);
@@ -1458,8 +1458,8 @@ impl VaultPreview {
             clock.timer(delay).await;
             let mut attempts = 0;
             while view
-                .update(app, |this, _| {
-                    this.clipboard_generation == generation && !this.clipboard.clear()
+                .update(app, |this, cx| {
+                    this.clipboard_generation == generation && !this.clipboard.clear_in(cx)
                 })
                 .unwrap_or(false)
             {
@@ -2263,14 +2263,25 @@ fn main() {
     if browser_bridge::maybe_run_native_messaging_cli() {
         return;
     }
-    let startup_requested =
-        std::env::args_os().any(|argument| argument == std::ffi::OsStr::new("--start-in-tray"));
+    let startup_requested = cfg!(windows)
+        && std::env::args_os().any(|argument| argument == std::ffi::OsStr::new("--start-in-tray"));
     let Some(single_instance) = tray::SingleInstance::acquire_or_activate(startup_requested) else {
         return;
     };
     let single_instance = std::rc::Rc::new(std::cell::RefCell::new(Some(single_instance)));
 
     Application::new().run(move |cx: &mut App| {
+        #[cfg(not(windows))]
+        if let Err(error) =
+            cx.text_system()
+                .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
+                    "../assets/fonts/FontAwesome6Free-Solid.ttf"
+                ))])
+        {
+            eprintln!("Could not load Bytewarden icons: {error}");
+            cx.quit();
+            return;
+        }
         bind_shortcuts(cx);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
@@ -2284,10 +2295,12 @@ fn main() {
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Bytewarden".into()),
-                    appears_transparent: true,
+                    appears_transparent: cfg!(windows),
                     ..Default::default()
                 }),
-                app_id: Some("com.bytewarden.desktop".to_owned()),
+                app_id: Some("io.github.zht0711.Bytewarden".into()),
+                #[cfg(target_os = "linux")]
+                window_decorations: Some(gpui::WindowDecorations::Server),
                 window_bounds: Some(initial_bounds),
                 window_min_size: Some(size(px(420.), px(410.))),
                 show: !startup_requested,

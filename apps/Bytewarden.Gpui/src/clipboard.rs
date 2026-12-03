@@ -223,238 +223,57 @@ mod native {
 #[cfg(windows)]
 pub use native::Clipboard;
 
-#[cfg(unix)]
-mod unix_clipboard {
-    use std::{
-        io::Write,
-        process::{Command, Stdio},
-        time::Duration,
-    };
-
-    use sha2::{Digest, Sha256};
-    use uuid::Uuid;
-    use zeroize::Zeroizing;
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Backend {
-        WaylandCli,
-        XclipCli,
-        XselCli,
-        X11Native,
+#[cfg(windows)]
+impl Clipboard {
+    pub fn copy_in(&mut self, text: &str, _: &gpui::App) -> bool {
+        self.copy(text)
     }
 
-    pub struct Clipboard {
-        salt: [u8; 16],
-        active: Option<(Backend, [u8; 32])>,
-    }
-
-    impl Default for Clipboard {
-        fn default() -> Self {
-            Self {
-                salt: *Uuid::new_v4().as_bytes(),
-                active: None,
-            }
-        }
-    }
-
-    impl Clipboard {
-        fn digest(&self, text: &str) -> [u8; 32] {
-            let mut h = Sha256::new();
-            h.update(b"Bytewarden/UnixClipboardOwner/v1/");
-            h.update(self.salt);
-            h.update(text.as_bytes());
-            h.finalize().into()
-        }
-
-        fn pipe_stdin(mut cmd: Command, bytes: &[u8]) -> bool {
-            cmd.stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            let Ok(mut child) = cmd.spawn() else {
-                return false;
-            };
-            let ok = if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(bytes).is_ok()
-            } else {
-                false
-            };
-            if !ok {
-                let _ = child.kill();
-                return false;
-            }
-            child.wait().is_ok_and(|s| s.success())
-        }
-
-        fn read_stdout(mut cmd: Command) -> Option<Zeroizing<String>> {
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            let out = cmd.output().ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let raw = Zeroizing::new(out.stdout);
-            std::str::from_utf8(&raw)
-                .ok()
-                .map(|s| Zeroizing::new(s.to_owned()))
-        }
-
-        pub fn copy(&mut self, text: &str) -> bool {
-            if text.is_empty() || text.contains('\0') {
-                return false;
-            }
-            let expected = self.digest(text);
-
-            // 1. Native Wayland session (`wl-copy` with KDE/GNOME secret hint when available)
-            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                let mut hint = Command::new("wl-copy");
-                hint.args(["--type", "x-kde-passwordManagerHint"]);
-                let _ = Self::pipe_stdin(hint, b"secret");
-
-                let mut wl = Command::new("wl-copy");
-                wl.args(["--type", "text/plain;charset=utf-8"]);
-                if Self::pipe_stdin(wl, text.as_bytes()) {
-                    self.active = Some((Backend::WaylandCli, expected));
-                    return true;
-                }
-            }
-
-            // 2. X11 / XWayland session (`xclip`, `xsel`, or pure-Rust `x11-clipboard` with zero CLI tools)
-            if std::env::var_os("DISPLAY").is_some() {
-                let mut hint = Command::new("xclip");
-                hint.args([
-                    "-selection",
-                    "clipboard",
-                    "-t",
-                    "x-kde-passwordManagerHint",
-                    "-in",
-                ]);
-                let _ = Self::pipe_stdin(hint, b"secret");
-
-                let mut xclip = Command::new("xclip");
-                xclip.args(["-selection", "clipboard", "-in"]);
-                if Self::pipe_stdin(xclip, text.as_bytes()) {
-                    self.active = Some((Backend::XclipCli, expected));
-                    return true;
-                }
-
-                let mut xsel = Command::new("xsel");
-                xsel.args(["--clipboard", "--input"]);
-                if Self::pipe_stdin(xsel, text.as_bytes()) {
-                    self.active = Some((Backend::XselCli, expected));
-                    return true;
-                }
-
-                if let Ok(cb) = x11_clipboard::Clipboard::new() {
-                    let atom_clip = cb.setter.atoms.clipboard;
-                    let atom_utf8 = cb.setter.atoms.utf8_string;
-                    if cb.store(atom_clip, atom_utf8, text.as_bytes()).is_ok() {
-                        self.active = Some((Backend::X11Native, expected));
-                        return true;
-                    }
-                }
-            }
-            false
-        }
-
-        pub fn clear(&mut self) -> bool {
-            let Some((backend, expected)) = self.active else {
-                return true;
-            };
-            match backend {
-                Backend::WaylandCli => {
-                    let mut read_cmd = Command::new("wl-paste");
-                    read_cmd.arg("--no-newline");
-                    if let Some(current) = Self::read_stdout(read_cmd)
-                        && self.digest(&current) == expected
-                    {
-                        let ok = Command::new("wl-copy")
-                            .arg("--clear")
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status()
-                            .is_ok_and(|s| s.success());
-                        if !ok {
-                            return false;
-                        }
-                    }
-                }
-                Backend::XclipCli => {
-                    let mut read_cmd = Command::new("xclip");
-                    read_cmd.args(["-selection", "clipboard", "-out"]);
-                    if let Some(current) = Self::read_stdout(read_cmd)
-                        && self.digest(&current) == expected
-                    {
-                        let mut empty = Command::new("xclip");
-                        empty.args(["-selection", "clipboard", "-in"]);
-                        if !Self::pipe_stdin(empty, b"") {
-                            return false;
-                        }
-                    }
-                }
-                Backend::XselCli => {
-                    let mut read_cmd = Command::new("xsel");
-                    read_cmd.args(["--clipboard", "--output"]);
-                    if let Some(current) = Self::read_stdout(read_cmd)
-                        && self.digest(&current) == expected
-                    {
-                        let ok = Command::new("xsel")
-                            .args(["--clipboard", "--clear"])
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status()
-                            .is_ok_and(|s| s.success());
-                        if !ok {
-                            return false;
-                        }
-                    }
-                }
-                Backend::X11Native => {
-                    let Ok(cb) = x11_clipboard::Clipboard::new() else {
-                        return false;
-                    };
-                    let atom_clip = cb.getter.atoms.clipboard;
-                    let atom_utf8 = cb.getter.atoms.utf8_string;
-                    let atom_prop = cb.getter.atoms.property;
-                    if let Ok(raw) =
-                        cb.load(atom_clip, atom_utf8, atom_prop, Duration::from_millis(250))
-                    {
-                        let current = Zeroizing::new(raw);
-                        if let Ok(s) = std::str::from_utf8(&current)
-                            && self.digest(s) == expected
-                            && cb.store(atom_clip, atom_utf8, b"").is_err()
-                        {
-                            return false;
-                        }
-                    }
-                }
-            }
-            self.active = None;
-            true
-        }
-    }
-
-    impl Drop for Clipboard {
-        fn drop(&mut self) {
-            let _ = self.clear();
-        }
+    pub fn clear_in(&mut self, _: &gpui::App) -> bool {
+        self.clear()
     }
 }
 
-#[cfg(unix)]
-pub use unix_clipboard::Clipboard;
-
-#[cfg(not(any(windows, unix)))]
+#[cfg(not(windows))]
 #[derive(Default)]
-pub struct Clipboard;
-#[cfg(not(any(windows, unix)))]
+pub struct Clipboard {
+    marker: Option<String>,
+}
+
+#[cfg(not(windows))]
 impl Clipboard {
-    pub fn copy(&mut self, _: &str) -> bool {
-        false
+    pub fn copy_in(&mut self, text: &str, cx: &gpui::App) -> bool {
+        if cx.compositor_name() == "Wayland" && cx.active_window().is_none() {
+            return false;
+        }
+        let marker = uuid::Uuid::new_v4().to_string();
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string_with_metadata(
+            text.to_owned(),
+            marker.clone(),
+        ));
+        self.marker = Some(marker);
+        true
     }
-    pub fn clear(&mut self) -> bool {
+
+    pub fn clear_in(&mut self, cx: &gpui::App) -> bool {
+        let Some(marker) = &self.marker else {
+            return true;
+        };
+        if cx.compositor_name() == "Wayland" && cx.active_window().is_none() {
+            // Wayland requires a focused window to replace the selection.
+            return false;
+        }
+        let owns_selection = || {
+            cx.read_from_clipboard()
+                .is_some_and(|item| item.metadata() == Some(marker))
+        };
+        if owns_selection() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+            if owns_selection() {
+                return false;
+            }
+        }
+        self.marker = None;
         true
     }
 }

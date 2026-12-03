@@ -37,6 +37,12 @@ internal static class LocalCacheChecks
                 .All(value => !bytes.AsSpan().ContainsBytes(Encoding.UTF8.GetBytes(value)))),
                 "the Windows cache exposes neither fixture identity nor vault names or password on disk");
 
+            var sessionTokens = Directory.GetFiles(cache, "*.tokens");
+            check(sessionTokens.Length == 2, "each server has its own persisted session tokens");
+            await RunChild("restored-session");
+
+            // Exercise the snapshot-only path for accounts without a saved server session.
+            foreach (var file in sessionTokens) File.Delete(file);
             await RunChild("offline");
             await RunChild("reconnect");
             await RunChild("journal");
@@ -137,6 +143,23 @@ internal static class LocalCacheChecks
                 RustCore.Shutdown();
                 Require(RustCore.SessionState == VaultSessionState.SignedOut, "graceful exit clears in-memory sessions");
                 break;
+            case "restored-session":
+                Require(accounts.Length == 2 && accounts.All(account => account is { State: VaultSessionState.Locked, NeedsSignIn: false }),
+                    "both previously synced accounts restart locked with a saved server session");
+                foreach (var (serverUrl, fixture, note) in new[] { (primary, http, PrimaryNote), (peer, other, SecondaryNote) })
+                {
+                    Select(serverUrl);
+                    var passwordRequests = await PasswordCount(fixture);
+                    var syncRequests = await SyncCount(fixture);
+                    RustCore.Unlock(Password, token);
+                    var synced = RustCore.SyncVault(token);
+                    Require(!synced.ReadOnly && synced.Items.Any(item => item.Name == note),
+                        "the restored session syncs its own server's vault after unlock");
+                    Require(await PasswordCount(fixture) == passwordRequests && await SyncCount(fixture) == syncRequests + 1,
+                        "sync uses the restored session without another password grant");
+                }
+                RustCore.Shutdown();
+                break;
             case "offline":
                 Require(accounts.Length == 2 && accounts.All(account => account is { State: VaultSessionState.Locked, NeedsSignIn: true }),
                     "both previously synced accounts restart locked and without server tokens");
@@ -214,7 +237,7 @@ internal static class LocalCacheChecks
                 break;
             case "journal":
                 Select(primary);
-                Login(primary);
+                RustCore.Unlock(Password, token);
                 RustCore.SyncVault(token);
                 var directory = Path.Combine(root, "vault-cache");
                 var cache = CacheFile(primary);
@@ -235,15 +258,15 @@ internal static class LocalCacheChecks
                 break;
             case "interrupted":
                 Select(primary);
-                Login(primary);
+                RustCore.Unlock(Password, token);
                 RustCore.SyncVault(token);
                 CreateNote(InterruptedNote);
                 throw new Exception("Test client was not terminated during the pending write.");
             case "reconcile":
                 var id = Select(primary).Id;
                 Expect("locked", () => RustCore.GetVaultOverview());
-                Login(primary);
-                Require(RustCore.GetAccounts().Single(account => account.Active).Id == id, "server reauthentication keeps the local account id");
+                RustCore.Unlock(Password, token);
+                Require(RustCore.GetAccounts().Single(account => account.Active).Id == id, "unlocking the restored session keeps the local account id");
                 Expect("notSynced", () => RustCore.GetVaultOverview());
                 Expect("notSynced", () => CreateNote("Do not duplicate an interrupted write"));
                 var server = RustCore.SyncVault(token);
@@ -255,7 +278,8 @@ internal static class LocalCacheChecks
                 break;
             case "rotate":
                 Require(accounts.Length == 1 && accounts[0].ServerUrl == peer, "signed-out account does not return after restart");
-                Login(peer);
+                Select(peer);
+                RustCore.Unlock(Password, token);
                 await Control(other, "change-master-password-wrapper");
                 await Control(other, "duplicate-next-sync-cipher");
                 Expect("invalidResponse", () => RustCore.SyncVault(token));

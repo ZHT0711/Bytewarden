@@ -43,8 +43,20 @@ impl SettingsTab {
             Self::Appearance => 0,
             Self::Security => 1,
             Self::Windows => 2,
-            Self::Data => 3,
-            Self::About => 4,
+            Self::Data => {
+                if cfg!(windows) {
+                    3
+                } else {
+                    2
+                }
+            }
+            Self::About => {
+                if cfg!(windows) {
+                    4
+                } else {
+                    3
+                }
+            }
         }
     }
 }

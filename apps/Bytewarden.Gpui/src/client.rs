@@ -380,28 +380,19 @@ pub(crate) fn profile_directory() -> io::Result<PathBuf> {
         return Ok(custom);
     }
     #[cfg(windows)]
-    {
-        let home = std::env::var_os("LOCALAPPDATA")
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing profile directory"))?;
-        Ok(PathBuf::from(home).join("Bytewarden.GPUI"))
-    }
-    #[cfg(not(windows))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-        {
-            return Ok(xdg.join("bytewarden"));
-        }
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing profile directory"))?;
-        let legacy = home.join("Bytewarden.GPUI");
-        if legacy.is_dir() {
-            return Ok(legacy);
-        }
-        Ok(home.join(".local").join("share").join("bytewarden"))
-    }
+    let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let root = std::env::home_dir().map(|home| home.join("Library/Application Support"));
+    #[cfg(target_os = "linux")]
+    let root = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::home_dir().map(|home| home.join(".local/share")));
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    let root = std::env::home_dir();
+
+    root.map(|root| root.join("Bytewarden.GPUI"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing profile directory"))
 }
 
 fn device_id(root: &Path) -> io::Result<Uuid> {
@@ -536,7 +527,7 @@ impl VaultPreview {
                 if let Some(result) = fixture {
                     return result;
                 }
-                let root = profile_directory().map_err(|_| "找不到 Windows 用户数据目录。")?;
+                let root = profile_directory().map_err(|_| "找不到用户数据目录。")?;
                 fs::create_dir_all(&root).map_err(|_| "无法创建 GPUI 配置目录。")?;
                 desktop::configure_cache(&root)
                     .map_err(|_| "无法打开 GPUI 保险库缓存，可能已有另一个 GPUI 实例正在运行。")?;
