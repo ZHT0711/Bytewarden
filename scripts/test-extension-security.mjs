@@ -318,35 +318,47 @@ async function popupHarness({ url = 'https://good.example/login', rejectFill = f
   const nodes = new Map();
   const nativeCalls = [], deliveries = [], clipboardWrites = [];
   let ready;
+  const onMessage = event();
   function node(id) {
-    if (!nodes.has(id)) nodes.set(id, {
-      textContent: '', value: '', checked: false, handlers: {},
-      classList: { add() {}, remove() {}, toggle() {} },
-      addEventListener(type, handler) { this.handlers[type] = handler; },
-    });
+    if (!nodes.has(id)) {
+      const classes = new Set();
+      nodes.set(id, {
+        textContent: '', value: '', checked: false, handlers: {}, children: [],
+        classList: { add(c) { classes.add(c); }, remove(c) { classes.delete(c); },
+          toggle(c, on) { if (on ?? !classes.has(c)) classes.add(c); else classes.delete(c); } },
+        replaceChildren(...children) { this.children = children; },
+        appendChild(child) { this.children.push(child); },
+        append(...children) { this.children.push(...children); },
+        addEventListener(type, handler) { this.handlers[type] = handler; },
+      });
+    }
     return nodes.get(id);
   }
+  const browser = {
+    tabs: { query: async () => [{ id: 7, url }],
+      sendMessage: async (tabId, message, options) => {
+        deliveries.push({ tabId, message, options });
+        return rejectFill ? { ok: false, error: 'originChanged' } : page.send(message);
+      } },
+    runtime: { onMessage, sendMessage: async message => {
+      if (message.type === 'bw:native') nativeCalls.push(message);
+      return { ok: true };
+    } },
+  };
+  let created = 0;
   const context = vm.createContext({
     URL, setTimeout: () => 1, clearTimeout() {},
     navigator: { clipboard: { writeText: async text => { clipboardWrites.push(text); } } },
     document: { getElementById: node, querySelectorAll: () => [],
+      createElement: () => node(`created-${created++}`),
       addEventListener(type, handler) { if (type === 'DOMContentLoaded') ready = handler; } },
-    browser: {
-      tabs: { query: async () => [{ id: 7, url }],
-        sendMessage: async (tabId, message, options) => {
-          deliveries.push({ tabId, message, options });
-          return rejectFill ? { ok: false, error: 'originChanged' } : page.send(message);
-        } },
-      runtime: { onMessage: event(), sendMessage: async message => {
-        if (message.type === 'bw:native') nativeCalls.push(message);
-        return { ok: true };
-      } },
-    },
+    browser,
   });
   vm.runInContext(popupSource, context);
   await ready();
   node('gen-output').textContent = 'synthetic-generated';
-  return { page, deliveries, nativeCalls, clipboardWrites, node,
+  return { page, deliveries, nativeCalls, clipboardWrites, node, context, browser,
+    state: state => onMessage.listener({ type: 'bw:state_changed', state }),
     fill: () => node('btn-gen-fill').handlers.click() };
 }
 
@@ -370,6 +382,91 @@ test('popup generator never copies or reports success when a destination rejects
     assert.equal(h.clipboardWrites.length, 0);
     assert.doesNotMatch(h.node('toast').textContent, /已填入/);
   }
+});
+
+const popupUnlocked = { desktopRunning: true, enabled: true, session: 'unlocked', accountId: 'one' };
+const deferred = () => {
+  let resolve;
+  const promise = new Promise(r => { resolve = r; });
+  return { promise, resolve };
+};
+
+test('popup removes old account lists, passwords and drafts on every scope change', async () => {
+  for (const change of [{ session: 'locked' }, { accountId: 'two' }, { enabled: false }, { desktopRunning: false }]) {
+    const h = await popupHarness();
+    h.state(popupUnlocked);
+    h.node('gen-output').textContent = 'private-generated';
+    for (const id of ['new-password', 'new-username', 'new-name', 'new-uri', 'pin-unlock-input']) h.node(id).value = 'private';
+    for (const id of ['list-results', 'list-tab-matches', 'list-cards', 'list-identities']) h.node(id).appendChild({ private: true });
+    h.state({ ...popupUnlocked, ...change });
+    assert.equal(h.node('gen-output').textContent, '');
+    assert.equal(h.node('new-password').type, 'password');
+    for (const id of ['new-password', 'new-username', 'new-name', 'new-uri', 'pin-unlock-input']) assert.equal(h.node(id).value, '');
+    for (const id of ['list-results', 'list-tab-matches', 'list-cards', 'list-identities']) assert.equal(h.node(id).children.length, 0);
+  }
+});
+
+test('popup search and generator retain the latest result when replies arrive out of order', async () => {
+  const h = await popupHarness();
+  h.state(popupUnlocked);
+  const requests = [];
+  h.browser.runtime.sendMessage = message => {
+    const result = deferred();
+    requests.push({ ...result, message });
+    return result.promise;
+  };
+  h.node('search-input').value = 'old';
+  const oldSearch = h.context.refreshVaultList();
+  h.node('search-input').value = 'latest';
+  const newSearch = h.context.refreshVaultList();
+  requests[1].resolve({ ok: true, data: { results: [{ id: 'new', name: 'latest' }] } });
+  await newSearch;
+  requests[0].resolve({ ok: true, data: { results: [{ id: 'old', name: 'obsolete' }] } });
+  await oldSearch;
+  assert.equal(h.node('list-results').children[0].children[0].children[0].textContent, 'latest');
+  const oldGenerator = h.context.refreshGeneratedPassword();
+  const newGenerator = h.context.refreshGeneratedPassword();
+  requests[3].resolve({ ok: true, data: { value: 'latest-password' } });
+  await newGenerator;
+  requests[2].resolve({ ok: true, data: { value: 'obsolete-password' } });
+  assert.equal(await oldGenerator, '');
+  assert.equal(h.node('gen-output').textContent, 'latest-password');
+});
+
+test('popup ignores in-flight vault, profile, generator and form replies after locking', async () => {
+  for (const operation of ['vault', 'profiles', 'generator', 'form']) {
+    const h = await popupHarness();
+    h.state(popupUnlocked);
+    const result = deferred();
+    h.browser.runtime.sendMessage = () => result.promise;
+    h.browser.tabs.sendMessage = () => result.promise;
+    const pending = operation === 'vault' ? h.context.refreshVaultList()
+      : operation === 'profiles' ? h.context.refreshProfilesList()
+      : operation === 'generator' ? h.context.refreshGeneratedPassword()
+      : h.node('btn-read-form').handlers.click();
+    h.state({ ...popupUnlocked, session: 'locked' });
+    result.resolve({ ok: true, password: 'private', username: 'private', data: {
+      results: [{ id: 'private', name: 'private' }], cards: [{ id: 'private' }], value: 'private',
+    } });
+    await pending;
+    assert.equal(h.node('gen-output').textContent, '');
+    assert.equal(h.node('new-password').value, '');
+    assert.equal(h.node('list-results').children.length, 0);
+    assert.equal(h.node('list-cards').children.length, 0);
+  }
+});
+
+test('popup does not copy a generated password after lock during filling', async () => {
+  const h = await popupHarness();
+  h.state(popupUnlocked);
+  h.node('gen-output').textContent = 'private';
+  h.browser.tabs.sendMessage = async () => {
+    h.state({ ...popupUnlocked, session: 'locked' });
+    return { ok: true };
+  };
+  await h.fill();
+  assert.equal(h.nativeCalls.some(call => call.command === 'copy_clipboard'), false);
+  assert.doesNotMatch(h.node('toast').textContent, /已填入/);
 });
 
 test('a same-origin generated password still reaches the selected input', () => {
