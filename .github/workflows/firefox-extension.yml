@@ -39,6 +39,8 @@ jobs:
           fi
           node --test scripts/test-extension-security.mjs
           python3 scripts/package-extensions.py --amo-version="$version"
+          BYTEWARDEN_EXTENSION_URL="file://$GITHUB_WORKSPACE/apps/Bytewarden.Extension/dist/firefox-amo/" \
+            node --test scripts/test-extension-security.mjs
           npx --yes web-ext@10.9.0 lint --source-dir apps/Bytewarden.Extension/dist/firefox-amo
       - name: Submit the listed version to Mozilla
         env:

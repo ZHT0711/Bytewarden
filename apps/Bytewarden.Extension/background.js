@@ -107,8 +107,9 @@ function ensurePort() {
       scheduleReconnect();
     });
 
+    const generation = bridgeGeneration;
     sendNative("get_status", {}, 3000).then((res) => {
-      if (res && res.ok && res.data) {
+      if (generation === bridgeGeneration && nativePort === port && res && res.ok && res.data) {
         applyBridgeState(res.data);
       }
     });
@@ -153,13 +154,21 @@ function sendNative(type, payload = {}, timeoutMs = 45000) {
   });
 }
 
+function bridgeScopeIsCurrent(generation, requiresUnlocked = true) {
+  return generation === bridgeGeneration && bridgeState.enabled && bridgeState.desktopRunning &&
+    (!requiresUnlocked || bridgeState.session === "unlocked");
+}
+
 function applyBridgeState(next) {
   const prevSession = bridgeState.session;
   const prevEmail = bridgeState.accountEmail;
   const prevAccountId = bridgeState.accountId;
+  const prevEnabled = bridgeState.enabled;
+  const prevRunning = bridgeState.desktopRunning;
   bridgeState = { ...bridgeState, ...next };
   const scopeChanged = prevSession !== bridgeState.session || prevEmail !== bridgeState.accountEmail ||
-    prevAccountId !== bridgeState.accountId;
+    prevAccountId !== bridgeState.accountId || prevEnabled !== bridgeState.enabled ||
+    prevRunning !== bridgeState.desktopRunning;
   if (scopeChanged) bridgeGeneration++;
   hostMatchCountCache.clear();
   updateBadgeForActiveTab();
@@ -186,6 +195,7 @@ async function broadcastToTabs(message) {
 }
 
 async function updateBadgeForActiveTab() {
+  const generation = bridgeGeneration;
   try {
     if (!bridgeState.desktopRunning || bridgeState.session === "offline") {
       await browser.action.setBadgeText({ text: "" });
@@ -200,6 +210,7 @@ async function updateBadgeForActiveTab() {
       return;
     }
     const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+    if (!bridgeScopeIsCurrent(generation)) return;
     const url = tab && tab.url ? tab.url : "";
     const host = extractHostFast(url);
     if (!host) {
@@ -213,6 +224,7 @@ async function updateBadgeForActiveTab() {
       count = cached.count;
     } else {
       const res = await sendNative("query_logins", { url, query: "", limit: 20 }, 2500);
+      if (!bridgeScopeIsCurrent(generation)) return;
       count =
         res && res.ok && res.data && Array.isArray(res.data.tabMatches)
           ? res.data.tabMatches.length
@@ -237,10 +249,10 @@ async function updateBadgeForActiveTab() {
   } catch {}
 }
 
-async function copySecretInBackground(secret) {
-  if (!secret) return false;
+async function copySecretInBackground(secret, generation = bridgeGeneration) {
+  if (!secret || !bridgeScopeIsCurrent(generation, false)) return false;
   const nativeCopy = await sendNative("copy_clipboard", { text: secret }, 2500).catch(() => null);
-  return !!(nativeCopy && nativeCopy.ok);
+  return bridgeScopeIsCurrent(generation, false) && !!(nativeCopy && nativeCopy.ok);
 }
 
 function webOrigin(rawUrl) {
@@ -264,7 +276,7 @@ async function fillCredentialsInTab(tabId, frameId, itemId, tabUrl) {
   if (!res || !res.ok || !res.data) {
     return res || { ok: false, message: "获取凭据失败" };
   }
-  if (generation !== bridgeGeneration || bridgeState.session !== "unlocked") {
+  if (!bridgeScopeIsCurrent(generation)) {
     return { ok: false, error: "sessionChanged" };
   }
   const { username, password, totp } = res.data;
@@ -282,9 +294,11 @@ async function fillCredentialsInTab(tabId, frameId, itemId, tabUrl) {
       opts
     )
   ).catch(() => null);
+  if (!bridgeScopeIsCurrent(generation)) return { ok: false, error: "sessionChanged" };
   if (!filled || !filled.ok) return { ok: false, message: "目标页面已变更或无法填充" };
 
-  const totpCopied = totp ? await copySecretInBackground(totp) : false;
+  const totpCopied = totp ? await copySecretInBackground(totp, generation) : false;
+  if (!bridgeScopeIsCurrent(generation)) return { ok: false, error: "sessionChanged" };
   return { ok: true, data: { totpCopied } };
 }
 
@@ -299,7 +313,7 @@ async function fillProfileInTab(tabId, frameId, itemId, tabUrl) {
   if (!res || !res.ok || !res.data) {
     return res || { ok: false, message: "获取填表信息失败" };
   }
-  if (generation !== bridgeGeneration || bridgeState.session !== "unlocked") {
+  if (!bridgeScopeIsCurrent(generation)) {
     return { ok: false, error: "sessionChanged" };
   }
   const opts = { frameId: Number.isInteger(frameId) && frameId >= 0 ? frameId : 0 };
@@ -315,6 +329,7 @@ async function fillProfileInTab(tabId, frameId, itemId, tabUrl) {
       opts
     )
     .catch(() => null);
+  if (!bridgeScopeIsCurrent(generation)) return { ok: false, error: "sessionChanged" };
   return filled && filled.ok
     ? { ok: true }
     : { ok: false, message: "目标页面已变更或无法填充" };
@@ -350,6 +365,9 @@ browser.contextMenus.onClicked.addListener(async (info, tab) => {
     return;
   }
   if (info.menuItemId === "bw-generate-fill") {
+    const generation = bridgeGeneration;
+    const expectedOrigin = webOrigin(info.frameUrl || tab.url || "");
+    if (!expectedOrigin || !bridgeScopeIsCurrent(generation, false)) return;
     const gen = await sendNative("generate_password", {
       length: 20,
       uppercase: true,
@@ -357,22 +375,26 @@ browser.contextMenus.onClicked.addListener(async (info, tab) => {
       numbers: true,
       symbols: true,
     });
-    if (gen && gen.ok && gen.data && gen.data.value) {
-      await copySecretInBackground(gen.data.value);
-      await Promise.resolve(
+    if (bridgeScopeIsCurrent(generation, false) && gen && gen.ok && gen.data && gen.data.value) {
+      const filled = await Promise.resolve(
         browser.tabs.sendMessage(
           tab.id,
-          { type: "bw:fill_generated_password", password: gen.data.value,
-            expectedOrigin: webOrigin(info.frameUrl || tab.url || "") },
+          { type: "bw:fill_generated_password", password: gen.data.value, expectedOrigin },
           { frameId: Number.isInteger(info.frameId) && info.frameId >= 0 ? info.frameId : 0 }
         )
-      ).catch(() => {});
+      ).catch(() => null);
+      if (filled && filled.ok && bridgeScopeIsCurrent(generation, false)) {
+        await copySecretInBackground(gen.data.value, generation);
+      }
     }
     return;
   }
   if (info.menuItemId === "bw-fill-best") {
+    const generation = bridgeGeneration;
+    if (!bridgeScopeIsCurrent(generation)) return;
     const url = info.frameUrl || tab.url || "";
     const list = await sendNative("query_logins", { url, query: "", limit: 5 });
+    if (!bridgeScopeIsCurrent(generation)) return;
     if (list && list.ok && list.data && list.data.tabMatches && list.data.tabMatches.length > 0) {
       await fillCredentialsInTab(tab.id, info.frameId, list.data.tabMatches[0].id, url);
     } else {
@@ -383,13 +405,16 @@ browser.contextMenus.onClicked.addListener(async (info, tab) => {
 
 browser.commands.onCommand.addListener(async (command) => {
   if (command !== "autofill-active") return;
+  const generation = bridgeGeneration;
   const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
-  if (!tab || tab.id == null || !tab.url) return;
+  if (generation !== bridgeGeneration || !tab || tab.id == null || !tab.url) return;
   if (bridgeState.session !== "unlocked") {
     await sendNative("focus_desktop", {});
     return;
   }
+  if (!bridgeScopeIsCurrent(generation)) return;
   const list = await sendNative("query_logins", { url: tab.url, query: "", limit: 5 });
+  if (!bridgeScopeIsCurrent(generation)) return;
   if (list && list.ok && list.data && list.data.tabMatches && list.data.tabMatches.length > 0) {
     await fillCredentialsInTab(tab.id, undefined, list.data.tabMatches[0].id, tab.url);
   }
@@ -405,7 +430,7 @@ browser.tabs.onRemoved.addListener((tabId) => {
 
 function showPendingSaveBanner(tabId) {
   const entry = pendingSaveByTab.get(tabId);
-  if (!entry || bridgeState.session !== "unlocked") return;
+  if (!entry || !bridgeScopeIsCurrent(entry.generation)) return;
   browser.tabs.sendMessage(tabId, {
     type: "bw:show_save_banner",
     username: entry.username,
@@ -437,13 +462,15 @@ function handleRuntimeMessage(msg, sender) {
   }
 
   switch (msg.type) {
-    case "bw:get_state":
+    case "bw:get_state": {
+      const generation = bridgeGeneration;
       return sendNative("get_status", {}, 2500).then((res) => {
-        if (res && res.ok && res.data) {
+        if (generation === bridgeGeneration && res && res.ok && res.data) {
           applyBridgeState(res.data);
         }
         return { ok: true, state: bridgeState, rawError: res && !res.ok ? res.message : null };
       });
+    }
 
     case "bw:native": {
       // A content script cannot invoke the popup's unrestricted vault RPC path.
@@ -451,9 +478,14 @@ function handleRuntimeMessage(msg, sender) {
         return Promise.resolve({ ok: false, error: "forbiddenCommand" });
       }
       const generation = bridgeGeneration;
+      const requiresUnlocked = ["get_credentials", "get_autofill_profile", "query_logins",
+        "query_autofill_profiles", "check_save_candidate", "create_login", "update_login_password"].includes(msg.command);
+      const scoped = requiresUnlocked || ["generate_password", "copy_clipboard"].includes(msg.command);
+      if (scoped && !bridgeScopeIsCurrent(generation, requiresUnlocked)) {
+        return Promise.resolve({ ok: false, error: "sessionChanged" });
+      }
       return sendNative(msg.command, msg.payload || {}, msg.timeoutMs || 45000).then((res) => {
-        if (["get_credentials", "get_autofill_profile"].includes(msg.command) &&
-            (generation !== bridgeGeneration || bridgeState.session !== "unlocked")) {
+        if (scoped && !bridgeScopeIsCurrent(generation, requiresUnlocked)) {
           return { ok: false, error: "sessionChanged" };
         }
         if (res && res.ok && res.data && typeof res.data.session === "string") {
@@ -491,7 +523,7 @@ function handleRuntimeMessage(msg, sender) {
       const tabId = sender.tab && sender.tab.id;
       if (
         tabId == null ||
-        bridgeState.session !== "unlocked" ||
+        !bridgeScopeIsCurrent(bridgeGeneration) ||
         !msg.password ||
         !webOrigin(sourceUrl) ||
         webOrigin(msg.url) !== webOrigin(sourceUrl)
@@ -508,7 +540,7 @@ function handleRuntimeMessage(msg, sender) {
         },
         2500
       ).then((check) => {
-        if (generation !== bridgeGeneration || bridgeState.session !== "unlocked" ||
+        if (!bridgeScopeIsCurrent(generation) ||
             !check || !check.ok || !check.data || !check.data.shouldPrompt) {
           return { ok: false };
         }
@@ -518,6 +550,7 @@ function handleRuntimeMessage(msg, sender) {
         const existingId = check.data.existingId || null;
         const suggestedName = check.data.suggestedName || msg.title || "新建网站";
         pendingSaveByTab.set(tabId, {
+          generation,
           url: sourceUrl,
           frameId: sender.frameId ?? 0,
           name: suggestedName,
@@ -539,6 +572,10 @@ function handleRuntimeMessage(msg, sender) {
       if (tabId == null) return Promise.resolve({ ok: false });
       const entry = pendingSaveByTab.get(tabId);
       if (!entry) return Promise.resolve({ ok: false, message: "待保存信息已过期" });
+      if (!bridgeScopeIsCurrent(entry.generation)) {
+        clearPendingSaveForTab(tabId);
+        return Promise.resolve({ ok: false, error: "sessionChanged" });
+      }
       if (webOrigin(sourceUrl) !== webOrigin(entry.url) || (sender.frameId ?? 0) !== entry.frameId) {
         return Promise.resolve({ ok: false, error: "originChanged" });
       }
@@ -574,11 +611,15 @@ function handleRuntimeMessage(msg, sender) {
       if (bridgeState.session !== "unlocked") {
         return Promise.resolve({ ok: true, state: bridgeState, matches: [] });
       }
-      return sendNative("query_logins", { url, query: "", limit: 6 }, 3000).then((res) => ({
-        ok: true,
-        state: bridgeState,
-        matches: (res && res.ok && res.data && res.data.tabMatches) || [],
-      }));
+      const generation = bridgeGeneration;
+      return sendNative("query_logins", { url, query: "", limit: 6 }, 3000).then((res) => {
+        if (!bridgeScopeIsCurrent(generation)) return { ok: false, error: "sessionChanged", state: bridgeState, matches: [] };
+        return {
+          ok: true,
+          state: bridgeState,
+          matches: (res && res.ok && res.data && res.data.tabMatches) || [],
+        };
+      });
     }
 
     default:
