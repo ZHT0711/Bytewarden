@@ -1,0 +1,57 @@
+name: Publish Firefox extension
+
+on:
+  push:
+    tags:
+      - 'firefox-v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Firefox extension version to submit
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firefox-amo-publication
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: firefox-publish
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '24'
+      - name: Test and prepare the extension
+        env:
+          MANUAL_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            version="$MANUAL_VERSION"
+          else
+            version="${GITHUB_REF_NAME#firefox-v}"
+          fi
+          node --test scripts/test-extension-security.mjs
+          python3 scripts/package-extensions.py --amo-version="$version"
+          npx --yes web-ext@10.9.0 lint --source-dir apps/Bytewarden.Extension/dist/firefox-amo
+      - name: Submit the listed version to Mozilla
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          if [[ -z "$WEB_EXT_API_KEY" || -z "$WEB_EXT_API_SECRET" ]]; then
+            echo "::error::Configure both AMO credentials in the firefox-publish environment."
+            exit 1
+          fi
+          npx --yes web-ext@10.9.0 sign \
+            --channel listed \
+            --source-dir apps/Bytewarden.Extension/dist/firefox-amo \
+            --amo-metadata apps/Bytewarden.Extension/amo-metadata.json \
+            --approval-timeout 0
+          echo "Firefox version submitted. Mozilla review controls when it becomes available in AMO." >> "$GITHUB_STEP_SUMMARY"

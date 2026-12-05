@@ -33,7 +33,8 @@ python3 scripts/package-extensions.py --self-test
   - Linux 下 Chromium 系浏览器可在开发者模式下直接拖入 `bytewarden-chromium.crx`，或通过 `/etc/chromium/policies/managed/` / `/etc/opt/chrome/policies/managed/` 配置 `ExtensionInstallForcelist` 指向自托管 `chromium-updates.xml` 实现静默安装与自动更新。
 
 ### 3. Firefox / LibreWolf / Zen Browser（Windows & Linux）
-- **自托管正式版永久安装**：在 GitHub Actions 配置免费的 Mozilla AMO API 密钥（`AMO_JWT_ISSUER` / `AMO_JWT_SECRET`）执行 `web-ext sign --channel=unlisted`，产出的自托管签名版 `bytewarden-firefox.xpi` 可直接拖入任何正式版 Firefox 永久安装并通过 `firefox-updates.json` 自动更新。
+- **Firefox 正式版**：从 Firefox 扩展商店安装 Bytewarden。Mozilla 批准新版后，Firefox 会自动获取更新。
+- **发布更新**：从要发布的提交推送 `firefox-v0.2.1` 形式的版本标签，或在 GitHub Actions 手动运行 **Publish Firefox extension** 并填写一个比已发布版本更高的版本号。工作流使用 `firefox-publish` 环境中的 `AMO_JWT_ISSUER` 和 `AMO_JWT_SECRET`，将 Firefox 桌面版提交至 Mozilla 审核。
 - **开发版 / 免 AMO 本地安装**：
   - Firefox Developer Edition / Nightly / LibreWolf：在 `about:config` 将 `xpinstall.signatures.required` 设为 `false`，直接拖入 `bytewarden-firefox.xpi` 永久安装。
   - 普通正式版临时调试：打开 `about:debugging#/runtime/this-firefox` → **临时载入附加组件** → 选择 `dist/firefox/manifest.json`。

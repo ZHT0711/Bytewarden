@@ -83,18 +83,6 @@ jobs:
             cat work/linux-dist/SHA256SUMS
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Optional AMO Unlisted self-distribution signing for Firefox
-        if: ${{ env.AMO_JWT_ISSUER != '' && env.AMO_JWT_SECRET != '' }}
-        env:
-          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
-          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
-        run: |
-          npx --yes web-ext sign \
-            --source-dir apps/Bytewarden.Extension/dist/firefox \
-            --artifacts-dir work/linux-dist/amo-signed \
-            --channel unlisted \
-            --api-key "$AMO_JWT_ISSUER" \
-            --api-secret "$AMO_JWT_SECRET"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Bytewarden-GPUI-linux-x86_64-and-extensions
@@ -103,5 +91,4 @@ jobs:
             work/linux-dist/Bytewarden-Extensions-self-signed.zip
             work/linux-dist/SHA256SUMS
             work/linux-dist/SHA256SUMS.asc
-            work/linux-dist/amo-signed/*.xpi
           if-no-files-found: error

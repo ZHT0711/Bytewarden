@@ -23,6 +23,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import struct
@@ -352,6 +353,10 @@ def main() -> int:
         action="store_true",
         help="Run full cryptographic CRX3 verification and JS syntax checks",
     )
+    parser.add_argument(
+        "--amo-version",
+        help="Stage a Firefox browser extension for AMO using this release version",
+    )
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -362,6 +367,18 @@ def main() -> int:
     base_url = args.release_base_url.rstrip("/")
 
     check_js_syntax(ext_root)
+    if args.amo_version is not None:
+        if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){0,3}", args.amo_version):
+            parser.error("--amo-version must contain one to four numeric components")
+        base_manifest["version"] = args.amo_version
+        base_manifest["browser_specific_settings"]["gecko"].pop("update_url", None)
+        stage = ext_root / "dist" / "firefox-amo"
+        if not stage.resolve().is_relative_to(ext_root.resolve()):
+            parser.error("AMO staging path must be inside the extension directory")
+        stage_directory(ext_root, stage, base_manifest)
+        print(f"Prepared Firefox {args.amo_version} for AMO in {stage.relative_to(repo_root)}")
+        return 0
+
     openssl = find_openssl()
 
     default_key_path = repo_root / "work" / "keys" / "bytewarden-chromium.pem"

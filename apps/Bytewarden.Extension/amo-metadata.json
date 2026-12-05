@@ -1,0 +1,32 @@
+{
+  "slug": "bytewarden-desktop-companion",
+  "name": {
+    "en-US": "Bytewarden"
+  },
+  "summary": {
+    "en-US": "Fill passwords in Firefox using the independent Bytewarden desktop app.",
+    "zh-CN": "通过 Bytewarden 桌面应用在 Firefox 中填充密码。"
+  },
+  "description": {
+    "en-US": "Bytewarden is an open-source desktop companion for Firefox. It connects to the local Bytewarden GPUI app and fills credentials from your unlocked vault when you request it. It requires the desktop app and its native messaging registration. Bytewarden is an independent project.",
+    "zh-CN": "Bytewarden 是 Firefox 的开源桌面配套扩展。它连接本机 Bytewarden GPUI，按你的指令从已解锁的保险库填充凭据。使用前需要安装桌面应用并注册本机通信。Bytewarden 是独立项目。"
+  },
+  "categories": {
+    "firefox": [
+      "privacy-security"
+    ]
+  },
+  "homepage": {
+    "en-US": "https://github.com/ZHT0711/Bytewarden"
+  },
+  "support_url": {
+    "en-US": "https://github.com/ZHT0711/Bytewarden/issues"
+  },
+  "version": {
+    "license": "GPL-3.0-only",
+    "compatibility": [
+      "firefox"
+    ],
+    "approval_notes": "The files in this XPI are readable extension source. Bytewarden requires the independent Bytewarden GPUI desktop app and the native messaging host com.bytewarden.desktop. Use the project releases at https://github.com/ZHT0711/Bytewarden/releases and register browser integration in Settings > Security & Timeout. To test filling, use a test Bitwarden or Vaultwarden account with a test login entry. The browser package communicates with the local desktop app and does not itself contact the vault service."
+  }
+}
