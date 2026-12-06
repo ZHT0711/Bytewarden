@@ -214,8 +214,16 @@ mod unix_seal {
     use rand::{rngs::OsRng, RngCore};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    const UNIX_MAGIC: &[u8; 4] = b"BWU1";
+    const LEGACY_UNIX_MAGIC: &[u8; 4] = b"BWU1";
+    const UNIX_MAGIC: &[u8; 4] = b"BWU2";
+    const FILE_KEY: u8 = 1;
+    const KEYRING_KEY: u8 = 2;
     const KEY_FILE_NAME: &str = ".master.key";
+
+    struct MasterKey {
+        source: u8,
+        key: Zeroizing<[u8; 32]>,
+    }
 
     #[cfg(not(test))]
     fn try_secret_service_master_key(
@@ -298,20 +306,14 @@ mod unix_seal {
         status.success().then_some(fresh)
     }
 
-    fn load_or_create_master_key(
-        directory: &Path,
-        create: bool,
-        keyring: &mut impl FnMut(bool) -> Option<Zeroizing<[u8; 32]>>,
-    ) -> Result<Zeroizing<[u8; 32]>, ()> {
+    fn read_file_master_key(directory: &Path) -> Result<Option<Zeroizing<[u8; 32]>>, ()> {
         use std::os::unix::fs::OpenOptionsExt;
-        let key_path = directory.join(KEY_FILE_NAME);
         let own_uid = unsafe { libc::geteuid() };
-        // Preserve an existing file key when Secret Service later becomes available.
         // Validate the opened descriptor, not a prior path stat (symlink/replace race).
         match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&key_path)
+            .open(directory.join(KEY_FILE_NAME))
         {
             Ok(mut file) => {
                 let meta = file.metadata().map_err(|_| ())?;
@@ -325,38 +327,55 @@ mod unix_seal {
                 }
                 let mut raw = Zeroizing::new([0u8; 32]);
                 file.read_exact(&mut *raw).map_err(|_| ())?;
-                Ok(raw)
+                Ok(Some(raw))
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                // Neither a read nor an existing record may generate a replacement
-                // master key. In particular, a keyring outage must not silently
-                // create a weaker file key and strand the existing ciphertext.
-                let can_create = create && !has_protected_records(directory)?;
-                if let Some(key) = keyring(can_create) {
-                    return Ok(key);
-                }
-                if !can_create {
-                    return Err(());
-                }
-                fs::create_dir_all(directory).map_err(|_| ())?;
-                fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
-                    .map_err(|_| ())?;
-                let mut fresh = Zeroizing::new([0u8; 32]);
-                OsRng.fill_bytes(&mut *fresh);
-                let mut tmp = NamedTempFile::new_in(directory).map_err(|_| ())?;
-                fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))
-                    .map_err(|_| ())?;
-                tmp.write_all(&*fresh).map_err(|_| ())?;
-                tmp.as_file().sync_all().map_err(|_| ())?;
-                // Never overwrite another writer's newly established key.
-                tmp.persist_noclobber(&key_path).map_err(|_| ())?;
-                File::open(directory)
-                    .and_then(|dir| dir.sync_all())
-                    .map_err(|_| ())?;
-                Ok(fresh)
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(_) => Err(()),
         }
+    }
+
+    fn load_or_create_master_key(
+        directory: &Path,
+        create: bool,
+        keyring: &mut impl FnMut(bool) -> Option<Zeroizing<[u8; 32]>>,
+    ) -> Result<MasterKey, ()> {
+        // Preserve an existing file key when Secret Service later becomes available.
+        if let Some(key) = read_file_master_key(directory)? {
+            return Ok(MasterKey {
+                source: FILE_KEY,
+                key,
+            });
+        }
+        // Neither a read nor an existing record may generate a replacement
+        // master key or silently strand ciphertext during a keyring outage.
+        let can_create = create && !has_protected_records(directory)?;
+        if let Some(key) = keyring(can_create) {
+            return Ok(MasterKey {
+                source: KEYRING_KEY,
+                key,
+            });
+        }
+        if !can_create {
+            return Err(());
+        }
+        fs::create_dir_all(directory).map_err(|_| ())?;
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).map_err(|_| ())?;
+        let mut fresh = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *fresh);
+        let mut tmp = NamedTempFile::new_in(directory).map_err(|_| ())?;
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600)).map_err(|_| ())?;
+        tmp.write_all(&*fresh).map_err(|_| ())?;
+        tmp.as_file().sync_all().map_err(|_| ())?;
+        // Never overwrite another writer's newly established key.
+        tmp.persist_noclobber(directory.join(KEY_FILE_NAME))
+            .map_err(|_| ())?;
+        File::open(directory)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|_| ())?;
+        Ok(MasterKey {
+            source: FILE_KEY,
+            key: fresh,
+        })
     }
 
     fn has_protected_records(directory: &Path) -> Result<bool, ()> {
@@ -422,14 +441,16 @@ mod unix_seal {
         if input_bytes.is_empty() || input_bytes.len() as u64 > MAX_STATE_BYTES {
             return Err(());
         }
-        if !encrypt && (input_bytes.len() <= 4 + 12 + 16 || &input_bytes[..4] != UNIX_MAGIC) {
-            return Err(());
-        }
-        let master = load_or_create_master_key(directory, encrypt, &mut keyring)?;
-        let derived = derive_record_key(&master, entropy_bytes);
-        let cipher = Aes256Gcm::new_from_slice(&*derived).map_err(|_| ())?;
-
         if encrypt {
+            let master = load_or_create_master_key(directory, true, &mut keyring)?;
+            let derived = derive_record_key(&master.key, entropy_bytes);
+            let cipher = Aes256Gcm::new_from_slice(&*derived).map_err(|_| ())?;
+            let mut header = Vec::with_capacity(5);
+            header.extend_from_slice(UNIX_MAGIC);
+            header.push(master.source);
+            // Bind the format and key source, even if both sources contain equal keys.
+            let mut aad = header.clone();
+            aad.extend_from_slice(entropy_bytes);
             let mut nonce_bytes = [0u8; 12];
             OsRng.fill_bytes(&mut nonce_bytes);
             let ct = cipher
@@ -437,43 +458,79 @@ mod unix_seal {
                     Nonce::from_slice(&nonce_bytes),
                     Payload {
                         msg: input_bytes,
-                        aad: entropy_bytes,
+                        aad: &aad,
                     },
                 )
                 .map_err(|_| ())?;
-            let mut out = Vec::with_capacity(4 + 12 + ct.len());
-            out.extend_from_slice(UNIX_MAGIC);
+            let mut out = Vec::with_capacity(5 + 12 + ct.len());
+            out.extend_from_slice(&header);
             out.extend_from_slice(&nonce_bytes);
             out.extend_from_slice(&ct);
-            Ok(Zeroizing::new(out))
-        } else {
-            let nonce = Nonce::from_slice(&input_bytes[4..16]);
-            let payload = Payload {
+            return Ok(Zeroizing::new(out));
+        }
+        if input_bytes.len() <= 4 + 12 + 16 {
+            return Err(());
+        }
+        if &input_bytes[..4] == UNIX_MAGIC {
+            if input_bytes.len() <= 5 + 12 + 16 {
+                return Err(());
+            }
+            // BWU2 reads use exactly the authenticated source; no creation, fallback
+            // or opportunistic migration. A file may coexist with a keyring record.
+            let master = match input_bytes[4] {
+                FILE_KEY => read_file_master_key(directory)?.ok_or(())?,
+                KEYRING_KEY => keyring(false).ok_or(())?,
+                _ => return Err(()),
+            };
+            let derived = derive_record_key(&master, entropy_bytes);
+            let mut aad = input_bytes[..5].to_vec();
+            aad.extend_from_slice(entropy_bytes);
+            let pt = Aes256Gcm::new_from_slice(&*derived)
+                .map_err(|_| ())?
+                .decrypt(
+                    Nonce::from_slice(&input_bytes[5..17]),
+                    Payload {
+                        msg: &input_bytes[17..],
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| ())?;
+            return Ok(Zeroizing::new(pt));
+        }
+        if &input_bytes[..4] != LEGACY_UNIX_MAGIC {
+            return Err(());
+        }
+        // Compatibility reads only. Old BWU1 writers could switch to a keyring
+        // after creating a file key; try existing keys, never create or rewrite.
+        let master = load_or_create_master_key(directory, false, &mut keyring)?;
+        let derived = derive_record_key(&master.key, entropy_bytes);
+        let cipher = Aes256Gcm::new_from_slice(&*derived).map_err(|_| ())?;
+        let nonce = Nonce::from_slice(&input_bytes[4..16]);
+        let pt = match cipher.decrypt(
+            nonce,
+            Payload {
                 msg: &input_bytes[16..],
                 aad: entropy_bytes,
-            };
-            let pt = match cipher.decrypt(nonce, payload) {
-                Ok(pt) => pt,
-                Err(_) => {
-                    // Old versions could switch to a keyring after creating a file
-                    // key. Recover such mixed BWU1 records by authenticated trial,
-                    // read-only; never replace keys or rewrite records on a load.
-                    let alternate = keyring(false).ok_or(())?;
-                    let key = derive_record_key(&alternate, entropy_bytes);
-                    Aes256Gcm::new_from_slice(&*key)
-                        .map_err(|_| ())?
-                        .decrypt(
-                            nonce,
-                            Payload {
-                                msg: &input_bytes[16..],
-                                aad: entropy_bytes,
-                            },
-                        )
-                        .map_err(|_| ())?
-                }
-            };
-            Ok(Zeroizing::new(pt))
-        }
+            },
+        ) {
+            Ok(pt) => pt,
+            Err(_) if master.source == FILE_KEY => {
+                let alternate = keyring(false).ok_or(())?;
+                let key = derive_record_key(&alternate, entropy_bytes);
+                Aes256Gcm::new_from_slice(&*key)
+                    .map_err(|_| ())?
+                    .decrypt(
+                        nonce,
+                        Payload {
+                            msg: &input_bytes[16..],
+                            aad: entropy_bytes,
+                        },
+                    )
+                    .map_err(|_| ())?
+            }
+            Err(_) => return Err(()),
+        };
+        Ok(Zeroizing::new(pt))
     }
 
     #[cfg(test)]
@@ -612,16 +669,25 @@ fn load_protected_bounded(
         Err(_) => return Err(()),
     };
     if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > limit {
-        let _ = fs::remove_file(path);
         return Ok(None);
     }
-    let file = OpenOptions::new().read(true).open(path).map_err(|_| ())?;
-    let mut encrypted = Vec::with_capacity(metadata.len() as usize);
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|_| ())?;
+    let opened = file.metadata().map_err(|_| ())?;
+    if !opened.is_file() || opened.len() > limit {
+        return Ok(None);
+    }
+    let mut encrypted = Vec::with_capacity(opened.len() as usize);
     file.take(limit + 1)
         .read_to_end(&mut encrypted)
         .map_err(|_| ())?;
     if encrypted.len() as u64 > limit {
-        let _ = fs::remove_file(path);
         return Ok(None);
     }
     let directory = path.parent().ok_or(())?;
@@ -1054,6 +1120,52 @@ mod tests {
         drop(held);
         assert!(remove_session_tokens_at(root, identity));
         assert!(!path.exists() && !marker.exists());
+    }
+
+    #[test]
+    fn oversized_records_are_preserved_for_explicit_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("synthetic.bin");
+        let marker = directory.path().join("synthetic.revoked");
+        let digest = account_digest("synthetic-account");
+        let ciphertext = [0x5a; 128];
+        fs::write(&path, ciphertext).unwrap();
+        assert!(load_protected_bounded(&path, &digest, &marker, 64)
+            .unwrap()
+            .is_none());
+        assert_eq!(fs::read(path).unwrap(), ciphertext);
+    }
+
+    #[test]
+    fn unexpected_directories_are_rejected_without_removal() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("synthetic.bin");
+        let marker = directory.path().join("synthetic.revoked");
+        fs::create_dir(&path).unwrap();
+        assert!(
+            load_protected_bounded(&path, &account_digest("synthetic"), &marker, 64)
+                .unwrap()
+                .is_none()
+        );
+        assert!(path.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn record_symlinks_are_rejected_without_unlinking_recovery_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("synthetic.bin");
+        let target = directory.path().join("recovery-data");
+        let marker = directory.path().join("synthetic.revoked");
+        fs::write(&target, b"synthetic recovery ciphertext").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(
+            load_protected_bounded(&path, &account_digest("synthetic"), &marker, 64)
+                .unwrap()
+                .is_none()
+        );
+        assert!(fs::symlink_metadata(path).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(target).unwrap(), b"synthetic recovery ciphertext");
     }
 
     #[test]

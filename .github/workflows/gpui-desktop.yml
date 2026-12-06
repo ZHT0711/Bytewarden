@@ -67,6 +67,11 @@ jobs:
             ~/.cargo/git
           key: gpui-desktop-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/Bytewarden.Gpui/Cargo.lock') }}
 
+      - name: Native Unix cache security regressions
+        run: |
+          CARGO_TARGET_DIR="$PWD/apps/Bytewarden.Gpui/target" \
+            cargo test --locked -p bytewarden-core --lib local_cache::
+
       - name: Build GPUI
         run: cargo build --locked --release --manifest-path apps/Bytewarden.Gpui/Cargo.toml
 
