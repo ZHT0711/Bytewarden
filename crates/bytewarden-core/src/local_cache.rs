@@ -462,7 +462,13 @@ mod unix_seal {
                     let key = derive_record_key(&alternate, entropy_bytes);
                     Aes256Gcm::new_from_slice(&*key)
                         .map_err(|_| ())?
-                        .decrypt(nonce, payload)
+                        .decrypt(
+                            nonce,
+                            Payload {
+                                msg: &input_bytes[16..],
+                                aad: entropy_bytes,
+                            },
+                        )
                         .map_err(|_| ())?
                 }
             };
