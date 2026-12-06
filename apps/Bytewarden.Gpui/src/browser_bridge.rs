@@ -243,7 +243,28 @@ struct SecretPayload {
     profile_fields: Option<serde_json::Map<String, Value>>,
 }
 
+impl Drop for SecretPayload {
+    fn drop(&mut self) {
+        // Card/identity values must also be wiped when an authorization expires.
+        if let Some(fields) = self.profile_fields.as_mut() {
+            for value in fields.values_mut() {
+                if let Value::String(text) = value {
+                    text.zeroize();
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BrowserAccessScope {
+    account_id: String,
+    generation: u64,
+    bridge_generation: u64,
+}
+
 pub struct PendingBrowserApproval {
+    scope: BrowserAccessScope,
     pub item_id: String,
     pub item_name: String,
     pub username: String,
@@ -259,6 +280,7 @@ pub struct PendingBrowserApproval {
 pub struct BrowserBridgeState {
     pub host_registered: bool,
     pub connected_clients: usize,
+    access_generation: u64,
     pub pending_approval: Option<PendingBrowserApproval>,
     #[cfg(any(windows, unix))]
     server: Option<ipc_pipe::BridgeServer>,
@@ -270,6 +292,7 @@ impl Default for BrowserBridgeState {
         Self {
             host_registered: is_firefox_host_registered(),
             connected_clients: 0,
+            access_generation: 0,
             pending_approval: None,
             #[cfg(any(windows, unix))]
             server: None,
@@ -649,6 +672,24 @@ enum InboundBridgeEvent {
 }
 
 impl VaultPreview {
+    fn browser_access_scope(&self) -> Option<BrowserAccessScope> {
+        if !self.settings.browser_integration
+            || self.closing
+            || self.lock_queued
+            || !self.client.ready()
+            || self.client.session_transition_pending
+            || self.client.state() != Session::Unlocked
+            || self.client.overview.is_none()
+        {
+            return None;
+        }
+        Some(BrowserAccessScope {
+            account_id: self.client.active()?.id.clone(),
+            generation: self.client.generation,
+            bridge_generation: self.browser_bridge.access_generation,
+        })
+    }
+
     pub(crate) fn sync_browser_bridge_service(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.browser_bridge.host_registered = is_firefox_host_registered();
         if !self.settings.browser_integration || self.closing {
@@ -697,8 +738,14 @@ impl VaultPreview {
         }
     }
 
-    pub(crate) fn stop_browser_bridge(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn invalidate_browser_access(&mut self, cx: &mut Context<Self>) {
+        self.browser_bridge.access_generation =
+            self.browser_bridge.access_generation.wrapping_add(1);
         self.cancel_browser_approval(cx);
+    }
+
+    pub(crate) fn stop_browser_bridge(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_browser_access(cx);
         self.browser_bridge.task = None;
         self.browser_bridge.connected_clients = 0;
         #[cfg(any(windows, unix))]
@@ -1362,6 +1409,19 @@ impl VaultPreview {
             return;
         }
 
+        let Some(scope) = weak
+            .update(app, |this, _| this.browser_access_scope())
+            .ok()
+            .flatten()
+        else {
+            let _ = responder.send(Self::serialize_err(
+                req_id,
+                "sessionChanged",
+                "请等待保险库就绪后重试",
+            ));
+            return;
+        };
+
         enum AuthPlan {
             Direct {
                 bg: gpui::BackgroundExecutor,
@@ -1447,7 +1507,9 @@ impl VaultPreview {
                     "copy_totp" => "复制动态验证码",
                     _ => "自动填充登录凭据",
                 };
+                this.cancel_browser_approval(cx);
                 this.browser_bridge.pending_approval = Some(PendingBrowserApproval {
+                    scope: scope.clone(),
                     item_id: item.id.clone(),
                     item_name: item.name.clone(),
                     username: item.subtitle.clone(),
@@ -1507,6 +1569,19 @@ impl VaultPreview {
                 Err(_) => Err("已取消授权".into()),
             },
         };
+
+        if !matches!(
+            weak.update(app, |this, _| this.browser_access_scope().as_ref()
+                == Some(&scope)),
+            Ok(true)
+        ) {
+            let _ = responder.send(Self::serialize_err(
+                req_id,
+                "sessionChanged",
+                "保险库状态已变化，请重试",
+            ));
+            return;
+        }
 
         match secret_res {
             Ok(secret) => {
@@ -1760,9 +1835,14 @@ impl VaultPreview {
     }
 
     pub(crate) fn approve_browser_request(&mut self, cx: &mut Context<Self>) {
+        let current_scope = self.browser_access_scope();
         let Some(modal) = self.browser_bridge.pending_approval.as_mut() else {
             return;
         };
+        if current_scope.as_ref() != Some(&modal.scope) {
+            self.cancel_browser_approval(cx);
+            return;
+        }
         if modal.busy {
             return;
         }
@@ -1780,6 +1860,7 @@ impl VaultPreview {
         modal.busy = true;
         modal.error = None;
         let item_id = modal.item_id.clone();
+        let approval_id = modal.password_input.entity_id();
         let bg = cx.background_executor().clone();
         cx.notify();
 
@@ -1788,29 +1869,48 @@ impl VaultPreview {
                 .spawn(async move { decrypt_secret_payload(&item_id, &password) })
                 .await;
             let _ = weak.update(app, |this, cx| {
-                let Some(modal) = this.browser_bridge.pending_approval.as_mut() else {
-                    return;
-                };
-                modal.busy = false;
-                match res {
-                    Ok(secret) => {
-                        if let Some(mut finished) = this.browser_bridge.pending_approval.take() {
-                            finished
-                                .password_input
-                                .update(cx, |input, cx| input.set("", cx));
-                            if let Some(tx) = finished.reply.take() {
-                                let _ = tx.send(Ok(secret));
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        modal.error = Some(err);
-                    }
-                }
-                cx.notify();
+                this.finish_browser_approval(approval_id, res, cx);
             });
         })
         .detach();
+    }
+
+    fn finish_browser_approval(
+        &mut self,
+        approval_id: gpui::EntityId,
+        result: Result<SecretPayload, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(modal) = self.browser_bridge.pending_approval.as_ref() else {
+            return;
+        };
+        // Cancelled work cannot complete a newer approval, even for the same item.
+        if modal.password_input.entity_id() != approval_id {
+            return;
+        }
+        if self.browser_access_scope().as_ref() != Some(&modal.scope) {
+            self.cancel_browser_approval(cx);
+            return;
+        }
+        match result {
+            Ok(secret) => {
+                if let Some(mut finished) = self.browser_bridge.pending_approval.take() {
+                    finished
+                        .password_input
+                        .update(cx, |input, cx| input.set("", cx));
+                    if let Some(tx) = finished.reply.take() {
+                        let _ = tx.send(Ok(secret));
+                    }
+                }
+            }
+            Err(err) => {
+                if let Some(modal) = self.browser_bridge.pending_approval.as_mut() {
+                    modal.busy = false;
+                    modal.error = Some(err);
+                }
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn render_browser_approval_modal(&self, cx: &mut Context<Self>) -> Div {
@@ -1997,7 +2097,7 @@ fn decrypt_secret_payload(item_id: &str, master_password: &str) -> Result<Secret
                 _ => None,
             };
             if let Some(k) = key {
-                profile_map.insert(k.into(), Value::String(field.value.clone()));
+                profile_map.insert(k.into(), Value::String(std::mem::take(&mut field.value)));
             }
             field.value.zeroize();
         }
@@ -2139,6 +2239,19 @@ impl VaultPreview {
             return;
         }
 
+        let Some(scope) = weak
+            .update(app, |this, _| this.browser_access_scope())
+            .ok()
+            .flatten()
+        else {
+            let _ = responder.send(Self::serialize_err(
+                req_id,
+                "sessionChanged",
+                "请等待保险库就绪后重试",
+            ));
+            return;
+        };
+
         enum ProfilePlan {
             Direct(gpui::BackgroundExecutor),
             Hello {
@@ -2202,7 +2315,9 @@ impl VaultPreview {
                     password_input.read(cx).focus(window);
                 }
                 let origin_host = extract_url_host(&tab_url).unwrap_or_else(|| "当前网页".into());
+                this.cancel_browser_approval(cx);
                 this.browser_bridge.pending_approval = Some(PendingBrowserApproval {
+                    scope: scope.clone(),
                     item_id: item.id.clone(),
                     item_name: item.name.clone(),
                     username: item.subtitle.clone(),
@@ -2257,14 +2372,27 @@ impl VaultPreview {
             },
         };
 
+        if !matches!(
+            weak.update(app, |this, _| this.browser_access_scope().as_ref()
+                == Some(&scope)),
+            Ok(true)
+        ) {
+            let _ = responder.send(Self::serialize_err(
+                req_id,
+                "sessionChanged",
+                "保险库状态已变化，请重试",
+            ));
+            return;
+        }
+
         match res {
-            Ok(secret) => {
+            Ok(mut secret) => {
                 let kind = if item.item_type == 3 {
                     "card"
                 } else {
                     "identity"
                 };
-                let fields = Value::Object(secret.profile_fields.unwrap_or_default());
+                let fields = Value::Object(secret.profile_fields.take().unwrap_or_default());
                 let out = Self::serialize_ok(
                     req_id,
                     json!({
@@ -3570,6 +3698,10 @@ mod unix_pipe {
         }
     }
 }
+
+#[cfg(all(test, feature = "test-support"))]
+#[path = "browser_bridge_security_tests.rs"]
+mod security_tests;
 
 #[cfg(test)]
 mod tests {

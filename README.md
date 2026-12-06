@@ -23,13 +23,16 @@ Bytewarden 是以 Rust 为核心的 Bitwarden 兼容客户端。桌面端以 GPU
 > [!IMPORTANT]
 > **使用本项目时，请将任何缺陷或功能建议直接反馈至 [本仓库 Issue](https://github.com/ZHT0711/Bytewarden/issues)，请勿通过官方 Bitwarden 支持渠道提交。** <br>
 > **本项目仍处于早期开发预览阶段，请勿将其作为真实密码库的唯一客户端。**
+> 安全问题请先阅读 [漏洞报告与维护政策](SECURITY.md)，不要在公开 Issue 上传密码、令牌或保险库；[威胁模型](docs/THREAT-MODEL.md) 与 [产品验收台账](docs/PRODUCT-READINESS.md) 区分当前措施和未完成门禁。
 
 <br>
 
 ## 架构概览
 
-- `crates/bytewarden-core`：安全与业务核心，通过 C ABI 供 WinUI 调用。
-- `apps/Bytewarden.WinUI`：WinUI 3 / Windows App SDK、Fluent 导航和 Mica 窗口。
+- `crates/bytewarden-core`：共用安全与业务核心，提供原生接口。
+- `apps/Bytewarden.Gpui`：当前桌面开发主线。
+- `apps/Bytewarden.Extension`：与桌面核心联动的浏览器扩展。
+- `apps/Bytewarden.WinUI`：Windows 历史预览与对照实现；下文 WinUI 专项测试不等于当前 GPUI 验收。
 - `scripts/build-rust-core.ps1`：定位已安装的 MSVC 和 Windows SDK，生成 x64 Rust DLL。
 - 官方 SDK 固定为 `sdk-internal` 提交 `56c7617b23501af70221094cdee59e10b2a9d8d2`，本仓库采用 GPL-3.0 许可（参见 [`LICENSE`](LICENSE) 与 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。
 
