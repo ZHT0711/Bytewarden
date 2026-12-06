@@ -16,6 +16,7 @@
   let menuOpen = false;
   let repositionRaf = 0;
   let listenersBound = false;
+  let fillGeneration = 0;
 
   const USERNAME_HINTS = /user|email|login|account|acct|phone|mobile|id|账号|邮箱|手机|用户名/i;
   const OTP_HINTS = /otp|totp|2fa|mfa|token|auth.?code|verify|verification|验证码|动态码|安全码/i;
@@ -28,8 +29,16 @@
   function confirmFillOnPage() {
     // A sandbox without allow-same-origin keeps location.href but has an opaque origin.
     if (globalThis.origin === "null") return false;
-    return location.protocol !== "http:" || globalThis.confirm(
+    if (location.protocol === "http:" && !globalThis.confirm(
       `当前页面 ${location.hostname} 使用未加密的 HTTP，填入的信息可能被窃取。是否仍要填充？`
+    )) return false;
+    // Cross-origin ancestors are deliberately unreadable. Without the full
+    // saved-URI match policy here, require explicit consent for these frames.
+    try {
+      if (window.top === window || window.top.location.origin === location.origin) return true;
+    } catch {}
+    return globalThis.confirm(
+      `当前输入框位于嵌入页面 ${location.hostname}，与顶层网页的来源不同。请确认信任此嵌入页面，是否仍要填充？`
     );
   }
 
@@ -378,6 +387,7 @@
   }
 
   function hideOverlay() {
+    fillGeneration++;
     menuOpen = false;
     unbindViewportListeners();
     if (shadow) {
@@ -458,6 +468,7 @@
   }
 
   function renderBadgeForInput(input) {
+    if (activeInput !== input) fillGeneration++;
     activeInput = input;
     ensureOverlay();
     const root = shadow.getElementById("bw-root");
@@ -490,10 +501,12 @@
     if (!root) return;
     const existing = root.querySelector(".bw-popover");
     if (existing) {
+      fillGeneration++;
       existing.remove();
       menuOpen = false;
       return;
     }
+    const generation = ++fillGeneration;
     menuOpen = true;
     const pop = document.createElement("div");
     pop.className = "bw-popover";
@@ -505,6 +518,11 @@
     pop.appendChild(head);
 
     const res = await sendRuntimeMessage({ type: "bw:inline_query", url: location.href });
+    if (generation !== fillGeneration || !menuOpen || !root.isConnected) return;
+    if (res && res.error === "sessionChanged") {
+      hideOverlay();
+      return;
+    }
 
     const state = res && res.state ? res.state : { session: "offline" };
     if (!state.desktopRunning || state.session === "offline") {
@@ -590,6 +608,8 @@
         const targetInput = activeInput;
         genRow.addEventListener("click", async (e) => {
           if (!e.isTrusted || !confirmFillOnPage()) return;
+          const generation = fillGeneration;
+          const expectedOrigin = location.origin;
           const gen = await sendRuntimeMessage({
             type: "bw:native",
             command: "generate_password",
@@ -601,8 +621,9 @@
               symbols: true,
             },
           });
-          if (gen && gen.ok && gen.data && gen.data.value) {
-            setNativeControlValue(targetInput, gen.data.value);
+          if (generation === fillGeneration && expectedOrigin === location.origin &&
+              gen && gen.ok && gen.data && gen.data.value &&
+              setNativeControlValue(targetInput, gen.data.value)) {
             await sendRuntimeMessage({ type: "bw:copy_secret", text: gen.data.value });
           }
           hideOverlay();

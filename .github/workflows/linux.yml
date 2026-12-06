@@ -69,6 +69,7 @@ jobs:
           node --check apps/Bytewarden.Extension/background.js
           node --check apps/Bytewarden.Extension/content.js
           node --test scripts/test-extension-security.mjs
+          python3 scripts/test-extension-release.py
       - name: Build Linux x86_64 GPUI release and self-signed extensions
         env:
           BYTEWARDEN_CHROMIUM_PEM: ${{ secrets.BYTEWARDEN_CHROMIUM_PEM }}

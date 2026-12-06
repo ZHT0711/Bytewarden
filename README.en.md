@@ -13,6 +13,7 @@ Bytewarden is an unofficial, Bitwarden-compatible desktop client with a Rust cor
 
 > [!IMPORTANT]
 > This is an early development preview, not a replacement for your only vault client or backup. Bytewarden is not affiliated with Bitwarden, Inc. Report Bytewarden issues here, not through official Bitwarden support.
+> For vulnerabilities, read [SECURITY.md](SECURITY.md) before sharing details. See the [threat model](docs/THREAT-MODEL.md) and [readiness ledger](docs/PRODUCT-READINESS.md) for implemented protections and remaining gates.
 
 ## What works in the preview
 
@@ -28,7 +29,9 @@ Bytewarden is an unofficial, Bitwarden-compatible desktop client with a Rust cor
 | Path | Role |
 | --- | --- |
 | [`crates/bytewarden-core`](crates/bytewarden-core) | Rust core and C ABI for the desktop app |
-| [`apps/Bytewarden.WinUI`](apps/Bytewarden.WinUI) | Windows desktop client (.NET 10 / Windows App SDK) |
+| [`apps/Bytewarden.Gpui`](apps/Bytewarden.Gpui) | Active native desktop development line |
+| [`apps/Bytewarden.Extension`](apps/Bytewarden.Extension) | Browser companion using the native core |
+| [`apps/Bytewarden.WinUI`](apps/Bytewarden.WinUI) | Legacy Windows preview/reference; its tests do not establish GPUI readiness |
 | [`tests`](tests) | Managed checks, native interop and the local synthetic fixture server |
 | [`scripts`](scripts) | Build, UI acceptance and performance tooling |
 

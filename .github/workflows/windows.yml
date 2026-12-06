@@ -269,8 +269,20 @@ jobs:
           if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'GPUI release executable was not produced.' }
           $stage = Join-Path $env:GITHUB_WORKSPACE 'work/gpui-release'
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          python scripts/test-extension-release.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/package-extensions.py --self-test
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/verify-extension-release.py --payload apps/Bytewarden.Extension/dist/firefox --flavor firefox
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/verify-extension-release.py --payload apps/Bytewarden.Extension/dist/chromium --flavor chromium
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($flavor in @('firefox', 'chromium')) {
+            $env:BYTEWARDEN_EXTENSION_URL = ([Uri](Join-Path $env:GITHUB_WORKSPACE "apps/Bytewarden.Extension/dist/$flavor/")).AbsoluteUri
+            node --test scripts/test-extension-security.mjs
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          Remove-Item Env:BYTEWARDEN_EXTENSION_URL
           Copy-Item -LiteralPath $binary -Destination (Join-Path $stage 'Bytewarden-GPUI-Preview.exe')
           Copy-Item -LiteralPath 'apps/Bytewarden.Gpui/README.md' -Destination (Join-Path $stage 'README.md')
           $extStage = Join-Path $stage 'Extension'

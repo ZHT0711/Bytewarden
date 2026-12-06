@@ -651,6 +651,7 @@ impl VaultPreview {
     }
 
     pub fn clear_account_view(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_browser_access(cx);
         self.favicon_cache.clear();
         let retired = self.favicon_cache.take_retired();
         if !retired.is_empty() {

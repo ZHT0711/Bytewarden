@@ -7,13 +7,14 @@ function sendRuntime(payload) {
 
 async function copySecret(text) {
   if (!text) return false;
+  const generation = popupGeneration;
   const nativeRes = await sendRuntime({
     type: "bw:native",
     command: "copy_clipboard",
     payload: { text },
     timeoutMs: 2500,
   }).catch(() => null);
-  return !!(nativeRes && nativeRes.ok);
+  return generation === popupGeneration && !!(nativeRes && nativeRes.ok);
 }
 
 let activeTab = null;
@@ -21,6 +22,26 @@ let currentState = null;
 let searchDebounce = null;
 let toastTimer = null;
 let kbSelectedIndex = 0;
+let popupGeneration = 0;
+let stateRevision = 0;
+let vaultRequest = 0;
+let profilesRequest = 0;
+let generatorRequest = 0;
+
+function clearPrivateView() {
+  clearTimeout(searchDebounce);
+  for (const id of ["list-tab-matches", "list-results", "list-cards", "list-identities"]) {
+    $(id).replaceChildren();
+  }
+  for (const id of ["search-input", "new-name", "new-username", "new-password", "new-uri", "pin-unlock-input"]) {
+    $(id).value = "";
+  }
+  $("new-password").type = "password";
+  $("gen-output").textContent = "";
+  $("toast").textContent = "";
+  $("toast").classList.add("hidden");
+  kbSelectedIndex = 0;
+}
 
 function syncKeyboardHighlight() {
   const rows = Array.from(
@@ -49,14 +70,22 @@ function showToast(text) {
 }
 
 async function nativeCall(command, payload = {}) {
-  return sendRuntime({
+  const generation = popupGeneration;
+  const res = await sendRuntime({
     type: "bw:native",
     command,
     payload,
-  });
+  }).catch(() => ({ ok: false, message: "桌面端连接已断开" }));
+  return generation === popupGeneration ? res : { ok: false, error: "sessionChanged" };
 }
 
 function renderState(state, rawError = null) {
+  stateRevision++;
+  const scopeKeys = ["accountId", "accountEmail", "session", "desktopRunning", "enabled"];
+  if (scopeKeys.some(key => currentState?.[key] !== state?.[key])) {
+    popupGeneration++;
+    clearPrivateView();
+  }
   currentState = state;
   const viewOffline = $("view-offline");
   const viewLocked = $("view-locked");
@@ -281,10 +310,13 @@ function createProfileRow(item, kind) {
 
 async function refreshVaultList() {
   if (!currentState || currentState.session !== "unlocked") return;
+  const request = ++vaultRequest;
+  const generation = popupGeneration;
   const query = $("search-input").value.trim();
   const url = activeTab && activeTab.url ? activeTab.url : "";
   const res = await nativeCall("query_logins", { url, query, limit: 35 });
-  if (!res || !res.ok || !res.data) return;
+  if (request !== vaultRequest || generation !== popupGeneration ||
+      query !== $("search-input").value.trim() || !res || !res.ok || !res.data) return;
 
   const tabMatches = res.data.tabMatches || [];
   const results = res.data.results || [];
@@ -322,8 +354,10 @@ async function refreshVaultList() {
 
 async function refreshProfilesList() {
   if (!currentState || currentState.session !== "unlocked") return;
+  const request = ++profilesRequest;
+  const generation = popupGeneration;
   const res = await nativeCall("query_autofill_profiles", {});
-  if (!res || !res.ok || !res.data) return;
+  if (request !== profilesRequest || generation !== popupGeneration || !res || !res.ok || !res.data) return;
   const cards = res.data.cards || [];
   const identities = res.data.identities || [];
 
@@ -341,6 +375,9 @@ async function refreshProfilesList() {
 }
 
 async function refreshGeneratedPassword() {
+  const request = ++generatorRequest;
+  const generation = popupGeneration;
+  $("gen-output").textContent = "";
   const passphrase = $("gen-passphrase").checked;
   const res = await nativeCall("generate_password", {
     passphrase,
@@ -354,6 +391,7 @@ async function refreshGeneratedPassword() {
     capitalize: true,
     includeNumber: true,
   });
+  if (request !== generatorRequest || generation !== popupGeneration) return "";
   if (res && res.ok && res.data && res.data.value) {
     $("gen-output").textContent = res.data.value;
     return res.data.value;
@@ -511,6 +549,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
   $("btn-gen-fill").addEventListener("click", async () => {
+    const generation = popupGeneration;
     const text = $("gen-output").textContent;
     if (activeTab && activeTab.id != null && text) {
       let target;
@@ -521,6 +560,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           type: "bw:fill_generated_password", password: text, expectedOrigin: target.origin,
         }, { frameId: 0 })
         .catch(() => null);
+      if (generation !== popupGeneration) return;
       if (!filled || !filled.ok) {
         showToast("目标页面已变更或无法填充");
         return;
@@ -541,9 +581,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   $("btn-read-form").addEventListener("click", async () => {
     if (!activeTab || activeTab.id == null) return;
+    const generation = popupGeneration;
     const snap = await browser.tabs
-      .sendMessage(activeTab.id, { type: "bw:inspect_page_form" })
+      .sendMessage(activeTab.id, { type: "bw:inspect_page_form" }, { frameId: 0 })
       .catch(() => null);
+    if (generation !== popupGeneration) return;
     if (snap) {
       if (snap.username) $("new-username").value = snap.username;
       if (snap.password) $("new-password").value = snap.password;
@@ -579,7 +621,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
+  const revision = stateRevision;
   const init = await browser.runtime.sendMessage({ type: "bw:get_state" }).catch(() => null);
+  if (revision !== stateRevision) return;
   if (init && init.state) {
     renderState(init.state, init.rawError);
   } else {

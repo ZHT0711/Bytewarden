@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Bytewarden",
-  "version": "0.2.0",
+  "version": "0.2.3",
   "description": "与 Bytewarden 原生桌面端实时联动的极速、零内存常驻密码填充扩展。",
   "browser_specific_settings": {
     "gecko": {

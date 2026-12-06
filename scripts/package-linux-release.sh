@@ -15,6 +15,10 @@ if [[ ! -f "$BIN_PATH" ]]; then
 fi
 
 python3 scripts/package-extensions.py --self-test
+python3 scripts/verify-extension-release.py --payload apps/Bytewarden.Extension/dist/firefox --flavor firefox
+python3 scripts/verify-extension-release.py --payload apps/Bytewarden.Extension/dist/chromium --flavor chromium
+BYTEWARDEN_EXTENSION_URL="file://$REPO_ROOT/apps/Bytewarden.Extension/dist/firefox/" node --test scripts/test-extension-security.mjs
+BYTEWARDEN_EXTENSION_URL="file://$REPO_ROOT/apps/Bytewarden.Extension/dist/chromium/" node --test scripts/test-extension-security.mjs
 
 OUT_DIR="$REPO_ROOT/work/linux-dist"
 BUNDLE_NAME="Bytewarden-GPUI-linux-x86_64"
