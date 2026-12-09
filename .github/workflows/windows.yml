@@ -3,6 +3,11 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      nightly:
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -184,6 +189,8 @@ jobs:
         with:
           name: Bytewarden-unsigned-msix-x64
           path: ${{ steps.preview.outputs.path }}
+          # Zero keeps the repository default on ordinary validation runs.
+          retention-days: ${{ inputs.nightly && 7 || 0 }}
           if-no-files-found: error
   gpui-preview:
     runs-on: windows-2025
@@ -300,4 +307,17 @@ jobs:
         with:
           name: Bytewarden-GPUI-Preview-windows-x64
           path: ${{ steps.gpui-preview.outputs.path }}
+          # Zero keeps the repository default on ordinary validation runs.
+          retention-days: ${{ inputs.nightly && 7 || 0 }}
+          if-no-files-found: error
+
+      - name: Upload verified browser development packages
+        if: inputs.nightly || github.event_name == 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Bytewarden-browser-nightly
+          path: |
+            apps/Bytewarden.Extension/bytewarden-firefox.zip
+            apps/Bytewarden.Extension/bytewarden-chromium-unpacked.zip
+          retention-days: 7
           if-no-files-found: error
