@@ -121,34 +121,52 @@
     return true;
   }
 
-  function findFormPair(seedInput) {
+  function isGeneratedPasswordField(target) {
+    if (!(target instanceof HTMLInputElement)) return false;
+    const tokens = (target.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
+    // Some sites mask OTP and payment inputs too. For a revealed password
+    // (type=text), require the field to explicitly declare its password purpose.
+    if (tokens.includes("one-time-code") || tokens.some(token => token.startsWith("cc-"))) return false;
+    return target.type === "password" || (target.type === "text" &&
+      (tokens.includes("new-password") || tokens.includes("current-password")));
+  }
+
+  function fillGeneratedPassword(target, password) {
+    // Recheck the destination at delivery, not just when opening the generator.
+    return isGeneratedPasswordField(target) && target.isConnected && setNativeControlValue(target, password);
+  }
+
+  function findFormPair(seedInput, includeOtp = false) {
     const scope =
       (seedInput && (seedInput.form || seedInput.closest("form, [role='dialog'], section, div"))) ||
       document;
-    const allInputs = Array.from(document.querySelectorAll("input")).filter(isVisibleControl);
-    const scopedInputs = Array.from(scope.querySelectorAll("input")).filter(isVisibleControl);
-    const pool = scopedInputs.length > 0 ? scopedInputs : allInputs;
+    const scopedInputs = Array.from(scope.querySelectorAll("input"));
+    let allInputs = scope === document ? scopedInputs : null;
+    const pageInputs = () => (allInputs ??= Array.from(document.querySelectorAll("input")));
+    // Preserve scoped-then-document order. Only measure controls that could
+    // actually match; never cache their geometry across a form change.
+    const findVisible = (matches) => {
+      const eligible = el => matches(el) && isVisibleControl(el);
+      return scopedInputs.find(eligible) || (scope !== document && pageInputs().find(eligible)) || null;
+    };
 
-    let passwordEl =
-      (seedInput && isPasswordField(seedInput) ? seedInput : null) ||
-      pool.find(isPasswordField) ||
-      allInputs.find(isPasswordField) ||
-      null;
+    const passwordEl =
+      (seedInput && isPasswordField(seedInput) ? seedInput : null) || findVisible(isPasswordField);
 
     let usernameEl = null;
     if (seedInput && isLikelyUsernameField(seedInput) && seedInput !== passwordEl) {
       usernameEl = seedInput;
-    } else if (passwordEl) {
-      const idx = allInputs.indexOf(passwordEl);
-      for (let i = idx - 1; i >= 0; i--) {
-        const candidate = allInputs[i];
+    } else if (passwordEl && isVisibleControl(passwordEl)) {
+      const inputs = pageInputs();
+      for (let i = inputs.indexOf(passwordEl) - 1; i >= 0; i--) {
+        const candidate = inputs[i];
         const t = (candidate.type || "text").toLowerCase();
         if (
           ["text", "email", "tel", ""].includes(t) &&
           !SEARCH_OR_NON_LOGIN.test(candidate.name || "") &&
           !OTP_HINTS.test(candidate.name || "")
         ) {
-          if (!passwordEl.form || candidate.form === passwordEl.form) {
+          if ((!passwordEl.form || candidate.form === passwordEl.form) && isVisibleControl(candidate)) {
             usernameEl = candidate;
             break;
           }
@@ -156,11 +174,9 @@
       }
     }
 
-    const otpEl =
-      (seedInput && isOtpField(seedInput) ? seedInput : null) ||
-      pool.find(isOtpField) ||
-      allInputs.find(isOtpField) ||
-      null;
+    const otpEl = includeOtp
+      ? ((seedInput && isOtpField(seedInput) ? seedInput : null) || findVisible(isOtpField))
+      : null;
 
     return { usernameEl, passwordEl, otpEl };
   }
@@ -592,7 +608,7 @@
           pop.appendChild(row);
         }
       }
-      if (isPasswordField(activeInput)) {
+      if (isGeneratedPasswordField(activeInput)) {
         const genRow = document.createElement("button");
         genRow.type = "button";
         genRow.className = "bw-item";
@@ -623,7 +639,7 @@
           });
           if (generation === fillGeneration && expectedOrigin === location.origin &&
               gen && gen.ok && gen.data && gen.data.value &&
-              setNativeControlValue(targetInput, gen.data.value)) {
+              fillGeneratedPassword(targetInput, gen.data.value)) {
             await sendRuntimeMessage({ type: "bw:copy_secret", text: gen.data.value });
           }
           hideOverlay();
@@ -718,7 +734,7 @@
       const seed =
         (document.activeElement instanceof HTMLInputElement ? document.activeElement : null) ||
         activeInput;
-      const { usernameEl, passwordEl, otpEl } = findFormPair(seed);
+      const { usernameEl, passwordEl, otpEl } = findFormPair(seed, Boolean(msg.totp));
       let filled = false;
       if (usernameEl && msg.username) {
         filled = setNativeControlValue(usernameEl, msg.username) || filled;
@@ -744,11 +760,13 @@
     }
 
     if (msg.type === "bw:fill_generated_password") {
-      const target =
-        (document.activeElement instanceof HTMLInputElement ? document.activeElement : null) ||
-        activeInput;
-      const filled = !!(target && setNativeControlValue(target, msg.password));
-      sendResponse({ ok: filled });
+      // The badge can own focus inside its closed shadow root. Do not fall
+      // back to a previously focused password box when a different control is active.
+      const focused = document.activeElement;
+      const target = hostEl && focused === hostEl ? activeInput : focused;
+      sendResponse(fillGeneratedPassword(target, msg.password)
+        ? { ok: true }
+        : { ok: false, error: "noPasswordField" });
       return false;
     }
 

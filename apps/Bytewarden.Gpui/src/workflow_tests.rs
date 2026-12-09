@@ -311,3 +311,187 @@ fn palette_jump_clears_stale_search_and_keeps_archived_target_in_projection(
         });
     }
 }
+
+#[gpui::test]
+fn lock_shortcut_revokes_inputs_and_dismisses_the_command_palette(cx: &mut TestAppContext) {
+    let (view, cx) = window(cx);
+    view.update(cx, |view, cx| {
+        ready(view);
+        cx.notify();
+    });
+    let (palette_key, lock_key) = if cfg!(target_os = "macos") {
+        ("cmd-k", "cmd-l")
+    } else {
+        ("ctrl-k", "ctrl-l")
+    };
+    cx.simulate_keystrokes(palette_key);
+    cx.simulate_input("synthetic palette search");
+    let retained = view.update(cx, |view, cx| {
+        assert!(view.ui.palette_open);
+        assert_eq!(
+            view.ui.palette_input.read(cx).value(),
+            "synthetic palette search"
+        );
+        // initial_state has no production observers; populate their mirrored state.
+        view.ui.palette_query = "synthetic palette search".into();
+        view.query = "synthetic vault search".into();
+        view.client
+            .search
+            .update(cx, |input, cx| input.set("synthetic vault search", cx));
+        // Keep a synthetic worker in flight. Lock must clear the UI immediately,
+        // without touching the native vault or waiting for the worker.
+        view.client.busy = Some("synthetic operation");
+        (view.ui.palette_input.clone(), view.client.search.clone())
+    });
+    cx.simulate_keystrokes(lock_key);
+    view.read_with(cx, |view, cx| {
+        assert!(view.lock_queued);
+        assert!(!view.ui.palette_open);
+        assert!(view.ui.palette_spring.is_settled());
+        assert_eq!(view.ui.palette_spring.target(), 0.);
+        assert!(view.ui.palette_query.is_empty());
+        assert!(view.query.is_empty());
+        assert!(retained.0.read(cx).value().is_empty());
+        assert!(retained.1.read(cx).value().is_empty());
+    });
+}
+
+#[gpui::test]
+fn locking_during_a_bulk_reprompt_wipes_its_retained_input_before_any_paint(
+    gpui: &mut TestAppContext,
+) {
+    let (view, cx) = window(gpui);
+    view.update(cx, |view, cx| {
+        ready(view);
+        view.client.overview.as_mut().unwrap().items[0].reprompt = true;
+        view.toggle_selection(cx);
+        view.toggle_selected_id("alpha", cx);
+        view.begin_selection_action(SelectionAction::Item(ItemAction::Archive), None, cx);
+        assert!(view.selection.pending.is_some() && view.selection.needs_password);
+        let retained = view.selection_password.clone();
+        retained.update(cx, |input, cx| input.set("synthetic-reprompt", cx));
+        view.client.busy = Some("synthetic operation");
+        view.request_lock(cx);
+        // Assert inside this same controller update, before any scheduled render.
+        assert!(view.selection.pending.is_none());
+        assert!(!view.selection.active && !view.selection.needs_password);
+        assert!(retained.read(cx).value().is_empty());
+        assert!(view.lock_queued);
+    });
+}
+
+#[gpui::test]
+#[ignore = "manual synthetic folder-switch timing; use --ignored --nocapture"]
+fn measure_synthetic_folder_switches(gpui: &mut TestAppContext) {
+    use std::hint::black_box;
+    let (view, cx) = window(gpui);
+    view.update(cx, |view, _| {
+        ready(view);
+        let scopes: Vec<_> = (0..251).map(|f| format!("fixture-folder-{f:03}")).collect();
+        for size in [10_000usize, 50_000] {
+            let rows = (0..size).map(|i| {
+                let mut row = item(&format!("synthetic-{:06}", (i * 7919) % size), i % 19 == 0);
+                row.deleted = i % 29 == 0;
+                row.item_type = (i % 8 + 1) as u8;
+                row.folder_id = Some(scopes[i % scopes.len()].clone());
+                row
+            }).collect();
+            view.client.set_overview(Overview {
+                items: rows, folders: vec![], last_sync: String::new(), failures: 0, read_only: false,
+            });
+            let mut times = [Vec::new(),Vec::new(),Vec::new()];
+            let mut checksum = 0usize;
+            for _ in 0..7 {
+                // Start from the real default view, with the global sort already established.
+                view.index_generation = None;
+                view.client.selected_folder = None;
+                view.invalidate_query();
+                black_box(view.indices());
+                for (phase, visits) in [1, 1, 96].into_iter().enumerate() {
+                    let start = Instant::now();
+                    for i in 0..visits {
+                        let folder = scopes[(phase + i * 37) % scopes.len()].clone();
+                        view.client.selected_folder = Some(folder);
+                        view.invalidate_query();
+                        let ids = view.indices();
+                        let chips = view.current_vault_type_counts();
+                        assert_eq!(ids.len(), chips[0]);
+                        checksum += black_box(ids.len() + chips[1]);
+                    }
+                    times[phase].push(start.elapsed().as_nanos() / visits as u128);
+                }
+            }
+            for values in &mut times { values.sort_unstable(); }
+            eprintln!("synthetic folder switch, {size} items, 251 folders: median first={} us, second={} us, warm={} us/switch; checksum={checksum}",times[0][3]/1000,times[1][3]/1000,times[2][3]/1000);
+        }
+    });
+}
+
+#[gpui::test]
+fn folder_projections_and_chips_match_the_full_scan_across_scopes_and_sorts(
+    gpui: &mut TestAppContext,
+) {
+    let (view, cx) = window(gpui);
+    view.update(cx, |view, cx| {
+        ready(view);
+        let mut rows = Vec::new();
+        for i in 0..64usize {
+            let mut row = item(&format!("synthetic-{i}"), i % 5 == 0);
+            row.name = format!("label-{}", i % 7);
+            row.revision_date = format!("2026-02-{:02}", i % 17 + 1);
+            row.item_type = (i % 10) as u8; // include unknown kinds
+            row.deleted = i % 7 == 0;
+            row.favorite = i % 3 == 0;
+            row.folder_id = [None, Some(""), Some("alpha"), Some("beta")][i % 4].map(str::to_owned);
+            rows.push(row);
+        }
+        view.client.set_overview(Overview {
+            items: rows,
+            folders: vec![],
+            last_sync: String::new(),
+            failures: 0,
+            read_only: false,
+        });
+        for sort in [Sort::NameAsc, Sort::Recent, Sort::NameDesc, Sort::Oldest] {
+            view.sort = sort;
+            for scope in ["alpha", "", "missing", "beta"] {
+                for (filter, query) in [
+                    (Filter::All, ""),
+                    (Filter::Trash, ""),
+                    (Filter::Archived, "name:label"),
+                    (Filter::Favorites, ""),
+                    (Filter::Kind(2), "-name:label-1"),
+                ] {
+                    view.filter = filter;
+                    view.query = query.into();
+                    view.client.selected_folder = None;
+                    view.invalidate_query();
+                    let global = view.indices();
+                    let rows = &view.client.overview.as_ref().unwrap().items;
+                    let expected = global
+                        .iter()
+                        .copied()
+                        .filter(|&i| rows[i].folder_id.as_deref().unwrap_or("") == scope)
+                        .collect::<Vec<_>>();
+                    let mut counts = [0usize; 9];
+                    for r in rows.iter().filter(|r| {
+                        !r.deleted && !r.archived && r.folder_id.as_deref().unwrap_or("") == scope
+                    }) {
+                        counts[0] += 1;
+                        if (1..=8).contains(&r.item_type) {
+                            counts[r.item_type as usize] += 1;
+                        }
+                    }
+                    view.client.selected_folder = Some(scope.into());
+                    view.invalidate_query();
+                    assert_eq!(&*view.indices(), expected.as_slice());
+                    assert_eq!(view.current_vault_type_counts(), counts);
+                }
+            }
+        }
+        assert!(view.search_index.indexed_folder_rows("alpha").is_some());
+        view.clear_account_view(cx);
+        assert!(view.search_index.indexed_folder_rows("alpha").is_none());
+        assert_eq!(view.current_vault_type_counts(), [0; 9]);
+    });
+}

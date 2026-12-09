@@ -190,7 +190,7 @@ impl VaultPreview {
                     empty_state(
                         glyph::SHIELD,
                         "选择一个条目查看详情",
-                        "点击左侧列表中的任意条目，或按 Ctrl+K 快速检索。",
+                        "点击左侧列表中的任意条目，或打开命令面板快速检索。",
                     ),
                 ))
             };
@@ -360,7 +360,13 @@ impl VaultPreview {
                                     .text_size(px(font::CAPTION))
                                     .child(glyph_icon(glyph::EDIT, 12.))
                                     .child("编辑")
-                                    .tooltip(|_, cx| make_tooltip("编辑条目", Some("Ctrl+E"), cx))
+                                    .tooltip(|_, cx| {
+                                        make_tooltip(
+                                            "编辑条目",
+                                            Some(crate::shortcuts::EDIT_ITEM),
+                                            cx,
+                                        )
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| this.edit_item(cx))),
                             )
                         })
@@ -878,7 +884,7 @@ impl VaultPreview {
                                 "copy-totp",
                                 if copied { glyph::CHECK } else { glyph::COPY },
                                 "复制验证码",
-                                Some("Ctrl+Shift+T"),
+                                Some(crate::shortcuts::QUICK_COPY_TOTP),
                             )
                             .when(copied, |b| {
                                 b.relative()
@@ -1373,7 +1379,9 @@ impl VaultPreview {
                         } else {
                             "保存"
                         })
-                        .tooltip(|_, cx| make_tooltip("保存修改", Some("Ctrl+S"), cx))
+                        .tooltip(|_, cx| {
+                            make_tooltip("保存修改", Some(crate::shortcuts::SAVE_EDITOR), cx)
+                        })
                         .on_click(cx.listener(|this, _, _, cx| this.save_editor(cx))),
                     ),
             )

@@ -64,10 +64,13 @@ impl VaultPreview {
             .flex_shrink_0()
             .when(minimal_navigation, |el| {
                 el.child(
-                    icon_btn("titlebar-menu", glyph::MENU, "打开导航菜单", Some("Ctrl+B"))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)),
-                        ),
+                    icon_btn(
+                        "titlebar-menu",
+                        glyph::MENU,
+                        "打开导航菜单",
+                        Some(crate::shortcuts::TOGGLE_SIDEBAR),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx))),
                 )
             })
             .child(
@@ -157,8 +160,14 @@ impl VaultPreview {
                             .font_family(family::MONO)
                             .text_color(hex(pal.text_secondary))
                             .hover(move |s| s.bg(hex(pal.hover)).text_color(hex(pal.text)))
-                            .child("Ctrl+K")
-                            .tooltip(|_, cx| make_tooltip("打开命令面板", Some("Ctrl+K"), cx))
+                            .child(crate::shortcuts::OPEN_COMMAND_PALETTE)
+                            .tooltip(|_, cx| {
+                                make_tooltip(
+                                    "打开命令面板",
+                                    Some(crate::shortcuts::OPEN_COMMAND_PALETTE),
+                                    cx,
+                                )
+                            })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_command_palette(window, cx);
@@ -212,7 +221,7 @@ impl VaultPreview {
                             .text_size(px(10.5))
                             .font_family(family::MONO)
                             .text_color(hex(pal.text_secondary))
-                            .child("Ctrl+K"),
+                            .child(crate::shortcuts::OPEN_COMMAND_PALETTE),
                     )
                 })
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -326,7 +335,9 @@ impl VaultPreview {
                                 .bg(hex(dot)),
                         )
                     })
-                    .tooltip(move |_, cx| make_tooltip(sync_tooltip.clone(), Some("Ctrl+R"), cx))
+                    .tooltip(move |_, cx| {
+                        make_tooltip(sync_tooltip.clone(), Some(crate::shortcuts::SYNC), cx)
+                    })
                     .on_click(
                         cx.listener(|this, _, window, cx| this.sync_or_reconnect(window, cx)),
                     ),
@@ -335,8 +346,13 @@ impl VaultPreview {
 
         if session == Session::Unlocked && self.client.form.is_none() {
             actions = actions.child(
-                icon_btn("titlebar-lock", glyph::LOCK, "锁定保险库", Some("Ctrl+L"))
-                    .on_click(cx.listener(|this, _, _, cx| this.request_lock(cx))),
+                icon_btn(
+                    "titlebar-lock",
+                    glyph::LOCK,
+                    "锁定保险库",
+                    Some(crate::shortcuts::LOCK),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.request_lock(cx))),
             );
         }
 
@@ -345,7 +361,7 @@ impl VaultPreview {
                 "titlebar-shortcuts",
                 glyph::KEYBOARD,
                 "快捷键指南",
-                Some("Ctrl+/"),
+                Some(crate::shortcuts::SHOW_SHORTCUTS),
             )
             .on_click(cx.listener(|this, _, _, cx| this.toggle_shortcuts_modal(cx))),
         );

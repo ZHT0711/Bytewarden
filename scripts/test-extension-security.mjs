@@ -200,14 +200,17 @@ test('late status snapshots cannot overwrite a newer account notification', asyn
 });
 
 function contentHarness({ protocol = 'https:', opaque = false, confirmed = false, frame = 'top' } = {}) {
+  const inputs = [];
+  let layoutReads = 0;
   class Input {
+    isConnected = true;
     value = '';
     type = 'password';
     focus() {}
     closest() { return null; }
     dispatchEvent() {}
-    getAttribute() { return ''; }
-    getBoundingClientRect() { return { width: 100, height: 30 }; }
+    getAttribute(name) { return name === 'autocomplete' ? (this.autocomplete || '') : ''; }
+    getBoundingClientRect() { layoutReads++; return { width: this.width ?? 100, height: 30 }; }
   }
   const field = new Input();
   const onMessage = event();
@@ -221,18 +224,81 @@ function contentHarness({ protocol = 'https:', opaque = false, confirmed = false
   const context = vm.createContext({
     origin: opaque ? 'null' : pageOrigin,
     confirm() { confirmations++; return confirmed; },
-    window: frameWindow, document: { activeElement: field, addEventListener() {}, querySelectorAll() { return []; } },
+    window: frameWindow, document: { activeElement: field, addEventListener() {}, querySelectorAll() { return inputs; } },
     browser: { runtime: { id: 'test-extension', onMessage } },
     location: { origin: pageOrigin, protocol, hostname: 'good.example', href: `${pageOrigin}/login` },
     HTMLInputElement: Input, HTMLSelectElement: class {}, Event: class {}, InputEvent: class {},
   });
   vm.runInContext(content, context);
-  return { field, get confirmations() { return confirmations; }, send: msg => {
+  return { field, inputs, Input, get layoutReads() { return layoutReads; }, get confirmations() { return confirmations; }, send: msg => {
     let response;
     onMessage.listener(msg, { id: 'test-extension' }, value => { response = value; });
     return response;
   } };
 }
+
+test('login fill and form inspection skip layout reads for unrelated controls', t => {
+  const counts = [];
+  for (const unrelated of [20, 1000]) {
+    for (const kind of ['fill', 'inspect']) {
+      const h = contentHarness();
+      const make = (type, name, extras = {}) => Object.assign(new h.Input(), { type, name }, extras);
+      const username = make('email', 'username', { value: 'fixture-user' });
+      const collapsed = make('email', 'username', { width: 0 });
+      const otp = make('tel', 'verification', { autocomplete: 'one-time-code' });
+      const local = [username, collapsed, h.field, otp];
+      const form = { querySelectorAll: () => local };
+      for (const field of local) field.form = form;
+      h.field.value = 'fixture-password';
+      h.inputs.push(...Array.from({ length: unrelated }, () => make('search', 'search')), ...local);
+
+      if (kind === 'fill') {
+        assert.equal(h.send({ type: 'bw:perform_fill', expectedOrigin: 'https://good.example',
+          username: 'fixture-filled', password: 'fixture-new', totp: '123456' }).ok, true);
+        assert.equal(username.value, 'fixture-filled');
+        assert.equal(collapsed.value, '');
+        assert.equal(h.field.value, 'fixture-new');
+        assert.equal(otp.value, '123456');
+      } else {
+        const result = h.send({ type: 'bw:inspect_page_form' });
+        assert.equal(result.username, 'fixture-user');
+        assert.equal(result.password, 'fixture-password');
+      }
+      t.diagnostic(kind + ': ' + h.layoutReads + ' geometry reads for ' + h.inputs.length + ' inputs');
+      counts.push(h.layoutReads);
+    }
+  }
+  assert.ok(counts.every(n => n < 12), 'geometry reads should depend on relevant fields, not page size');
+});
+
+test('login discovery preserves form ownership, scoped OTP priority and document fallback', () => {
+  const h = contentHarness();
+  const make = (type, autocomplete = '') => Object.assign(new h.Input(), { type, autocomplete });
+  const form = { querySelectorAll: () => [h.field, scopedOtp] };
+  const externalUser = Object.assign(make('email'), { form }); // outside the form, but associated with it
+  const otherUser = Object.assign(make('email'), { form: {} });
+  const earlierOtp = make('tel', 'one-time-code');
+  const scopedOtp = Object.assign(make('tel', 'one-time-code'), { form });
+  h.field.form = form;
+  h.inputs.push(earlierOtp, externalUser, otherUser, h.field, scopedOtp);
+  const message = { type: 'bw:perform_fill', expectedOrigin: 'https://good.example',
+    username: 'fixture-user', password: 'fixture-pw', totp: '123456' };
+  assert.equal(h.send(message).ok, true);
+  assert.equal(externalUser.value, 'fixture-user');
+  assert.equal(otherUser.value, '');
+  assert.equal(earlierOtp.value, '');
+  assert.equal(scopedOtp.value, '123456');
+
+  // With an explicitly marked username in focus and no local password,
+  // preserve the existing document fallback rather than silently dropping the fill.
+  h.field.type = 'text';
+  h.field.autocomplete = 'username';
+  const externalPassword = make('password');
+  h.inputs.push(externalPassword);
+  assert.equal(h.send({ ...message, totp: '' }).ok, true);
+  assert.equal(h.field.value, 'fixture-user');
+  assert.equal(externalPassword.value, 'fixture-pw');
+});
 
 test('content script rejects stale or missing origins before accessing the form', () => {
   const h = contentHarness();
@@ -373,6 +439,21 @@ test('popup generator fills the top frame with an origin and copies only after s
   assert.match(h.node('toast').textContent, /已填入/);
 });
 
+test('popup generator fills only an eligible focused password box and explains a refusal', async () => {
+  for (const [type, autocomplete, connected, allowed] of [
+    ['search', '', true, false], ['text', 'username', true, false],
+    ['password', 'one-time-code', true, false], ['password', 'cc-csc', true, false],
+    ['password', '', false, false], ['text', 'section-signup new-password', true, true],
+  ]) {
+    const h = await popupHarness();
+    Object.assign(h.page.field, { type, autocomplete, isConnected: connected });
+    await h.fill();
+    assert.equal(h.page.field.value, allowed ? 'synthetic-generated' : '');
+    assert.equal(h.nativeCalls.some(c => c.command === 'copy_clipboard'), allowed);
+    if (!allowed) assert.match(h.node('toast').textContent, /请先点选网页中的密码框/);
+  }
+});
+
 test('popup generator never copies or reports success when a destination rejects filling', async () => {
   for (const options of [{ rejectFill: true }, { url: 'https://other.example/login' }, { url: 'file:///private' }]) {
     const h = await popupHarness(options);
@@ -453,6 +534,46 @@ test('popup ignores in-flight vault, profile, generator and form replies after l
     assert.equal(h.node('new-password').value, '');
     assert.equal(h.node('list-results').children.length, 0);
     assert.equal(h.node('list-cards').children.length, 0);
+  }
+});
+
+test('new-login generator keeps the draft masked and separate from the generator tab', async () => {
+  const h = await popupHarness();
+  h.state(popupUnlocked);
+  h.node('gen-output').textContent = 'synthetic-existing-preview';
+  h.browser.runtime.sendMessage = async () => ({ ok: true, data: { value: 'synthetic-draft' } });
+  await h.node('btn-new-gen').handlers.click();
+  assert.equal(h.node('new-password').value, 'synthetic-draft');
+  assert.equal(h.node('new-password').type, 'password');
+  assert.equal(h.node('gen-output').textContent, 'synthetic-existing-preview');
+});
+
+test('new-login generator does not overwrite a newer edit, import, request or session', async () => {
+  for (const action of ['edit', 'import', 'generate-again', 'lock']) {
+    const h = await popupHarness();
+    h.state(popupUnlocked);
+    const delayed = deferred();
+    h.browser.runtime.sendMessage = () => delayed.promise;
+    const pending = h.node('btn-new-gen').handlers.click();
+    let expected = '';
+    if (action === 'edit') {
+      h.node('new-password').value = expected = 'synthetic-typed';
+      h.node('new-password').handlers.input();
+    } else if (action === 'import') {
+      h.browser.tabs.sendMessage = async () => ({ password: 'synthetic-import' });
+      await h.node('btn-read-form').handlers.click();
+      expected = 'synthetic-import';
+    } else if (action === 'generate-again') {
+      h.browser.runtime.sendMessage = async () => ({ ok: true, data: { value: 'synthetic-new' } });
+      await h.node('btn-new-gen').handlers.click();
+      expected = 'synthetic-new';
+    } else {
+      h.state({ ...popupUnlocked, session: 'locked' });
+    }
+    delayed.resolve({ ok: true, data: { value: 'synthetic-old' } });
+    await pending;
+    assert.equal(h.node('new-password').value, expected, action);
+    assert.equal(h.node('gen-output').textContent, '', action);
   }
 });
 

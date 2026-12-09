@@ -107,7 +107,7 @@ impl VaultPreview {
                 title: "新建保险库条目".into(),
                 subtitle: "在当前保险库创建登录、笔记或银行卡".into(),
                 icon_glyph: glyph::ADD,
-                shortcut: Some("Ctrl+N"),
+                shortcut: Some(crate::shortcuts::NEW_ITEM),
                 item_type: None,
                 action: PaletteAction::NewItem,
             });
@@ -139,7 +139,7 @@ impl VaultPreview {
                 .into(),
                 subtitle: "从服务器拉取最新加密数据".into(),
                 icon_glyph: glyph::SYNC,
-                shortcut: Some("Ctrl+R"),
+                shortcut: Some(crate::shortcuts::SYNC),
                 item_type: None,
                 action: PaletteAction::Sync,
             });
@@ -149,7 +149,7 @@ impl VaultPreview {
                 title: "立即锁定保险库".into(),
                 subtitle: "清除内存中的解密密钥".into(),
                 icon_glyph: glyph::LOCK,
-                shortcut: Some("Ctrl+L"),
+                shortcut: Some(crate::shortcuts::LOCK),
                 item_type: None,
                 action: PaletteAction::Lock,
             });
@@ -235,7 +235,7 @@ impl VaultPreview {
             title: "快捷键指南".into(),
             subtitle: "查看全部键盘快捷键".into(),
             icon_glyph: glyph::KEYBOARD,
-            shortcut: Some("Ctrl+/"),
+            shortcut: Some(crate::shortcuts::SHOW_SHORTCUTS),
             item_type: None,
             action: PaletteAction::ShowShortcuts,
         });
