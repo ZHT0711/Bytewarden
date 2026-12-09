@@ -15,12 +15,17 @@ on:
       - 'Cargo.toml'
       - 'rust-toolchain.toml'
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      nightly:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: gpui-desktop-${{ github.ref }}
+  group: gpui-desktop-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -99,4 +104,6 @@ jobs:
         with:
           name: Bytewarden-GPUI-${{ matrix.platform }}-${{ matrix.arch }}
           path: dist/gpui/*
+          # Zero keeps the repository default on ordinary validation runs.
+          retention-days: ${{ inputs.nightly && 7 || 0 }}
           if-no-files-found: error
