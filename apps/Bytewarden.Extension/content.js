@@ -136,34 +136,37 @@
     return isGeneratedPasswordField(target) && target.isConnected && setNativeControlValue(target, password);
   }
 
-  function findFormPair(seedInput) {
+  function findFormPair(seedInput, includeOtp = false) {
     const scope =
       (seedInput && (seedInput.form || seedInput.closest("form, [role='dialog'], section, div"))) ||
       document;
-    const allInputs = Array.from(document.querySelectorAll("input")).filter(isVisibleControl);
-    const scopedInputs = Array.from(scope.querySelectorAll("input")).filter(isVisibleControl);
-    const pool = scopedInputs.length > 0 ? scopedInputs : allInputs;
+    const scopedInputs = Array.from(scope.querySelectorAll("input"));
+    let allInputs = scope === document ? scopedInputs : null;
+    const pageInputs = () => (allInputs ??= Array.from(document.querySelectorAll("input")));
+    // Preserve scoped-then-document order. Only measure controls that could
+    // actually match; never cache their geometry across a form change.
+    const findVisible = (matches) => {
+      const eligible = el => matches(el) && isVisibleControl(el);
+      return scopedInputs.find(eligible) || (scope !== document && pageInputs().find(eligible)) || null;
+    };
 
-    let passwordEl =
-      (seedInput && isPasswordField(seedInput) ? seedInput : null) ||
-      pool.find(isPasswordField) ||
-      allInputs.find(isPasswordField) ||
-      null;
+    const passwordEl =
+      (seedInput && isPasswordField(seedInput) ? seedInput : null) || findVisible(isPasswordField);
 
     let usernameEl = null;
     if (seedInput && isLikelyUsernameField(seedInput) && seedInput !== passwordEl) {
       usernameEl = seedInput;
-    } else if (passwordEl) {
-      const idx = allInputs.indexOf(passwordEl);
-      for (let i = idx - 1; i >= 0; i--) {
-        const candidate = allInputs[i];
+    } else if (passwordEl && isVisibleControl(passwordEl)) {
+      const inputs = pageInputs();
+      for (let i = inputs.indexOf(passwordEl) - 1; i >= 0; i--) {
+        const candidate = inputs[i];
         const t = (candidate.type || "text").toLowerCase();
         if (
           ["text", "email", "tel", ""].includes(t) &&
           !SEARCH_OR_NON_LOGIN.test(candidate.name || "") &&
           !OTP_HINTS.test(candidate.name || "")
         ) {
-          if (!passwordEl.form || candidate.form === passwordEl.form) {
+          if ((!passwordEl.form || candidate.form === passwordEl.form) && isVisibleControl(candidate)) {
             usernameEl = candidate;
             break;
           }
@@ -171,11 +174,9 @@
       }
     }
 
-    const otpEl =
-      (seedInput && isOtpField(seedInput) ? seedInput : null) ||
-      pool.find(isOtpField) ||
-      allInputs.find(isOtpField) ||
-      null;
+    const otpEl = includeOtp
+      ? ((seedInput && isOtpField(seedInput) ? seedInput : null) || findVisible(isOtpField))
+      : null;
 
     return { usernameEl, passwordEl, otpEl };
   }
@@ -733,7 +734,7 @@
       const seed =
         (document.activeElement instanceof HTMLInputElement ? document.activeElement : null) ||
         activeInput;
-      const { usernameEl, passwordEl, otpEl } = findFormPair(seed);
+      const { usernameEl, passwordEl, otpEl } = findFormPair(seed, Boolean(msg.totp));
       let filled = false;
       if (usernameEl && msg.username) {
         filled = setNativeControlValue(usernameEl, msg.username) || filled;

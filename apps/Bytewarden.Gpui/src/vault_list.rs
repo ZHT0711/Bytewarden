@@ -1,4 +1,4 @@
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::HashMap};
 
 use bytewarden_core::desktop::Item;
 use zeroize::Zeroize;
@@ -87,6 +87,62 @@ struct Span {
     end: u32,
 }
 
+/// Lazy, per-sort projections. Pay no grouping cost for an unscoped vault or
+/// a single folder lookup. Only folder IDs and source row numbers are retained.
+#[derive(Default)]
+enum FolderRows {
+    #[default]
+    Cold,
+    Seen,
+    Indexed {
+        ids: HashMap<String, usize>,
+        rows: Vec<Vec<usize>>,
+    },
+}
+
+impl FolderRows {
+    fn prepare(&mut self, order: &[usize], items: &[Item]) {
+        match self {
+            Self::Cold => *self = Self::Seen,
+            Self::Seen => {
+                // Read large Item structs and their folder IDs in source order. The
+                // sort-order pass then touches only small integer slots; no repeated
+                // hashing or random Item accesses while filling the ordered groups.
+                let mut ids = HashMap::<String, usize>::new();
+                let mut sizes = Vec::<usize>::new();
+                let mut slots = Vec::with_capacity(items.len());
+                for item in items {
+                    let id = item.folder_id.as_deref().unwrap_or("");
+                    let slot = match ids.get(id) {
+                        Some(&slot) => slot,
+                        None => {
+                            let slot = sizes.len();
+                            ids.insert(id.to_owned(), slot);
+                            sizes.push(0);
+                            slot
+                        }
+                    };
+                    slots.push(slot);
+                    sizes[slot] += 1;
+                }
+                let mut rows: Vec<_> = sizes.into_iter().map(Vec::with_capacity).collect();
+                for &i in order {
+                    rows[slots[i]].push(i);
+                }
+                *self = Self::Indexed { ids, rows };
+            }
+            Self::Indexed { .. } => {}
+        }
+    }
+
+    fn get(&self, folder: &str) -> Option<&[usize]> {
+        let Self::Indexed { ids, rows } = self else {
+            return None;
+        };
+        Some(ids.get(folder).map_or(&[], |&slot| rows[slot].as_slice()))
+    }
+}
+
 /// Contiguous-arena normalized display metadata and one lazily selected order per snapshot.
 /// Packs all lowercased `name`, `subtitle`, and `website_host` slices into a single `String`
 /// buffer (2 heap allocations for 10,000 items instead of 30,000), zeroized on drop.
@@ -97,6 +153,7 @@ pub struct Index {
     spans: Vec<Span>,
     order: Vec<usize>,
     sort: Option<Sort>,
+    folder_rows: FolderRows,
     palette: Option<(String, Vec<usize>)>,
 }
 
@@ -140,6 +197,7 @@ impl Index {
             spans,
             order: (0..items.len()).collect(),
             sort: None,
+            folder_rows: FolderRows::Cold,
             palette: None,
         }
     }
@@ -178,6 +236,11 @@ impl Index {
         self.palette.as_ref().map_or(&[], |(_, hits)| hits)
     }
 
+    /// None means no index has been built; Some(empty) is a known missing folder.
+    pub fn indexed_folder_rows(&self, folder: &str) -> Option<&[usize]> {
+        self.folder_rows.get(folder)
+    }
+
     pub fn visible(
         &mut self,
         items: &[Item],
@@ -205,9 +268,16 @@ impl Index {
                 order.then(a.id.cmp(&b.id)).then(i.cmp(j))
             });
             self.sort = Some(sort);
+            self.folder_rows = FolderRows::Cold;
         }
+        if folder.is_some() {
+            self.folder_rows.prepare(&self.order, items);
+        }
+        let indexed = folder.and_then(|f| self.folder_rows.get(f));
+        let scan_folder = folder.filter(|_| indexed.is_none());
         let parsed = parse_query(query);
-        self.order
+        indexed
+            .unwrap_or(&self.order)
             .iter()
             .copied()
             .filter(|index| {
@@ -215,7 +285,7 @@ impl Index {
                 if !category(item, filter) {
                     return false;
                 }
-                if !folder.is_none_or(|f| item.folder_id.as_deref().unwrap_or("") == f) {
+                if scan_folder.is_some_and(|f| item.folder_id.as_deref().unwrap_or("") != f) {
                     return false;
                 }
                 if parsed.is_empty() {

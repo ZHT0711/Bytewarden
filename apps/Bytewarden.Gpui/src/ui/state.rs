@@ -589,6 +589,7 @@ impl UiState {
         generation: u64,
         overview: Option<&bytewarden_core::desktop::Overview>,
         selected_folder: Option<&str>,
+        indexed_rows: Option<&[usize]>,
     ) -> [usize; 9] {
         let Some(overview) = overview else {
             return [0; 9];
@@ -609,17 +610,24 @@ impl UiState {
             return cache.scoped_type_counts;
         }
         let mut counts = [0usize; 9];
-        for item in &overview.items {
-            if item.deleted || item.archived {
-                continue;
+        let mut count = |item: &bytewarden_core::desktop::Item| {
+            if !item.deleted && !item.archived {
+                counts[0] += 1;
+                let kind = usize::from(item.item_type);
+                if (1..=8).contains(&kind) {
+                    counts[kind] += 1;
+                }
             }
-            if item.folder_id.as_deref().unwrap_or("") != folder_id {
-                continue;
+        };
+        if let Some(rows) = indexed_rows {
+            for &i in rows {
+                count(&overview.items[i]);
             }
-            counts[0] += 1;
-            let idx = usize::from(item.item_type);
-            if (1..=8).contains(&idx) {
-                counts[idx] += 1;
+        } else {
+            for item in &overview.items {
+                if item.folder_id.as_deref().unwrap_or("") == folder_id {
+                    count(item);
+                }
             }
         }
         cache.scoped_folder = Some(folder_id.to_owned());

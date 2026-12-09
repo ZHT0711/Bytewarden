@@ -40,6 +40,19 @@ const TYPE_CHIPS: &[(Filter, &str)] = &[
 ];
 
 impl VaultPreview {
+    pub(crate) fn current_vault_type_counts(&self) -> [usize; 9] {
+        let folder = self.client.selected_folder.as_deref();
+        let rows = folder
+            .filter(|_| self.index_generation == Some(self.client.overview_generation))
+            .and_then(|id| self.search_index.indexed_folder_rows(id));
+        self.ui.vault_type_counts(
+            self.client.overview_generation,
+            self.client.overview.as_ref(),
+            folder,
+            rows,
+        )
+    }
+
     pub fn render_vault_workspace(
         &mut self,
         indices: Rc<[usize]>,
@@ -112,11 +125,7 @@ impl VaultPreview {
                 .to_owned()
         };
 
-        let type_counts = self.ui.vault_type_counts(
-            self.client.overview_generation,
-            self.client.overview.as_ref(),
-            self.client.selected_folder.as_deref(),
-        );
+        let type_counts = self.current_vault_type_counts();
 
         // Compact single-row header above the list pane.
         let list_header = div()
