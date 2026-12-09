@@ -201,12 +201,13 @@ test('late status snapshots cannot overwrite a newer account notification', asyn
 
 function contentHarness({ protocol = 'https:', opaque = false, confirmed = false, frame = 'top' } = {}) {
   class Input {
+    isConnected = true;
     value = '';
     type = 'password';
     focus() {}
     closest() { return null; }
     dispatchEvent() {}
-    getAttribute() { return ''; }
+    getAttribute(name) { return name === 'autocomplete' ? (this.autocomplete || '') : ''; }
     getBoundingClientRect() { return { width: 100, height: 30 }; }
   }
   const field = new Input();
@@ -373,6 +374,21 @@ test('popup generator fills the top frame with an origin and copies only after s
   assert.match(h.node('toast').textContent, /已填入/);
 });
 
+test('popup generator fills only an eligible focused password box and explains a refusal', async () => {
+  for (const [type, autocomplete, connected, allowed] of [
+    ['search', '', true, false], ['text', 'username', true, false],
+    ['password', 'one-time-code', true, false], ['password', 'cc-csc', true, false],
+    ['password', '', false, false], ['text', 'section-signup new-password', true, true],
+  ]) {
+    const h = await popupHarness();
+    Object.assign(h.page.field, { type, autocomplete, isConnected: connected });
+    await h.fill();
+    assert.equal(h.page.field.value, allowed ? 'synthetic-generated' : '');
+    assert.equal(h.nativeCalls.some(c => c.command === 'copy_clipboard'), allowed);
+    if (!allowed) assert.match(h.node('toast').textContent, /请先点选网页中的密码框/);
+  }
+});
+
 test('popup generator never copies or reports success when a destination rejects filling', async () => {
   for (const options of [{ rejectFill: true }, { url: 'https://other.example/login' }, { url: 'file:///private' }]) {
     const h = await popupHarness(options);
@@ -453,6 +469,46 @@ test('popup ignores in-flight vault, profile, generator and form replies after l
     assert.equal(h.node('new-password').value, '');
     assert.equal(h.node('list-results').children.length, 0);
     assert.equal(h.node('list-cards').children.length, 0);
+  }
+});
+
+test('new-login generator keeps the draft masked and separate from the generator tab', async () => {
+  const h = await popupHarness();
+  h.state(popupUnlocked);
+  h.node('gen-output').textContent = 'synthetic-existing-preview';
+  h.browser.runtime.sendMessage = async () => ({ ok: true, data: { value: 'synthetic-draft' } });
+  await h.node('btn-new-gen').handlers.click();
+  assert.equal(h.node('new-password').value, 'synthetic-draft');
+  assert.equal(h.node('new-password').type, 'password');
+  assert.equal(h.node('gen-output').textContent, 'synthetic-existing-preview');
+});
+
+test('new-login generator does not overwrite a newer edit, import, request or session', async () => {
+  for (const action of ['edit', 'import', 'generate-again', 'lock']) {
+    const h = await popupHarness();
+    h.state(popupUnlocked);
+    const delayed = deferred();
+    h.browser.runtime.sendMessage = () => delayed.promise;
+    const pending = h.node('btn-new-gen').handlers.click();
+    let expected = '';
+    if (action === 'edit') {
+      h.node('new-password').value = expected = 'synthetic-typed';
+      h.node('new-password').handlers.input();
+    } else if (action === 'import') {
+      h.browser.tabs.sendMessage = async () => ({ password: 'synthetic-import' });
+      await h.node('btn-read-form').handlers.click();
+      expected = 'synthetic-import';
+    } else if (action === 'generate-again') {
+      h.browser.runtime.sendMessage = async () => ({ ok: true, data: { value: 'synthetic-new' } });
+      await h.node('btn-new-gen').handlers.click();
+      expected = 'synthetic-new';
+    } else {
+      h.state({ ...popupUnlocked, session: 'locked' });
+    }
+    delayed.resolve({ ok: true, data: { value: 'synthetic-old' } });
+    await pending;
+    assert.equal(h.node('new-password').value, expected, action);
+    assert.equal(h.node('gen-output').textContent, '', action);
   }
 });
 

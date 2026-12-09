@@ -311,3 +311,71 @@ fn palette_jump_clears_stale_search_and_keeps_archived_target_in_projection(
         });
     }
 }
+
+#[gpui::test]
+fn lock_shortcut_revokes_inputs_and_dismisses_the_command_palette(cx: &mut TestAppContext) {
+    let (view, cx) = window(cx);
+    view.update(cx, |view, cx| {
+        ready(view);
+        cx.notify();
+    });
+    let (palette_key, lock_key) = if cfg!(target_os = "macos") {
+        ("cmd-k", "cmd-l")
+    } else {
+        ("ctrl-k", "ctrl-l")
+    };
+    cx.simulate_keystrokes(palette_key);
+    cx.simulate_input("synthetic palette search");
+    let retained = view.update(cx, |view, cx| {
+        assert!(view.ui.palette_open);
+        assert_eq!(
+            view.ui.palette_input.read(cx).value(),
+            "synthetic palette search"
+        );
+        // initial_state has no production observers; populate their mirrored state.
+        view.ui.palette_query = "synthetic palette search".into();
+        view.query = "synthetic vault search".into();
+        view.client
+            .search
+            .update(cx, |input, cx| input.set("synthetic vault search", cx));
+        // Keep a synthetic worker in flight. Lock must clear the UI immediately,
+        // without touching the native vault or waiting for the worker.
+        view.client.busy = Some("synthetic operation");
+        (view.ui.palette_input.clone(), view.client.search.clone())
+    });
+    cx.simulate_keystrokes(lock_key);
+    view.read_with(cx, |view, cx| {
+        assert!(view.lock_queued);
+        assert!(!view.ui.palette_open);
+        assert!(view.ui.palette_spring.is_settled());
+        assert_eq!(view.ui.palette_spring.target(), 0.);
+        assert!(view.ui.palette_query.is_empty());
+        assert!(view.query.is_empty());
+        assert!(retained.0.read(cx).value().is_empty());
+        assert!(retained.1.read(cx).value().is_empty());
+    });
+}
+
+#[gpui::test]
+fn locking_during_a_bulk_reprompt_wipes_its_retained_input_before_any_paint(
+    gpui: &mut TestAppContext,
+) {
+    let (view, cx) = window(gpui);
+    view.update(cx, |view, cx| {
+        ready(view);
+        view.client.overview.as_mut().unwrap().items[0].reprompt = true;
+        view.toggle_selection(cx);
+        view.toggle_selected_id("alpha", cx);
+        view.begin_selection_action(SelectionAction::Item(ItemAction::Archive), None, cx);
+        assert!(view.selection.pending.is_some() && view.selection.needs_password);
+        let retained = view.selection_password.clone();
+        retained.update(cx, |input, cx| input.set("synthetic-reprompt", cx));
+        view.client.busy = Some("synthetic operation");
+        view.request_lock(cx);
+        // Assert inside this same controller update, before any scheduled render.
+        assert!(view.selection.pending.is_none());
+        assert!(!view.selection.active && !view.selection.needs_password);
+        assert!(retained.read(cx).value().is_empty());
+        assert!(view.lock_queued);
+    });
+}

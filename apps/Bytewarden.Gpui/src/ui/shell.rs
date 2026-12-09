@@ -249,7 +249,7 @@ impl VaultPreview {
                                     } else {
                                         "展开侧栏"
                                     },
-                                    Some("Ctrl+B"),
+                                    Some(crate::shortcuts::TOGGLE_SIDEBAR),
                                     cx,
                                 )
                             })
@@ -268,7 +268,13 @@ impl VaultPreview {
                                     .text_size(px(font::CAPTION))
                                     .child(glyph_icon(glyph::ADD, 12.))
                                     .child("新增")
-                                    .tooltip(|_, cx| make_tooltip("新增条目", Some("Ctrl+N"), cx))
+                                    .tooltip(|_, cx| {
+                                        make_tooltip(
+                                            "新增条目",
+                                            Some(crate::shortcuts::NEW_ITEM),
+                                            cx,
+                                        )
+                                    })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_page(Page::Vault, cx);
                                         this.new_item(window, cx);
@@ -1130,32 +1136,32 @@ impl VaultPreview {
             (
                 "全局导航与命令",
                 &[
-                    ("打开命令面板", "Ctrl+K"),
-                    ("聚焦搜索框", "Ctrl+F"),
-                    ("展开 / 收起侧栏", "Ctrl+B"),
-                    ("同步保险库", "Ctrl+R"),
-                    ("立即锁定保险库", "Ctrl+L"),
-                    ("快捷键指南", "Ctrl+/"),
+                    ("打开命令面板", crate::shortcuts::OPEN_COMMAND_PALETTE),
+                    ("聚焦搜索框", crate::shortcuts::FOCUS_SEARCH),
+                    ("展开 / 收起侧栏", crate::shortcuts::TOGGLE_SIDEBAR),
+                    ("同步保险库", crate::shortcuts::SYNC),
+                    ("立即锁定保险库", crate::shortcuts::LOCK),
+                    ("快捷键指南", crate::shortcuts::SHOW_SHORTCUTS),
                 ],
             ),
             (
                 "条目与快速复制",
                 &[
-                    ("新建条目", "Ctrl+N"),
-                    ("编辑当前条目", "Ctrl+E"),
-                    ("保存编辑", "Ctrl+S"),
-                    ("复制用户名", "Ctrl+Shift+U"),
-                    ("复制密码", "Ctrl+Shift+P"),
-                    ("复制验证码 (TOTP)", "Ctrl+Shift+T"),
-                    ("在浏览器打开条目网址", "Ctrl+Shift+L"),
+                    ("新建条目", crate::shortcuts::NEW_ITEM),
+                    ("编辑当前条目", crate::shortcuts::EDIT_ITEM),
+                    ("保存编辑", crate::shortcuts::SAVE_EDITOR),
+                    ("复制用户名", crate::shortcuts::QUICK_COPY_USERNAME),
+                    ("复制密码", crate::shortcuts::QUICK_COPY_PASSWORD),
+                    ("复制验证码 (TOTP)", crate::shortcuts::QUICK_COPY_TOTP),
+                    ("在浏览器打开条目网址", crate::shortcuts::QUICK_LAUNCH_URI),
                 ],
             ),
             (
                 "批量与搜索语法",
                 &[
-                    ("进入 / 退出批量模式", "Ctrl+Shift+S"),
-                    ("全选当前筛选结果", "Ctrl+Shift+A"),
-                    ("清除已选条目", "Ctrl+Shift+D"),
+                    ("进入 / 退出批量模式", crate::shortcuts::TOGGLE_SELECTION),
+                    ("全选当前筛选结果", crate::shortcuts::SELECT_VISIBLE),
+                    ("清除已选条目", crate::shortcuts::CLEAR_SELECTION),
                     ("按域名/账号/类型检索", "host: user: type:"),
                     ("状态筛选与排除词", "is:fav is:org -词"),
                     ("关闭弹窗或取消", "Esc"),

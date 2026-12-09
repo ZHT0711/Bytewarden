@@ -346,7 +346,7 @@ function setupContextMenus() {
       });
       browser.contextMenus.create({
         id: "bw-generate-fill",
-        title: "生成强密码并填充到当前输入框",
+        title: "生成强密码并填充到当前密码框",
         contexts: ["editable"],
       });
       browser.contextMenus.create({

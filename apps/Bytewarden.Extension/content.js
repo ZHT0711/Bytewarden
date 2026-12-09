@@ -121,6 +121,21 @@
     return true;
   }
 
+  function isGeneratedPasswordField(target) {
+    if (!(target instanceof HTMLInputElement)) return false;
+    const tokens = (target.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
+    // Some sites mask OTP and payment inputs too. For a revealed password
+    // (type=text), require the field to explicitly declare its password purpose.
+    if (tokens.includes("one-time-code") || tokens.some(token => token.startsWith("cc-"))) return false;
+    return target.type === "password" || (target.type === "text" &&
+      (tokens.includes("new-password") || tokens.includes("current-password")));
+  }
+
+  function fillGeneratedPassword(target, password) {
+    // Recheck the destination at delivery, not just when opening the generator.
+    return isGeneratedPasswordField(target) && target.isConnected && setNativeControlValue(target, password);
+  }
+
   function findFormPair(seedInput) {
     const scope =
       (seedInput && (seedInput.form || seedInput.closest("form, [role='dialog'], section, div"))) ||
@@ -592,7 +607,7 @@
           pop.appendChild(row);
         }
       }
-      if (isPasswordField(activeInput)) {
+      if (isGeneratedPasswordField(activeInput)) {
         const genRow = document.createElement("button");
         genRow.type = "button";
         genRow.className = "bw-item";
@@ -623,7 +638,7 @@
           });
           if (generation === fillGeneration && expectedOrigin === location.origin &&
               gen && gen.ok && gen.data && gen.data.value &&
-              setNativeControlValue(targetInput, gen.data.value)) {
+              fillGeneratedPassword(targetInput, gen.data.value)) {
             await sendRuntimeMessage({ type: "bw:copy_secret", text: gen.data.value });
           }
           hideOverlay();
@@ -744,11 +759,13 @@
     }
 
     if (msg.type === "bw:fill_generated_password") {
-      const target =
-        (document.activeElement instanceof HTMLInputElement ? document.activeElement : null) ||
-        activeInput;
-      const filled = !!(target && setNativeControlValue(target, msg.password));
-      sendResponse({ ok: filled });
+      // The badge can own focus inside its closed shadow root. Do not fall
+      // back to a previously focused password box when a different control is active.
+      const focused = document.activeElement;
+      const target = hostEl && focused === hostEl ? activeInput : focused;
+      sendResponse(fillGeneratedPassword(target, msg.password)
+        ? { ok: true }
+        : { ok: false, error: "noPasswordField" });
       return false;
     }
 

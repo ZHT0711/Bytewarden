@@ -10,7 +10,7 @@ use bytewarden_core::desktop::{
 };
 use gpui::{Context, Entity, Window, div, prelude::*, px};
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{PendingQuickCopy, QuickCopyAction, VaultPreview, input::Input};
 
@@ -652,6 +652,20 @@ impl VaultPreview {
 
     pub fn clear_account_view(&mut self, cx: &mut Context<Self>) {
         self.invalidate_browser_access(cx);
+        // Lock, sign-out and account switch can all happen while the window is
+        // hidden. Revoke live input handles and mirrored queries synchronously,
+        // rather than waiting for an observer, paint, or the next user gesture.
+        self.selection.clear();
+        self.selection_password
+            .update(cx, |input, cx| input.set("", cx));
+        self.query.zeroize();
+        self.ui.palette_query.zeroize();
+        self.ui
+            .palette_input
+            .update(cx, |input, cx| input.set("", cx));
+        self.ui.palette_selected = 0;
+        self.ui.palette_open = false;
+        self.ui.palette_spring.snap(0., std::time::Instant::now());
         self.favicon_cache.clear();
         let retired = self.favicon_cache.take_retired();
         if !retired.is_empty() {

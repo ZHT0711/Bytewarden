@@ -27,6 +27,7 @@ let stateRevision = 0;
 let vaultRequest = 0;
 let profilesRequest = 0;
 let generatorRequest = 0;
+let draftPasswordRequest = 0;
 
 function clearPrivateView() {
   clearTimeout(searchDebounce);
@@ -374,13 +375,9 @@ async function refreshProfilesList() {
   $("profiles-empty").classList.toggle("hidden", cards.length + identities.length > 0);
 }
 
-async function refreshGeneratedPassword() {
-  const request = ++generatorRequest;
-  const generation = popupGeneration;
-  $("gen-output").textContent = "";
-  const passphrase = $("gen-passphrase").checked;
-  const res = await nativeCall("generate_password", {
-    passphrase,
+function requestGeneratedPassword() {
+  return nativeCall("generate_password", {
+    passphrase: $("gen-passphrase").checked,
     length: Number($("gen-length").value),
     uppercase: $("gen-upper").checked,
     lowercase: $("gen-lower").checked,
@@ -391,6 +388,13 @@ async function refreshGeneratedPassword() {
     capitalize: true,
     includeNumber: true,
   });
+}
+
+async function refreshGeneratedPassword() {
+  const request = ++generatorRequest;
+  const generation = popupGeneration;
+  $("gen-output").textContent = "";
+  const res = await requestGeneratedPassword();
   if (request !== generatorRequest || generation !== popupGeneration) return "";
   if (res && res.ok && res.data && res.data.value) {
     $("gen-output").textContent = res.data.value;
@@ -562,7 +566,9 @@ document.addEventListener("DOMContentLoaded", async () => {
         .catch(() => null);
       if (generation !== popupGeneration) return;
       if (!filled || !filled.ok) {
-        showToast("目标页面已变更或无法填充");
+        showToast(filled?.error === "noPasswordField"
+          ? "请先点选网页中的密码框，再点击填入"
+          : "目标页面已变更或无法填充");
         return;
       }
       const copied = await copySecret(text);
@@ -571,21 +577,28 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   // Create new login controls
+  $("new-password").addEventListener("input", () => { draftPasswordRequest++; });
   $("btn-new-gen").addEventListener("click", async () => {
-    const pw = await refreshGeneratedPassword();
-    if (pw) {
-      $("new-password").type = "text";
-      $("new-password").value = pw;
+    const request = ++draftPasswordRequest;
+    const generation = popupGeneration;
+    const res = await requestGeneratedPassword();
+    if (request !== draftPasswordRequest || generation !== popupGeneration) return;
+    if (res?.ok && res.data?.value) {
+      // Keep the draft masked and independent from the generator tab's output.
+      $("new-password").value = res.data.value;
       showToast("已生成强密码");
+    } else {
+      showToast("未能生成密码，请检查桌面端连接后重试");
     }
   });
   $("btn-read-form").addEventListener("click", async () => {
+    const request = ++draftPasswordRequest;
     if (!activeTab || activeTab.id == null) return;
     const generation = popupGeneration;
     const snap = await browser.tabs
       .sendMessage(activeTab.id, { type: "bw:inspect_page_form" }, { frameId: 0 })
       .catch(() => null);
-    if (generation !== popupGeneration) return;
+    if (request !== draftPasswordRequest || generation !== popupGeneration) return;
     if (snap) {
       if (snap.username) $("new-username").value = snap.username;
       if (snap.password) $("new-password").value = snap.password;
@@ -597,6 +610,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
   $("btn-save-login").addEventListener("click", async () => {
+    draftPasswordRequest++;
     const payload = {
       name: $("new-name").value.trim(),
       username: $("new-username").value.trim(),

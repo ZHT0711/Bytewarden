@@ -201,7 +201,7 @@ impl VaultPreview {
                                             } else {
                                                 "批量选择条目"
                                             },
-                                            Some("Ctrl+Shift+S"),
+                                            Some(crate::shortcuts::TOGGLE_SELECTION),
                                         )
                                         .when(self.selection.active, |b| {
                                             b.bg(pal.tint(pal.accent_fill))
@@ -229,7 +229,11 @@ impl VaultPreview {
                                                     .child(glyph_icon(glyph::ADD, 12.))
                                                     .child("新增")
                                                     .tooltip(|_, cx| {
-                                                        make_tooltip("新增条目", Some("Ctrl+N"), cx)
+                                                        make_tooltip(
+                                                            "新增条目",
+                                                            Some(crate::shortcuts::NEW_ITEM),
+                                                            cx,
+                                                        )
                                                     })
                                                     .on_click(cx.listener(
                                                         |this, _, window, cx| {
@@ -903,7 +907,7 @@ impl VaultPreview {
                                         glyph::CLOCK
                                     },
                                     "复制此条目验证码",
-                                    Some("Ctrl+Shift+T"),
+                                    Some(crate::shortcuts::QUICK_COPY_TOTP),
                                 )
                                 .size(px(24.))
                                 .when(totp_copied, |b| {
@@ -929,7 +933,7 @@ impl VaultPreview {
                                     ("row-launch-uri", index),
                                     glyph::OPEN_EXTERNAL,
                                     "在浏览器中打开网站",
-                                    Some("Ctrl+Shift+L"),
+                                    Some(crate::shortcuts::QUICK_LAUNCH_URI),
                                 )
                                 .size(px(24.))
                                 .on_click(cx.listener(
