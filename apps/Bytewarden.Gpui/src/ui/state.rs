@@ -5,7 +5,6 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
-    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -71,28 +70,10 @@ pub struct ModalClosingSnapshot {
     pub action_label: &'static str,
 }
 
-/// Unified cross-section sidebar indicator pill state, updated from live GPUI
-/// layout bounds during `prepaint` so one pill glides smoothly across every
-/// sidebar level (Vault, Folders, Tools, and Bottom pinned items).
-pub struct NavPillState {
-    pub initialized: bool,
-    pub active_key: String,
-    pub spring: Spring,
-}
-
-impl NavPillState {
-    pub fn new(now: Instant) -> Self {
-        Self {
-            initialized: false,
-            active_key: String::new(),
-            spring: Spring::settled(0., SpringConfig::SNAPPY, now),
-        }
-    }
-}
-
 pub struct CachedVaultCounts {
     pub generation: u64,
     pub sidebar_totals: (usize, usize, usize, usize),
+    pub passkey_count: usize,
     pub folder_counts: HashMap<String, usize>,
     pub all_type_counts: [usize; 9],
     pub scoped_folder: Option<String>,
@@ -117,8 +98,10 @@ pub struct VaultContextMenu {
 
 pub struct UiState {
     pub toast: ToastState,
-    pub nav_pill_main: Rc<RefCell<NavPillState>>,
-    pub nav_pill_overlay: Rc<RefCell<NavPillState>>,
+    pub types_expanded: Option<bool>,
+    pub icon_picker: Option<u128>,
+    pub icon_scope: Option<String>,
+    pub symbols: super::site_icon::Symbols,
     pub page_spring: Spring,
     pub list_spring: Spring,
     pub detail_spring: Spring,
@@ -132,6 +115,8 @@ pub struct UiState {
     pub item_menu_spring: Spring,
     pub new_menu_open: bool,
     pub new_menu_spring: Spring,
+    pub rail_scroll: gpui::ScrollHandle,
+    pub quick: super::quick_access::QuickAccess,
     pub palette_open: bool,
     pub palette_spring: Spring,
     pub palette_input: Entity<Input>,
@@ -188,14 +173,16 @@ impl UiState {
     pub fn new(list_width: f32, cx: &mut Context<VaultPreview>) -> Self {
         let now = Instant::now();
         let palette_input = cx.new(|cx| {
-            let mut input = Input::new("搜索条目或输入命令…", false, cx);
+            let mut input = Input::new("搜索名称、用户名、域名或命令…", false, cx);
             input.set_borderless(true);
             input
         });
         Self {
             toast: ToastState::default(),
-            nav_pill_main: Rc::new(RefCell::new(NavPillState::new(now))),
-            nav_pill_overlay: Rc::new(RefCell::new(NavPillState::new(now))),
+            types_expanded: None,
+            icon_picker: None,
+            icon_scope: None,
+            symbols: Default::default(),
             page_spring: Spring::settled(1., SpringConfig::FLUID, now),
             list_spring: Spring::settled(1., SpringConfig::FLUID, now),
             detail_spring: Spring::settled(1., SpringConfig::FLUID, now),
@@ -209,6 +196,8 @@ impl UiState {
             item_menu_spring: Spring::settled(0., SpringConfig::SNAPPY, now),
             new_menu_open: false,
             new_menu_spring: Spring::settled(0., SpringConfig::SNAPPY, now),
+            rail_scroll: gpui::ScrollHandle::new(),
+            quick: super::quick_access::QuickAccess::new(cx),
             palette_open: false,
             palette_spring: Spring::settled(0., SpringConfig::SNAPPY, now),
             palette_input,
@@ -521,6 +510,7 @@ impl UiState {
         let mut fav = 0usize;
         let mut arch = 0usize;
         let mut trash = 0usize;
+        let mut passkey_count = 0;
         let mut folder_counts: HashMap<String, usize> = HashMap::new();
         let mut all_type_counts = [0usize; 9];
         for item in &overview.items {
@@ -530,6 +520,7 @@ impl UiState {
                 arch += 1;
             } else {
                 active += 1;
+                passkey_count += usize::from(item.has_passkey);
                 if item.favorite {
                     fav += 1;
                 }
@@ -538,10 +529,11 @@ impl UiState {
                 if (1..=8).contains(&idx) {
                     all_type_counts[idx] += 1;
                 }
-                if let Some(fid) = item.folder_id.as_deref()
-                    && !fid.is_empty()
-                {
-                    *folder_counts.entry(fid.to_owned()).or_insert(0) += 1;
+                let fid = item.folder_id.as_deref().unwrap_or_default();
+                if let Some(count) = folder_counts.get_mut(fid) {
+                    *count += 1;
+                } else {
+                    folder_counts.insert(fid.to_owned(), 1);
                 }
             }
         }
@@ -549,6 +541,7 @@ impl UiState {
             generation,
             sidebar_totals: (active, fav, arch, trash),
             folder_counts,
+            passkey_count,
             all_type_counts,
             scoped_folder: None,
             scoped_type_counts: all_type_counts,
@@ -568,6 +561,18 @@ impl UiState {
             .borrow()
             .as_ref()
             .map_or((0, 0, 0, 0), |c| c.sidebar_totals)
+    }
+
+    pub fn passkey_count(
+        &self,
+        generation: u64,
+        overview: &bytewarden_core::desktop::Overview,
+    ) -> usize {
+        self.refresh_vault_counts(generation, overview);
+        self.vault_counts
+            .borrow()
+            .as_ref()
+            .map_or(0, |counts| counts.passkey_count)
     }
 
     pub fn folder_item_count(
@@ -636,6 +641,7 @@ impl UiState {
 
     pub fn close_popovers(&mut self, animate: bool) {
         let now = Instant::now();
+        self.icon_picker = None;
         self.item_menu_open = false;
         self.item_menu_spring.retarget(0., now, animate);
         self.new_menu_open = false;

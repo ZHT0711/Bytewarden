@@ -10,12 +10,19 @@ futures = "=0.3.34"
 image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 rqrr = "=0.11.0"
 bytewarden-core = { path = "../../crates/bytewarden-core" }
+# Already present through bitwarden-vault. Use the same pinned SDK for SSH tools.
+bitwarden-ssh = { git = "https://github.com/bitwarden/sdk-internal", rev = "56c7617b23501af70221094cdee59e10b2a9d8d2" }
+ssh-key = { version = "=0.7.0-rc.12", default-features = false, features = ["ed25519", "rsa", "encryption"] }
+signature = { version = "=3.0.0", default-features = false }
 zeroize = "1"
 uuid = { version = "1", features = ["v4"] }
 unicode-segmentation = "1"
 raw-window-handle = "0.6"
 # Reuse the PSL already linked by the Bitwarden FIDO stack; no second table.
 public-suffix = { git = "https://github.com/bitwarden/passkey-rs", rev = "043279e92e2eb5f509bf87eb7fa50987fd377e32" }
+# Already linked through the core; used to recognise byte-identical copies of
+# this executable at the browser bridge.
+sha2 = "0.11"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

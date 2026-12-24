@@ -34,16 +34,26 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{VaultPreview, input::Input, theme, ui};
 
+use self::peer::{PeerVerdict, inspect_process, judge_client, judge_server};
+
+mod extension;
+mod peer;
+
 pub const NATIVE_HOST_NAME: &str = "com.bytewarden.desktop";
 pub const FIREFOX_EXTENSION_ID: &str = "bytewarden@zht0711.github.io";
 pub const DEFAULT_CHROMIUM_EXTENSION_ID: &str = "ngeifpkgffpohaikdeghckojcppkblmn";
 pub const DEFAULT_CHROMIUM_PUBLIC_KEY: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyoXYnBob2p8rYPolUEA/8sguodlSKPUqvqC4qgKEm7fY2XCpbFenbL7qlpzFFrN3Bt6pkwP4FiULgf8IJ5r+RHz6PSab9XVAVORUoM93LWRkV/l06fSkwsHBlbUj4bNeNTKHrTMCWplltmlRooFAYI+/8OiW2I70yKV1HyMue6q48YEhxQXDJiDU/jK4EncTV/syXKehrohQ8+wKy7DesD8P4kZj4COBoKybdR96A5tsfuAMqCdracXV0qTg8smHbe+h+wH2GYDlMCaEUKAy7hE6whRLxhbtBC6HI4Indv38Z+XDRmHUxO10qOfKZZqJH5ovQJHKlXcx5quqFqsqTQIDAQAB";
 const MAX_FRAME_BYTES: usize = 256 * 1024;
+/// Each connected relay owns a reader thread. One browser profile connects
+/// once, so this is far above any legitimate count.
+const MAX_BRIDGE_CLIENTS: usize = 16;
 
 #[cfg(unix)]
 use unix_pipe as ipc_pipe;
 #[cfg(windows)]
 use win_pipe as ipc_pipe;
+#[cfg(windows)]
+pub(crate) use win_pipe::ssh_pipe;
 
 pub fn read_native_frame(reader: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 4];
@@ -261,6 +271,7 @@ struct BrowserAccessScope {
     account_id: String,
     generation: u64,
     bridge_generation: u64,
+    overview_generation: u64,
 }
 
 pub struct PendingBrowserApproval {
@@ -268,20 +279,271 @@ pub struct PendingBrowserApproval {
     pub item_id: String,
     pub item_name: String,
     pub username: String,
-    pub origin_host: String,
+    /// Scheme, host and port of the page that asked, taken from its address.
+    pub origin: String,
+    /// Image name of the browser verified to have started the requesting relay.
+    pub browser: String,
     pub action_label: &'static str,
     pub needs_password: bool,
     pub password_input: Entity<Input>,
     pub error: Option<String>,
     pub busy: bool,
     reply: Option<oneshot::Sender<Result<SecretPayload, String>>>,
+    /// Set when the request would change the vault rather than read it.
+    write: Option<Box<BrowserWrite>>,
+}
+
+/// A vault change asked for by the extension. It is carried out only after the
+/// user allows it in the approval dialog.
+struct BrowserWrite {
+    request: BrowserWriteRequest,
+    reply: Option<oneshot::Sender<Result<String, (String, String)>>>,
+}
+
+#[derive(Clone)]
+enum BrowserWriteRequest {
+    Create {
+        name: String,
+        username: Zeroizing<String>,
+        password: Zeroizing<String>,
+        uri: String,
+        totp: Zeroizing<String>,
+    },
+    UpdatePassword {
+        item_id: String,
+        password: Zeroizing<String>,
+    },
+}
+
+impl BrowserWriteRequest {
+    /// Reads a write request and the address of the page it was made from.
+    /// `Err` carries the message for an incomplete request.
+    fn parse(kind: &str, payload: &Value) -> Result<(Self, String), &'static str> {
+        let field = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or_default();
+        if kind == "create_login" {
+            let mut name = field("name").trim().to_owned();
+            let uri = field("uri").trim().to_owned();
+            if name.is_empty() {
+                name = extract_url_host(&uri).unwrap_or_else(|| "新建登录项".into());
+            }
+            return Ok((
+                Self::Create {
+                    name,
+                    username: Zeroizing::new(field("username").trim().to_owned()),
+                    password: Zeroizing::new(field("password").to_owned()),
+                    uri: uri.clone(),
+                    totp: Zeroizing::new(field("totp").trim().to_owned()),
+                },
+                uri,
+            ));
+        }
+        let item_id = field("id").trim().to_owned();
+        let password = Zeroizing::new(field("password").to_owned());
+        let page_url = field("tabUrl").trim().to_owned();
+        if item_id.is_empty() || password.is_empty() {
+            return Err("缺少保存参数");
+        }
+        if extract_url_host(&page_url).is_none() {
+            return Err("扩展版本过旧，无法确认请求来自哪个网站；请更新扩展后重试");
+        }
+        Ok((Self::UpdatePassword { item_id, password }, page_url))
+    }
+
+    fn perform(
+        &self,
+        request: Request,
+        revision: Option<&str>,
+    ) -> Result<desktop::Mutation, (String, String)> {
+        let failure = |error: bytewarden_core::desktop::Error| {
+            (error.code().to_owned(), crate::client::status_text(&error))
+        };
+        match self {
+            Self::Create {
+                name,
+                username,
+                password,
+                uri,
+                totp,
+            } => {
+                let mut draft = Draft::default();
+                draft.item_type = 1;
+                draft.name = name.clone();
+                if !username.is_empty() {
+                    draft
+                        .values
+                        .insert("username".into(), username.as_str().to_owned());
+                }
+                if !password.is_empty() {
+                    draft
+                        .values
+                        .insert("password".into(), password.as_str().to_owned());
+                }
+                if !totp.is_empty() {
+                    draft.values.insert("totp".into(), totp.as_str().to_owned());
+                }
+                if !uri.is_empty() {
+                    draft.uris.push(DraftUri {
+                        uri: Some(uri.clone()),
+                        r#match: None,
+                    });
+                }
+                request.save_item(&draft, "").map_err(failure)
+            }
+            Self::UpdatePassword { item_id, password } => {
+                let mut draft = request.editor(item_id, "").map_err(failure)?;
+                check_approved_revision(revision, draft.revision_date.as_deref())?;
+                if !draft.can_edit || draft.is_deleted {
+                    return Err(("validation".into(), "该条目只读或位于回收站中".into()));
+                }
+                draft
+                    .values
+                    .insert("password".into(), password.as_str().to_owned());
+                request.save_item(&draft, "").map_err(failure)
+            }
+        }
+    }
+}
+
+fn check_approved_revision(
+    approved: Option<&str>,
+    current: Option<&str>,
+) -> Result<(), (String, String)> {
+    if approved.is_none_or(str::is_empty) || approved != current {
+        return Err((
+            "conflict".into(),
+            format!(
+                "登录项版本已变化，已停止更新。确认时 {}，当前 {}。请同步核对。",
+                approved.unwrap_or("未知"),
+                current.unwrap_or("未知")
+            ),
+        ));
+    }
+    Ok(())
+}
+
+use bytewarden_core::desktop::BrowserSite as SiteVerdict;
+
+/// Scheme, host and port of a web address, which is what a person compares
+/// when asked to trust a page. The host is validated and shown in lowercase,
+/// without anything a look-alike address could hide behind. Anything that is
+/// not a web address yields `None`.
+fn web_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https") {
+        return None;
+    }
+    let host = extract_url_host(trimmed)?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let port = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split_once(']')?.1.strip_prefix(':')
+    } else {
+        host_port.rsplit_once(':').map(|(_, port)| port)
+    }
+    .filter(|port| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()));
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    Some(match port {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
+}
+
+/// Caps how often the desktop compares a submitted password with the stored
+/// one for one site. Scripted submissions must not turn the save prompt into
+/// a way to test guesses.
+#[derive(Default)]
+struct SaveCheckLimiter {
+    windows: std::collections::HashMap<String, (std::time::Instant, u32)>,
+}
+
+const SAVE_CHECK_LIMIT: u32 = 6;
+const SAVE_CHECK_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+impl SaveCheckLimiter {
+    fn allow(&mut self, host: &str, now: std::time::Instant) -> bool {
+        if self.windows.len() > 64 {
+            self.windows
+                .retain(|_, (start, _)| now.saturating_duration_since(*start) <= SAVE_CHECK_WINDOW);
+        }
+        let (start, count) = self.windows.entry(host.to_owned()).or_insert((now, 0));
+        if now.saturating_duration_since(*start) > SAVE_CHECK_WINDOW {
+            *start = now;
+            *count = 0;
+        }
+        if *count >= SAVE_CHECK_LIMIT {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+}
+
+struct HelloFill {
+    scope: BrowserAccessScope,
+    browser: String,
+    page: String,
+    ticket: uuid::Uuid,
+    item_id: String,
+    start: std::time::Instant,
+}
+
+impl HelloFill {
+    fn permits(
+        &self,
+        scope: &BrowserAccessScope,
+        browser: &str,
+        page: &str,
+        ticket: &str,
+        item: &Item,
+    ) -> bool {
+        &self.scope == scope
+            && self.browser == browser
+            && self.page == page
+            && self.start.elapsed() < std::time::Duration::from_secs(30)
+            && self.item_id == item.id
+            && !item.reprompt
+            && !item.deleted
+            && !item.restricted
+            && uuid::Uuid::parse_str(ticket).ok() == Some(self.ticket)
+    }
+}
+
+fn single_login<'a>(items: &'a [Item], page: &str) -> Option<&'a Item> {
+    let host = secure_page_host(page)?;
+    let mut candidates = items.iter().filter(|item| {
+        item.item_type == 1
+            && !item.deleted
+            && !item.restricted
+            && !item.archived
+            && item.website_host.as_deref() == Some(host.as_str())
+    });
+    let item = candidates.next()?;
+    (!item.reprompt && candidates.next().is_none()).then_some(item)
+}
+
+fn secure_page_host(page: &str) -> Option<String> {
+    let (scheme, rest) = page.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") || rest.split(['/', '?', '#']).next()?.contains('@') {
+        return None;
+    }
+    extract_url_host(page)
 }
 
 pub struct BrowserBridgeState {
+    hello_fill: Option<HelloFill>,
     pub host_registered: bool,
     pub connected_clients: usize,
     access_generation: u64,
     pub pending_approval: Option<PendingBrowserApproval>,
+    save_checks: SaveCheckLimiter,
     #[cfg(any(windows, unix))]
     server: Option<ipc_pipe::BridgeServer>,
     task: Option<Task<()>>,
@@ -290,10 +552,12 @@ pub struct BrowserBridgeState {
 impl Default for BrowserBridgeState {
     fn default() -> Self {
         Self {
+            hello_fill: None,
             host_registered: is_firefox_host_registered(),
             connected_clients: 0,
             access_generation: 0,
             pending_approval: None,
+            save_checks: SaveCheckLimiter::default(),
             #[cfg(any(windows, unix))]
             server: None,
             task: None,
@@ -318,37 +582,11 @@ fn user_home_dir() -> Option<PathBuf> {
     }
 }
 
-pub fn locate_extension_directory() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        for candidate in [
-            dir.join("Extension"),
-            dir.join("../share/bytewarden/extension"),
-            dir.join("../../apps/Bytewarden.Extension"),
-        ] {
-            if candidate.join("manifest.json").is_file() {
-                return candidate;
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        let workspace = PathBuf::from(r"e:\Bytewarden\apps\Bytewarden.Extension");
-        if workspace.exists() {
-            return workspace;
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        let local = cwd.join("apps").join("Bytewarden.Extension");
-        if local.join("manifest.json").is_file() {
-            return local;
-        }
-    }
-    user_home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".bytewarden")
-        .join("chromium-extension")
+/// Opens the staged unpacked extension, restoring it first if it is missing.
+pub fn open_staged_extension_directory() -> Result<(), String> {
+    let dir = extension::restage().map_err(|e| format!("无法释放浏览器扩展文件：{e}"))?;
+    open_directory_in_file_manager(&dir);
+    Ok(())
 }
 
 pub fn open_directory_in_file_manager(dir: &std::path::Path) {
@@ -382,31 +620,6 @@ pub fn chromium_native_manifest_path() -> Option<PathBuf> {
     )
 }
 
-pub fn discover_chromium_extension_meta(ext_dir: &std::path::Path) -> (Vec<String>, String) {
-    let mut ids = vec![DEFAULT_CHROMIUM_EXTENSION_ID.to_owned()];
-    let mut pub_key = DEFAULT_CHROMIUM_PUBLIC_KEY.to_owned();
-    let ids_path = ext_dir.join("extension-ids.json");
-    if let Ok(raw) = std::fs::read_to_string(&ids_path)
-        && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
-    {
-        if let Some(custom_id) = parsed.get("chromiumExtensionId").and_then(Value::as_str) {
-            let trimmed = custom_id.trim().to_ascii_lowercase();
-            if trimmed.len() == 32
-                && trimmed.bytes().all(|b| (b'a'..=b'p').contains(&b))
-                && !ids.contains(&trimmed)
-            {
-                ids.push(trimmed);
-            }
-        }
-        if let Some(custom_key) = parsed.get("chromiumPublicKey").and_then(Value::as_str)
-            && !custom_key.trim().is_empty()
-        {
-            pub_key = custom_key.trim().to_owned();
-        }
-    }
-    (ids, pub_key)
-}
-
 pub fn build_firefox_host_manifest(host_exe: &std::path::Path) -> Value {
     json!({
         "name": NATIVE_HOST_NAME,
@@ -417,78 +630,16 @@ pub fn build_firefox_host_manifest(host_exe: &std::path::Path) -> Value {
     })
 }
 
-pub fn build_chromium_host_manifest(host_exe: &std::path::Path, ext_ids: &[String]) -> Value {
-    let origins: Vec<String> = ext_ids
-        .iter()
-        .map(|id| format!("chrome-extension://{id}/"))
-        .collect();
+/// Only the extension compiled into this executable may talk to the bridge.
+/// Its ID is fixed by the public key written into the staged manifest.
+pub fn build_chromium_host_manifest(host_exe: &std::path::Path) -> Value {
     json!({
         "name": NATIVE_HOST_NAME,
         "description": "Bytewarden Desktop Native Messaging Bridge",
         "path": host_exe.to_string_lossy(),
         "type": "stdio",
-        "allowed_origins": origins
+        "allowed_origins": [format!("chrome-extension://{DEFAULT_CHROMIUM_EXTENSION_ID}/")]
     })
-}
-
-fn stage_chromium_unpacked_extension(ext_src: &std::path::Path, pub_key: &str) {
-    let Some(home) = user_home_dir() else {
-        return;
-    };
-    let src_manifest_path = ext_src.join("manifest.json");
-    if !src_manifest_path.is_file() {
-        return;
-    }
-    let dst_dir = home.join(".bytewarden").join("chromium-extension");
-    if dst_dir == ext_src {
-        return;
-    }
-    let Ok(raw_manifest) = std::fs::read_to_string(&src_manifest_path) else {
-        return;
-    };
-    let Ok(mut manifest_json) = serde_json::from_str::<Value>(&raw_manifest) else {
-        return;
-    };
-    if let Some(obj) = manifest_json.as_object_mut() {
-        obj.remove("browser_specific_settings");
-        if let Some(action) = obj.get_mut("action").and_then(Value::as_object_mut) {
-            action.remove("theme_icons");
-        }
-        obj.insert(
-            "background".into(),
-            json!({ "service_worker": "background.js" }),
-        );
-        obj.insert("minimum_chrome_version".into(), json!("116"));
-        obj.insert("key".into(), Value::String(pub_key.to_owned()));
-    }
-    if std::fs::create_dir_all(dst_dir.join("icons")).is_err() {
-        return;
-    }
-    for file_name in [
-        "background.js",
-        "content.js",
-        "popup.html",
-        "popup.css",
-        "popup.js",
-    ] {
-        let src = ext_src.join(file_name);
-        if src.is_file() {
-            let _ = std::fs::copy(&src, dst_dir.join(file_name));
-        }
-    }
-    if let Ok(entries) = std::fs::read_dir(ext_src.join("icons")) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file()
-                && let Some(name) = path.file_name()
-            {
-                let _ = std::fs::copy(&path, dst_dir.join("icons").join(name));
-            }
-        }
-    }
-    if let Ok(serialized) = serde_json::to_vec_pretty(&manifest_json) {
-        let _ = std::fs::write(dst_dir.join("manifest.json"), serialized);
-    }
 }
 
 #[cfg(windows)]
@@ -537,16 +688,15 @@ pub fn register_firefox_native_host() -> Result<PathBuf, String> {
         std::fs::create_dir_all(parent).map_err(|e| format!("无法创建清单目录：{e}"))?;
     }
     let host_exe = create_or_update_native_host_binary(&exe, ff_manifest_path.parent().unwrap())?;
-    let ext_dir = locate_extension_directory();
-    let (chromium_ids, pub_key) = discover_chromium_extension_meta(&ext_dir);
-    stage_chromium_unpacked_extension(&ext_dir, &pub_key);
+    // Best effort as before; the Settings page reports a failed release.
+    let _ = extension::restage();
 
     let ff_manifest = build_firefox_host_manifest(&host_exe);
     let ff_bytes = serde_json::to_vec_pretty(&ff_manifest).map_err(|e| e.to_string())?;
     std::fs::write(&ff_manifest_path, ff_bytes)
         .map_err(|e| format!("写入 Firefox 原生通信清单失败：{e}"))?;
 
-    let cr_manifest = build_chromium_host_manifest(&host_exe, &chromium_ids);
+    let cr_manifest = build_chromium_host_manifest(&host_exe);
     let cr_bytes = serde_json::to_vec_pretty(&cr_manifest).map_err(|e| e.to_string())?;
     std::fs::write(&cr_manifest_path, cr_bytes)
         .map_err(|e| format!("写入 Chromium 原生通信清单失败：{e}"))?;
@@ -563,16 +713,13 @@ pub fn register_firefox_native_host() -> Result<PathBuf, String> {
     let shim_dir = home.join(".bytewarden").join("native-messaging");
     std::fs::create_dir_all(&shim_dir).map_err(|e| format!("无法创建宿主目录：{e}"))?;
     let host_exe = create_or_update_native_host_binary(&exe, &shim_dir)?;
-
-    let ext_dir = locate_extension_directory();
-    let (chromium_ids, pub_key) = discover_chromium_extension_meta(&ext_dir);
-    stage_chromium_unpacked_extension(&ext_dir, &pub_key);
+    // Best effort as before; the Settings page reports a failed release.
+    let _ = extension::restage();
 
     let ff_bytes = serde_json::to_vec_pretty(&build_firefox_host_manifest(&host_exe))
         .map_err(|e| e.to_string())?;
-    let cr_bytes =
-        serde_json::to_vec_pretty(&build_chromium_host_manifest(&host_exe, &chromium_ids))
-            .map_err(|e| e.to_string())?;
+    let cr_bytes = serde_json::to_vec_pretty(&build_chromium_host_manifest(&host_exe))
+        .map_err(|e| e.to_string())?;
 
     let primary_ff = home
         .join(".mozilla")
@@ -624,11 +771,10 @@ fn create_or_update_native_host_binary(
     #[cfg(unix)]
     let host_exe = target_dir.join("bytewarden-native-host");
 
-    let needs_copy = match (std::fs::metadata(current_exe), std::fs::metadata(&host_exe)) {
-        (Ok(src), Ok(dst)) => src.len() != dst.len() || src.modified().ok() != dst.modified().ok(),
-        _ => true,
-    };
-    if needs_copy {
+    // A hard link is the running file itself. A copy made across volumes is
+    // kept only while it is byte-identical: size and timestamps can coincide
+    // after an upgrade, and the relay refuses to serve a different build.
+    if !running_image().matches(&host_exe) {
         let _ = std::fs::remove_file(&host_exe);
         // Try zero-disk-space hard link first, falling back to file copy across drives.
         if std::fs::hard_link(current_exe, &host_exe).is_err() {
@@ -642,6 +788,13 @@ fn create_or_update_native_host_binary(
         }
     }
     Ok(host_exe)
+}
+
+/// The image this process runs from; its digest is computed at most once.
+#[cfg(any(windows, unix))]
+fn running_image() -> &'static peer::ReferenceImage {
+    static IMAGE: std::sync::OnceLock<peer::ReferenceImage> = std::sync::OnceLock::new();
+    IMAGE.get_or_init(peer::ReferenceImage::current_exe)
 }
 
 /// Check at line 1 of `main()` whether this process was invoked by Browser Native Messaging
@@ -668,7 +821,36 @@ enum InboundBridgeEvent {
     Request {
         request: WireRequest,
         responder: oneshot::Sender<Vec<u8>>,
+        /// Image name of the browser verified to have started the client.
+        browser: String,
     },
+}
+
+/// Decides whether the process at the other end of a connection may use the
+/// bridge. Production uses `desktop_peer_verifier`; tests inject their own.
+type PeerVerifier = Arc<dyn Fn(u32) -> PeerVerdict + Send + Sync>;
+
+/// A client has to be this executable and have been started by a known browser.
+fn desktop_peer_verifier() -> PeerVerifier {
+    let reference = peer::ReferenceImage::current_exe();
+    Arc::new(move |pid| match peer::inspect_process(pid, &reference) {
+        Ok(facts) => judge_client(&facts),
+        Err(reason) => PeerVerdict::Untrusted(reason),
+    })
+}
+
+fn peer_browser(verdict: PeerVerdict) -> Result<String, &'static str> {
+    match verdict {
+        PeerVerdict::Trusted { browser } => Ok(browser),
+        PeerVerdict::Untrusted(reason) => Err(reason),
+    }
+}
+
+/// The pipe or socket may have been created first by another program. Nothing
+/// is forwarded until its owner runs this same executable.
+fn server_is_our_image(pid: u32, reference: &peer::ReferenceImage) -> bool {
+    inspect_process(pid, reference)
+        .is_ok_and(|facts| matches!(judge_server(&facts), PeerVerdict::Trusted { .. }))
 }
 
 impl VaultPreview {
@@ -687,6 +869,7 @@ impl VaultPreview {
             account_id: self.client.active()?.id.clone(),
             generation: self.client.generation,
             bridge_generation: self.browser_bridge.access_generation,
+            overview_generation: self.client.overview_generation,
         })
     }
 
@@ -722,9 +905,15 @@ impl VaultPreview {
                                         }
                                     });
                                 }
-                                InboundBridgeEvent::Request { request, responder } => {
-                                    Self::dispatch_browser_request(&weak, app, request, responder)
-                                        .await;
+                                InboundBridgeEvent::Request {
+                                    request,
+                                    responder,
+                                    browser,
+                                } => {
+                                    Self::dispatch_browser_request(
+                                        &weak, app, request, responder, &browser,
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -739,6 +928,7 @@ impl VaultPreview {
     }
 
     pub(crate) fn invalidate_browser_access(&mut self, cx: &mut Context<Self>) {
+        self.browser_bridge.hello_fill = None;
         self.browser_bridge.access_generation =
             self.browser_bridge.access_generation.wrapping_add(1);
         self.cancel_browser_approval(cx);
@@ -779,6 +969,17 @@ impl VaultPreview {
             let frame = Self::serialize_event("state_changed", payload);
             server.broadcast(&frame);
         }
+    }
+
+    /// Connections refused for not being this app's native-host relay started by
+    /// a known browser: how many, and an explanation of the most recent one.
+    #[cfg(any(windows, unix))]
+    pub(crate) fn rejected_bridge_peers(&self) -> Option<(usize, &'static str)> {
+        self.browser_bridge
+            .server
+            .as_ref()
+            .and_then(ipc_pipe::BridgeServer::rejection_summary)
+            .map(|(count, reason)| (count, peer::rejection_text(reason)))
     }
 
     fn current_browser_status_json(&self) -> Value {
@@ -844,6 +1045,7 @@ impl VaultPreview {
         app: &mut gpui::AsyncWindowContext,
         req: WireRequest,
         responder: oneshot::Sender<Vec<u8>>,
+        browser: &str,
     ) {
         let id = req.id;
         match req.kind.as_str() {
@@ -921,80 +1123,18 @@ impl VaultPreview {
                     .unwrap_or_else(|_| Self::serialize_err(id, "closed", "桌面端已关闭"));
                 let _ = responder.send(reply);
             }
-            "unlock_hello" => {
-                let prep = weak
-                    .update_in(app, |this, window, cx| {
-                        if this.client.state() == Session::Unlocked {
-                            return Ok(None);
-                        }
-                        crate::tray::restore_window_to_front(window);
-                        window.activate_window();
-                        let Some(account) = this
-                            .client
-                            .active()
-                            .filter(|a| a.session() == Session::Locked && a.hello_enabled)
-                        else {
-                            this.open_unlock(window, cx);
-                            return Err((
-                                "helloNotEnabled",
-                                "当前账户未开启 Windows Hello，请在弹出的桌面端窗口输入主密码解锁",
-                            ));
-                        };
-                        let hwnd = crate::tray::window_hwnd_usize(window).unwrap_or(0);
-                        if hwnd == 0 {
-                            return Err(("helloUnavailable", "无法获取桌面窗口句柄"));
-                        }
-                        Ok(Some((
-                            account.id.clone(),
-                            hwnd,
-                            cx.background_executor().clone(),
-                        )))
-                    })
-                    .unwrap_or(Err(("closed", "桌面端已关闭")));
-
-                match prep {
-                    Ok(None) => {
-                        let status = weak
-                            .update(app, |this, _| this.current_browser_status_json())
-                            .unwrap_or(Value::Null);
-                        let _ = responder.send(Self::serialize_ok(id, status));
-                    }
-                    Ok(Some((account_id, hwnd, bg))) => {
-                        let token = Request::begin();
-                        let unlocked = bg
-                            .spawn(async move {
-                                token.unlock_hello(&account_id, hwnd)?;
-                                let accounts = desktop::accounts()?;
-                                let overview = desktop::overview().ok();
-                                Ok::<_, desktop::Error>((accounts, overview))
-                            })
-                            .await;
-                        let reply = weak
-                            .update(app, |this, cx| match unlocked {
-                                Ok((accounts, overview)) => {
-                                    this.close_form(cx);
-                                    this.client.accounts = accounts;
-                                    if let Some(ov) = overview {
-                                        this.client.set_overview(ov);
-                                    }
-                                    this.invalidate_query();
-                                    this.session_notice();
-                                    this.broadcast_browser_state();
-                                    cx.notify();
-                                    Self::serialize_ok(id, this.current_browser_status_json())
-                                }
-                                Err(err) => {
-                                    let msg = crate::client::status_text(&err);
-                                    Self::serialize_err(id, err.code(), &msg)
-                                }
-                            })
-                            .unwrap_or_else(|_| Self::serialize_err(id, "closed", "桌面端已关闭"));
-                        let _ = responder.send(reply);
-                    }
-                    Err((code, msg)) => {
-                        let _ = responder.send(Self::serialize_err(id, code, msg));
-                    }
-                }
+            "unlock_hello" | "unlock_pin" => {
+                let response = weak.update_in(app, |this, window, cx| {
+                    this.start_browser_unlock(&req, browser, window, cx)
+                });
+                let reply = match response {
+                    Ok(Ok(rx)) => rx
+                        .await
+                        .unwrap_or_else(|_| Self::serialize_err(id, "cancelled", "解锁已取消")),
+                    Ok(Err((code, message))) => Self::serialize_err(id, code, message),
+                    Err(_) => Self::serialize_err(id, "closed", "桌面端已关闭"),
+                };
+                let _ = responder.send(reply);
             }
             "query_logins" => {
                 let url = req
@@ -1030,7 +1170,7 @@ impl VaultPreview {
                                 json!({ "tabMatches": [], "results": [] }),
                             );
                         };
-                        let tab_host = extract_url_host(&url);
+                        let tab_host = secure_page_host(&url);
                         let mut tab_matches: Vec<(u32, BridgeItemSummary)> = Vec::new();
                         let mut results: Vec<BridgeItemSummary> = Vec::new();
 
@@ -1039,7 +1179,9 @@ impl VaultPreview {
                                 continue;
                             }
                             if let Some(th) = tab_host.as_deref()
+                                && !item.archived
                                 && let Some(ih) = item.website_host.as_deref()
+                                && ih == th
                             {
                                 let score = domain_match_score(th, ih, item.favorite);
                                 if score > 0 {
@@ -1056,10 +1198,7 @@ impl VaultPreview {
                                 if matched {
                                     results.push(BridgeItemSummary::from_item(item));
                                 }
-                            } else if query.is_empty()
-                                && tab_host.is_none()
-                                && results.len() < limit
-                            {
+                            } else if query.is_empty() && url.is_empty() && results.len() < limit {
                                 results.push(BridgeItemSummary::from_item(item));
                             }
                         }
@@ -1084,7 +1223,7 @@ impl VaultPreview {
                 let _ = responder.send(reply);
             }
             "get_credentials" => {
-                Self::handle_get_credentials(weak, app, id, &req.payload, responder).await;
+                Self::handle_get_credentials(weak, app, id, &req.payload, responder, browser).await;
             }
             "generate_password" => {
                 let is_phrase = req
@@ -1092,10 +1231,12 @@ impl VaultPreview {
                     .get("passphrase")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let bg = weak
-                    .update(app, |_, cx| cx.background_executor().clone())
-                    .ok();
-                let Some(bg) = bg else {
+                let Ok((bg, scope)) = weak.update(app, |this, cx| {
+                    (
+                        cx.background_executor().clone(),
+                        this.browser_access_scope(),
+                    )
+                }) else {
                     let _ = responder.send(Self::serialize_err(id, "closed", "桌面端已关闭"));
                     return;
                 };
@@ -1174,6 +1315,33 @@ impl VaultPreview {
                 };
                 match generated {
                     Ok(val) => {
+                        if let Some(scope) = scope {
+                            let current = weak
+                                .update(app, |this, cx| {
+                                    if this.browser_access_scope().as_ref() != Some(&scope) {
+                                        return false;
+                                    }
+                                    this.remember_generated(
+                                        &val,
+                                        if is_phrase {
+                                            "浏览器短语"
+                                        } else {
+                                            "浏览器密码"
+                                        },
+                                        cx,
+                                    );
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !current {
+                                let _ = responder.send(Self::serialize_err(
+                                    id,
+                                    "cancelled",
+                                    "保险库状态已变更",
+                                ));
+                                return;
+                            }
+                        }
                         let out = Self::serialize_ok(id, json!({ "value": val.as_str() }));
                         let _ = responder.send(out);
                     }
@@ -1184,13 +1352,26 @@ impl VaultPreview {
                 }
             }
             "create_login" => {
-                Self::handle_create_login(weak, app, id, &req.payload, responder).await;
+                Self::handle_browser_write(
+                    weak,
+                    app,
+                    id,
+                    browser,
+                    BrowserWriteRequest::parse("create_login", &req.payload),
+                    responder,
+                )
+                .await;
             }
             "update_login_password" => {
-                Self::handle_update_login_password(weak, app, id, &req.payload, responder).await;
-            }
-            "unlock_pin" => {
-                Self::handle_unlock_pin(weak, app, id, &req.payload, responder).await;
+                Self::handle_browser_write(
+                    weak,
+                    app,
+                    id,
+                    browser,
+                    BrowserWriteRequest::parse("update_login_password", &req.payload),
+                    responder,
+                )
+                .await;
             }
             "check_save_candidate" => {
                 let url = req
@@ -1232,10 +1413,10 @@ impl VaultPreview {
                         let Some(overview) = &this.client.overview else {
                             return CandidatePlan::Skip;
                         };
-                        if overview.read_only {
+                        if overview.read_only || this.client.write_guard {
                             return CandidatePlan::Skip;
                         }
-                        let Some(tab_host) = extract_url_host(&url) else {
+                        let Some(tab_host) = secure_page_host(&url) else {
                             return CandidatePlan::Skip;
                         };
                         let existing = overview.items.iter().find(|item| {
@@ -1245,13 +1426,22 @@ impl VaultPreview {
                                 && item
                                     .website_host
                                     .as_deref()
-                                    .is_some_and(|ih| domain_match_score(&tab_host, ih, false) > 0)
+                                    .is_some_and(|ih| ih == tab_host)
                                 && (username.is_empty()
                                     || item.subtitle.trim().eq_ignore_ascii_case(&username))
                         });
+                        // Each comparison of a submitted password with the stored
+                        // one is a chance to test a guess, so they are rationed per site.
                         match existing {
                             None => CandidatePlan::PromptCreate(tab_host),
-                            Some(item) if !item.reprompt && !submitted_pw.is_empty() => {
+                            Some(item)
+                                if !item.reprompt
+                                    && !submitted_pw.is_empty()
+                                    && this
+                                        .browser_bridge
+                                        .save_checks
+                                        .allow(&tab_host, std::time::Instant::now()) =>
+                            {
                                 CandidatePlan::CheckUpdate {
                                     item_id: item.id.clone(),
                                     item_name: item.name.clone(),
@@ -1284,22 +1474,18 @@ impl VaultPreview {
                         let cid = item_id.clone();
                         let differs = bg
                             .spawn(async move {
-                                let Ok(mut detail) = Request::begin().detail(&cid, "") else {
+                                if !matches!(
+                                    Request::begin().browser_site(&cid, &url),
+                                    Ok(SiteVerdict::Belongs)
+                                ) {
+                                    return false;
+                                }
+                                let Ok(detail) = Request::begin().detail(&cid, "") else {
                                     return false;
                                 };
-                                let mut changed = false;
-                                if !detail.restricted && !detail.password_hidden {
-                                    for field in &mut detail.fields {
-                                        if field.label == "密码" {
-                                            changed = field.value != submitted_pw.as_str();
-                                        }
-                                        field.value.zeroize();
-                                    }
-                                } else {
-                                    for field in &mut detail.fields {
-                                        field.value.zeroize();
-                                    }
-                                }
+                                let changed = detail
+                                    .login_password()
+                                    .is_some_and(|stored| stored != submitted_pw.as_str());
                                 detail.revoke();
                                 changed
                             })
@@ -1370,7 +1556,8 @@ impl VaultPreview {
                 let _ = responder.send(reply);
             }
             "get_autofill_profile" => {
-                Self::handle_get_autofill_profile(weak, app, id, &req.payload, responder).await;
+                Self::handle_get_autofill_profile(weak, app, id, &req.payload, responder, browser)
+                    .await;
             }
             _ => {
                 let _ = responder.send(Self::serialize_err(
@@ -1388,6 +1575,7 @@ impl VaultPreview {
         req_id: u64,
         payload: &Value,
         responder: oneshot::Sender<Vec<u8>>,
+        browser: &str,
     ) {
         let item_id = payload
             .get("id")
@@ -1409,6 +1597,17 @@ impl VaultPreview {
             return;
         }
 
+        // The request is bound to the site it says it comes from, and the
+        // item to every site saved in it.
+        let Some(tab_host) = secure_page_host(&tab_url) else {
+            let _ = responder.send(Self::serialize_err(
+                req_id,
+                "originRequired",
+                "无法确认请求来自哪个网站，已拒绝",
+            ));
+            return;
+        };
+
         let Some(scope) = weak
             .update(app, |this, _| this.browser_access_scope())
             .ok()
@@ -1420,6 +1619,28 @@ impl VaultPreview {
                 "请等待保险库就绪后重试",
             ));
             return;
+        };
+
+        let Some(bg) = weak
+            .update(app, |_, cx| cx.background_executor().clone())
+            .ok()
+        else {
+            let _ = responder.send(Self::serialize_err(req_id, "closed", "桌面端已关闭"));
+            return;
+        };
+        let verdict = {
+            let item_id = item_id.clone();
+            let page = tab_url.clone();
+            bg.spawn(async move { Request::begin().browser_site(&item_id, &page) })
+                .await
+        };
+        let verdict = match verdict {
+            Ok(site) => site,
+            Err(error) => {
+                let message = crate::client::status_text(&error);
+                let _ = responder.send(Self::serialize_err(req_id, error.code(), &message));
+                return;
+            }
         };
 
         enum AuthPlan {
@@ -1436,6 +1657,9 @@ impl VaultPreview {
 
         let plan = weak
             .update_in(app, |this, window, cx| {
+                if this.browser_access_scope().as_ref() != Some(&scope) {
+                    return Err(("sessionChanged", "保险库状态已变化，请重试"));
+                }
                 if !this.settings.browser_integration {
                     return Err(("disabled", "浏览器联动已关闭"));
                 }
@@ -1454,42 +1678,62 @@ impl VaultPreview {
                     return Err(("notFound", "找不到对应的登录条目"));
                 };
 
-                // Copying non-sensitive username never requires biometric/password reprompt.
-                if action == "copy_username" {
-                    return Ok((
-                        item,
-                        AuthPlan::Direct {
-                            bg: cx.background_executor().clone(),
-                        },
-                    ));
-                }
+                match verdict {
+                    SiteVerdict::Foreign => {
+                        return Err((
+                            "siteMismatch",
+                            "当前网址不符合条目的 HTTPS 来源或匹配规则，请核对已保存的网址",
+                        ));
+                    }
+                    // Nothing ties the item to this site, so the user has to
+                    // vouch for it in the dialog whatever the gate is set to.
+                    SiteVerdict::NoSite => {}
+                    SiteVerdict::Belongs => {
+                        // Copying non-sensitive username never requires biometric/password reprompt.
+                        if action == "copy_username" {
+                            return Ok((
+                                item,
+                                AuthPlan::Direct {
+                                    bg: cx.background_executor().clone(),
+                                },
+                            ));
+                        }
+                        let needs_reprompt = item.reprompt;
+                        let combined = action == "fill"
+                            && payload
+                                .get("helloTicket")
+                                .and_then(Value::as_str)
+                                .is_some_and(|ticket| {
+                                    this.browser_bridge.hello_fill.take().is_some_and(|grant| {
+                                        grant.permits(&scope, browser, &tab_url, ticket, &item)
+                                    })
+                                });
+                        if (!this.settings.browser_biometric_gate || combined) && !needs_reprompt {
+                            return Ok((
+                                item,
+                                AuthPlan::Direct {
+                                    bg: cx.background_executor().clone(),
+                                },
+                            ));
+                        }
 
-                let needs_reprompt = item.reprompt;
-                let needs_gate = this.settings.browser_biometric_gate || needs_reprompt;
-                if !needs_gate {
-                    return Ok((
-                        item,
-                        AuthPlan::Direct {
-                            bg: cx.background_executor().clone(),
-                        },
-                    ));
-                }
-
-                // If biometric gate is active (without master-password reprompt) and Windows Hello is enrolled,
-                // verify hardware TPM Windows Hello signature directly!
-                if !needs_reprompt
-                    && let Some(acc) = this.client.active().filter(|a| a.hello_enabled)
-                    && let Some(hwnd) = crate::tray::window_hwnd_usize(window)
-                {
-                    crate::tray::restore_window_to_front(window);
-                    return Ok((
-                        item,
-                        AuthPlan::HelloThenDirect {
-                            account_id: acc.id.clone(),
-                            hwnd,
-                            bg: cx.background_executor().clone(),
-                        },
-                    ));
+                        // If biometric gate is active (without master-password reprompt) and Windows Hello is enrolled,
+                        // verify hardware TPM Windows Hello signature directly!
+                        if !needs_reprompt
+                            && let Some(acc) = this.client.active().filter(|a| a.hello_enabled)
+                            && let Some(hwnd) = crate::tray::window_hwnd_usize(window)
+                        {
+                            crate::tray::restore_window_to_front(window);
+                            return Ok((
+                                item,
+                                AuthPlan::HelloThenDirect {
+                                    account_id: acc.id.clone(),
+                                    hwnd,
+                                    bg: cx.background_executor().clone(),
+                                },
+                            ));
+                        }
+                    }
                 }
 
                 // Otherwise present the in-app approval / master-password reprompt modal.
@@ -1498,10 +1742,10 @@ impl VaultPreview {
                 let (tx, rx) = oneshot::channel();
                 let password_input =
                     cx.new(|cx| Input::new("输入主密码以授权浏览器读取", true, cx));
-                if needs_reprompt {
+                if item.reprompt {
                     password_input.read(cx).focus(window);
                 }
-                let origin_host = extract_url_host(&tab_url).unwrap_or_else(|| "当前网页".into());
+                let origin = web_origin(&tab_url).unwrap_or_else(|| tab_host.clone());
                 let action_label = match action.as_str() {
                     "copy_password" => "复制密码",
                     "copy_totp" => "复制动态验证码",
@@ -1513,13 +1757,15 @@ impl VaultPreview {
                     item_id: item.id.clone(),
                     item_name: item.name.clone(),
                     username: item.subtitle.clone(),
-                    origin_host,
+                    origin,
+                    browser: browser.to_owned(),
                     action_label,
-                    needs_password: needs_reprompt,
+                    needs_password: item.reprompt,
                     password_input,
                     error: None,
                     busy: false,
                     reply: Some(tx),
+                    write: None,
                 });
                 cx.notify();
                 Ok((item, AuthPlan::Modal(rx)))
@@ -1615,208 +1861,166 @@ impl VaultPreview {
         }
     }
 
-    async fn handle_create_login(
+    /// Saves or changes an item for the extension, but only after the user
+    /// allows it in the approval dialog.
+    async fn handle_browser_write(
         weak: &gpui::WeakEntity<Self>,
         app: &mut gpui::AsyncWindowContext,
         req_id: u64,
-        payload: &Value,
+        browser: &str,
+        parsed: Result<(BrowserWriteRequest, String), &'static str>,
         responder: oneshot::Sender<Vec<u8>>,
     ) {
-        let mut name = payload
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        let username = Zeroizing::new(
-            payload
-                .get("username")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim()
-                .to_owned(),
-        );
-        let password = Zeroizing::new(
-            payload
-                .get("password")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-        );
-        let uri = payload
-            .get("uri")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        let totp = Zeroizing::new(
-            payload
-                .get("totp")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim()
-                .to_owned(),
-        );
-
-        if name.is_empty() {
-            name = extract_url_host(&uri).unwrap_or_else(|| "新建登录项".into());
-        }
-
-        let prep = weak
-            .update(app, |this, cx| {
-                if !this.settings.browser_integration {
-                    return Err(("disabled", "浏览器联动已关闭"));
-                }
-                if this.client.state() != Session::Unlocked {
-                    return Err(("locked", "请先解锁桌面端保险库"));
-                }
-                if this.client.overview.as_ref().is_none_or(|ov| ov.read_only) {
-                    return Err(("readOnly", "当前离线只读快照不可写入，请先在桌面端同步"));
-                }
-                Ok(cx.background_executor().clone())
-            })
-            .unwrap_or(Err(("closed", "桌面端已关闭")));
-
-        let bg = match prep {
-            Ok(bg) => bg,
-            Err((code, msg)) => {
-                let _ = responder.send(Self::serialize_err(req_id, code, msg));
+        let (request, page_url) = match parsed {
+            Ok(parsed) => parsed,
+            Err(message) => {
+                let _ = responder.send(Self::serialize_err(req_id, "validation", message));
                 return;
             }
         };
 
-        let saved = bg
-            .spawn(async move {
-                let mut draft = Draft::default();
-                draft.item_type = 1;
-                draft.name = name;
-                if !username.is_empty() {
-                    draft
-                        .values
-                        .insert("username".into(), username.as_str().to_owned());
-                }
-                if !password.is_empty() {
-                    draft
-                        .values
-                        .insert("password".into(), password.as_str().to_owned());
-                }
-                if !totp.is_empty() {
-                    draft.values.insert("totp".into(), totp.as_str().to_owned());
-                }
-                if !uri.is_empty() {
-                    draft.uris.push(DraftUri {
-                        uri: Some(uri),
-                        r#match: None,
-                    });
-                }
-                Request::begin().save_item(&draft, "")
-            })
-            .await;
+        let Some(scope) = weak
+            .update(app, |this, _| this.browser_access_scope())
+            .ok()
+            .flatten()
+        else {
+            let _ = responder.send(Self::serialize_err(
+                req_id,
+                "sessionChanged",
+                "请等待保险库就绪后重试",
+            ));
+            return;
+        };
 
-        let reply = weak
-            .update(app, |this, cx| match saved {
-                Ok(mutation) => {
-                    let created_id = mutation.id.clone();
-                    this.accept_synced_overview(mutation.overview);
-                    this.broadcast_browser_state();
-                    this.ui.toast.show(
-                        ui::toast::ToastKind::Success,
-                        "已保存来自 Firefox 扩展的新登录项",
-                        std::time::Instant::now(),
-                        this.animate,
-                    );
-                    cx.notify();
-                    Self::serialize_ok(req_id, json!({ "id": created_id }))
-                }
-                Err(err) => {
-                    let msg = crate::client::status_text(&err);
-                    Self::serialize_err(req_id, err.code(), &msg)
-                }
-            })
-            .unwrap_or_else(|_| Self::serialize_err(req_id, "closed", "桌面端已关闭"));
-        let _ = responder.send(reply);
-    }
-
-    async fn handle_update_login_password(
-        weak: &gpui::WeakEntity<Self>,
-        app: &mut gpui::AsyncWindowContext,
-        req_id: u64,
-        payload: &Value,
-        responder: oneshot::Sender<Vec<u8>>,
-    ) {
-        let item_id = payload
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        let password = Zeroizing::new(
-            payload
-                .get("password")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-        );
-        if item_id.is_empty() || password.is_empty() {
-            let _ = responder.send(Self::serialize_err(req_id, "validation", "缺少更新参数"));
+        if secure_page_host(&page_url).is_none() {
+            let _ = responder.send(Self::serialize_err(
+                req_id,
+                "siteMismatch",
+                "仅支持 HTTPS 网站写入",
+            ));
             return;
         }
-        let prep = weak
-            .update(app, |this, cx| {
-                if !this.settings.browser_integration {
-                    return Err(("disabled", "浏览器联动已关闭"));
+        // A password change is bound to the item's sites like a read is.
+        if let BrowserWriteRequest::UpdatePassword { item_id, .. } = &request {
+            let Some(bg) = weak
+                .update(app, |_, cx| cx.background_executor().clone())
+                .ok()
+            else {
+                let _ = responder.send(Self::serialize_err(req_id, "closed", "桌面端已关闭"));
+                return;
+            };
+            let lookup = item_id.clone();
+            let page = page_url.clone();
+            let verdict = match bg
+                .spawn(async move { Request::begin().browser_site(&lookup, &page) })
+                .await
+            {
+                Ok(site) => site,
+                Err(error) => {
+                    let message = crate::client::status_text(&error);
+                    let _ = responder.send(Self::serialize_err(req_id, error.code(), &message));
+                    return;
                 }
-                if this.client.state() != Session::Unlocked {
-                    return Err(("locked", "请先解锁桌面端保险库"));
-                }
-                if this.client.overview.as_ref().is_none_or(|ov| ov.read_only) {
-                    return Err(("readOnly", "当前离线只读快照不可写入，请先在桌面端同步"));
-                }
-                Ok(cx.background_executor().clone())
-            })
-            .unwrap_or(Err(("closed", "桌面端已关闭")));
-
-        let bg = match prep {
-            Ok(bg) => bg,
-            Err((code, msg)) => {
-                let _ = responder.send(Self::serialize_err(req_id, code, msg));
+            };
+            if verdict == SiteVerdict::Foreign {
+                let _ = responder.send(Self::serialize_err(
+                    req_id,
+                    "siteMismatch",
+                    "该条目不属于当前网站，已拒绝修改",
+                ));
                 return;
             }
-        };
+        }
 
-        let updated: Result<desktop::Mutation, (String, String)> = bg
-            .spawn(async move {
-                let mut draft = Request::begin()
-                    .editor(&item_id, "")
-                    .map_err(|e| (e.code().to_owned(), crate::client::status_text(&e)))?;
-                if !draft.can_edit || draft.is_deleted {
-                    return Err(("validation".into(), "该条目只读或位于回收站中".into()));
+        let (tx, rx) = oneshot::channel();
+        let opened = weak.update_in(app, |this, window, cx| {
+            if !this.settings.browser_integration {
+                return Err(("disabled", "浏览器联动已关闭"));
+            }
+            if this.client.state() != Session::Unlocked {
+                return Err(("locked", "请先解锁桌面端保险库"));
+            }
+            if this.browser_access_scope().as_ref() != Some(&scope) {
+                return Err(("sessionChanged", "保险库状态已变化，请重试"));
+            }
+            if this.client.overview.as_ref().is_none_or(|ov| ov.read_only) {
+                return Err(("readOnly", "当前离线只读快照不可写入，请先在桌面端同步"));
+            }
+            if this.client.write_guard {
+                return Err(("notSynced", "上次写入结果尚未确认，请先在桌面端同步核对"));
+            }
+            // What the dialog says is about to change.
+            let (item_id, item_name, username, action_label) = match &request {
+                BrowserWriteRequest::Create { name, username, .. } => (
+                    String::new(),
+                    name.clone(),
+                    username.to_string(),
+                    "保存新登录项",
+                ),
+                BrowserWriteRequest::UpdatePassword { item_id, .. } => {
+                    let Some(item) = this
+                        .client
+                        .overview
+                        .iter()
+                        .flat_map(|overview| &overview.items)
+                        .find(|item| {
+                            item.id == *item_id
+                                && !item.deleted
+                                && !item.restricted
+                                && item.item_type == 1
+                        })
+                    else {
+                        return Err(("notFound", "找不到对应的登录条目"));
+                    };
+                    (
+                        item.id.clone(),
+                        item.name.clone(),
+                        item.subtitle.clone(),
+                        "更新登录密码",
+                    )
                 }
-                draft
-                    .values
-                    .insert("password".into(), password.as_str().to_owned());
-                Request::begin()
-                    .save_item(&draft, "")
-                    .map_err(|e| (e.code().to_owned(), crate::client::status_text(&e)))
-            })
-            .await;
+            };
+            let origin = web_origin(&page_url)
+                .or_else(|| extract_url_host(&page_url))
+                .unwrap_or_else(|| "未提供网站".into());
+            crate::tray::restore_window_to_front(window);
+            window.activate_window();
+            let password_input = cx.new(|cx| Input::new("输入主密码以授权浏览器读取", true, cx));
+            this.cancel_browser_approval(cx);
+            this.browser_bridge.pending_approval = Some(PendingBrowserApproval {
+                scope: scope.clone(),
+                item_id,
+                item_name,
+                username,
+                origin,
+                browser: browser.to_owned(),
+                action_label,
+                needs_password: false,
+                password_input,
+                error: None,
+                busy: false,
+                reply: None,
+                write: Some(Box::new(BrowserWrite {
+                    request: request.clone(),
+                    reply: Some(tx),
+                })),
+            });
+            cx.notify();
+            Ok(())
+        });
+        if let Err((code, message)) = opened.unwrap_or(Err(("closed", "桌面端已关闭"))) {
+            let _ = responder.send(Self::serialize_err(req_id, code, message));
+            return;
+        }
 
+        // A dropped sender means the dialog went away without an answer.
+        let outcome = rx
+            .await
+            .unwrap_or(Err(("cancelled".into(), "已取消".into())));
         let reply = weak
-            .update(app, |this, cx| match updated {
-                Ok(mutation) => {
-                    let id_out = mutation.id.clone();
-                    this.accept_synced_overview(mutation.overview);
-                    this.broadcast_browser_state();
-                    this.ui.toast.show(
-                        ui::toast::ToastKind::Success,
-                        "已更新来自 Firefox 扩展的登录密码",
-                        std::time::Instant::now(),
-                        this.animate,
-                    );
-                    cx.notify();
-                    Self::serialize_ok(req_id, json!({ "id": id_out }))
-                }
-                Err((code, msg)) => Self::serialize_err(req_id, &code, &msg),
+            .update(app, |_, _| match outcome {
+                Ok(id) => Self::serialize_ok(req_id, json!({ "id": id })),
+                Err((code, message)) => Self::serialize_err(req_id, &code, &message),
             })
             .unwrap_or_else(|_| Self::serialize_err(req_id, "closed", "桌面端已关闭"));
         let _ = responder.send(reply);
@@ -1829,6 +2033,27 @@ impl VaultPreview {
                 .update(cx, |input, cx| input.set("", cx));
             if let Some(tx) = modal.reply.take() {
                 let _ = tx.send(Err("已在桌面端拒绝填充授权".into()));
+            }
+            if let Some(mut write) = modal.write.take()
+                && let Some(tx) = write.reply.take()
+            {
+                if modal.busy {
+                    if self
+                        .client
+                        .active()
+                        .is_some_and(|a| a.id == modal.scope.account_id)
+                    {
+                        self.client.write_guard = true;
+                        self.client.overview_error =
+                            Some("写入结果待核对，请同步后检查条目".into());
+                    }
+                    let _ = tx.send(Err((
+                        "writeUncertain".into(),
+                        "写入已开始，请先同步核对结果".into(),
+                    )));
+                } else {
+                    let _ = tx.send(Err(("cancelled".into(), "已在桌面端拒绝写入".into())));
+                }
             }
             cx.notify();
         }
@@ -1846,6 +2071,43 @@ impl VaultPreview {
         if modal.busy {
             return;
         }
+        let approval_id = modal.password_input.entity_id();
+        let bg = cx.background_executor().clone();
+
+        if modal.write.is_some()
+            && (self.client.write_guard
+                || self.client.overview.as_ref().is_none_or(|ov| ov.read_only))
+        {
+            self.reject_unsynced_browser_write("notSynced", cx);
+            return;
+        }
+        // A write is carried out now; a read still has to prove who asked.
+        if let Some(write_request) = modal.write.as_ref().map(|write| write.request.clone()) {
+            let revision = self
+                .client
+                .overview
+                .as_ref()
+                .and_then(|overview| overview.items.iter().find(|item| item.id == modal.item_id))
+                .map(|item| item.revision_date.clone());
+            modal.busy = true;
+            modal.error = None;
+            // run() advances the operation generation before the worker is launched.
+            modal.scope.generation = self.client.generation.wrapping_add(1);
+            let request = Request::begin();
+            self.run(
+                "正在保存浏览器登录项",
+                Some(request),
+                cx,
+                move || {
+                    write_request
+                        .perform(request, revision.as_deref())
+                        .map(|mutation| (mutation.id.unwrap_or_default(), mutation.overview))
+                },
+                move |this, result, cx| this.finish_browser_write(approval_id, result, cx),
+            );
+            return;
+        }
+
         let password = if modal.needs_password {
             let val = Zeroizing::new(modal.password_input.read(cx).value().to_owned());
             if val.is_empty() {
@@ -1860,8 +2122,6 @@ impl VaultPreview {
         modal.busy = true;
         modal.error = None;
         let item_id = modal.item_id.clone();
-        let approval_id = modal.password_input.entity_id();
-        let bg = cx.background_executor().clone();
         cx.notify();
 
         cx.spawn(async move |weak, app| {
@@ -1873,6 +2133,85 @@ impl VaultPreview {
             });
         })
         .detach();
+    }
+
+    /// Completes an allowed write. The vault view is updated before the
+    /// extension hears that the change happened.
+    fn reject_unsynced_browser_write(&mut self, code: &str, cx: &mut Context<Self>) {
+        let message = "写入结果待核对。请先在桌面端同步并检查条目，再决定是否重新保存。";
+        if let Some(tx) = self
+            .browser_bridge
+            .pending_approval
+            .as_mut()
+            .and_then(|modal| modal.write.as_mut())
+            .and_then(|write| write.reply.take())
+        {
+            let _ = tx.send(Err((code.to_owned(), message.to_owned())));
+        }
+        self.cancel_browser_approval(cx);
+    }
+
+    fn finish_browser_write(
+        &mut self,
+        approval_id: gpui::EntityId,
+        result: Result<(String, desktop::Overview), (String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(modal) = self.browser_bridge.pending_approval.as_ref() else {
+            return;
+        };
+        // Work that was cancelled cannot complete a newer approval.
+        if modal.password_input.entity_id() != approval_id {
+            return;
+        }
+        if self.browser_access_scope().as_ref() != Some(&modal.scope) {
+            self.cancel_browser_approval(cx);
+            return;
+        }
+        let browser = peer::browser_display_name(&modal.browser);
+        let created = matches!(
+            modal.write.as_ref().map(|write| &write.request),
+            Some(BrowserWriteRequest::Create { .. })
+        );
+        match result {
+            Ok((id, overview)) => {
+                self.accept_synced_overview(overview);
+                if let Some(mut finished) = self.browser_bridge.pending_approval.take() {
+                    finished
+                        .password_input
+                        .update(cx, |input, cx| input.set("", cx));
+                    if let Some(mut write) = finished.write.take()
+                        && let Some(tx) = write.reply.take()
+                    {
+                        let _ = tx.send(Ok(id));
+                    }
+                }
+                self.ui.toast.show(
+                    ui::toast::ToastKind::Success,
+                    if created {
+                        format!("已保存来自 {browser} 的新登录项")
+                    } else {
+                        format!("已更新来自 {browser} 的登录密码")
+                    },
+                    std::time::Instant::now(),
+                    self.animate,
+                );
+            }
+            Err((code, message)) if crate::selection_requires_sync(&code) => {
+                self.client.write_guard = true;
+                self.client.overview_error = Some(message);
+                self.client.notice = "写入结果待核对，请同步后检查条目".into();
+                self.reject_unsynced_browser_write(&code, cx);
+            }
+            // Only a definite failure allows retrying this request.
+            Err((_, message)) => {
+                if let Some(modal) = self.browser_bridge.pending_approval.as_mut() {
+                    modal.busy = false;
+                    modal.error = Some(message);
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn finish_browser_approval(
@@ -1959,13 +2298,17 @@ impl VaultPreview {
                                     .text_size(px(ui::tokens::font::SUBTITLE))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::hex(pal.text))
-                                    .child(format!("Firefox 请求{}", modal.action_label)),
+                                    .child(format!(
+                                        "{}请求{}",
+                                        peer::browser_display_name(&modal.browser),
+                                        modal.action_label
+                                    )),
                             )
                             .child(
                                 div()
                                     .text_size(px(ui::tokens::font::CAPTION))
                                     .text_color(theme::hex(pal.text_muted))
-                                    .child(format!("目标站点：{}", modal.origin_host)),
+                                    .child(format!("请求页面：{}", modal.origin)),
                             ),
                     ),
             )
@@ -2042,10 +2385,11 @@ impl VaultPreview {
                         .h(px(34.))
                         .px(px(16.))
                         .when(modal.busy, |b| b.opacity(0.5))
-                        .child(if modal.busy {
-                            "验证中…"
-                        } else {
-                            "允许并发送"
+                        .child(match (modal.write.is_some(), modal.busy) {
+                            (true, true) => "保存中…",
+                            (true, false) => "允许并保存",
+                            (false, true) => "验证中…",
+                            (false, false) => "允许并发送",
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.approve_browser_request(cx);
@@ -2057,20 +2401,24 @@ impl VaultPreview {
 
 fn decrypt_secret_payload(item_id: &str, master_password: &str) -> Result<SecretPayload, String> {
     let req = Request::begin();
-    let mut detail = req
+    let detail = req
         .detail(item_id, master_password)
         .map_err(|e| crate::client::status_text(&e))?;
+    Ok(browser_payload(detail))
+}
+
+fn browser_payload(mut detail: desktop::Detail) -> SecretPayload {
     let mut username = Zeroizing::new(String::new());
     let mut password = Zeroizing::new(String::new());
     let mut profile_map = serde_json::Map::new();
-    for field in &mut detail.fields {
+    // Only the SDK's built-in fields belong to the browser's fixed schema.
+    // Field::drop wipes values that are not moved into the approved payload.
+    for field in detail.fields.iter_mut().filter(|field| !field.custom) {
         if detail.item_type == 1 {
             if field.label == "用户名" && username.is_empty() {
                 *username = std::mem::take(&mut field.value);
-            } else if field.label == "密码" && password.is_empty() {
+            } else if field.label == "密码" && field.sensitive && password.is_empty() {
                 *password = std::mem::take(&mut field.value);
-            } else {
-                field.value.zeroize();
             }
         } else {
             let key = match (detail.item_type, field.label.as_str()) {
@@ -2099,7 +2447,6 @@ fn decrypt_secret_payload(item_id: &str, master_password: &str) -> Result<Secret
             if let Some(k) = key {
                 profile_map.insert(k.into(), Value::String(std::mem::take(&mut field.value)));
             }
-            field.value.zeroize();
         }
     }
     let now_unix = chrono::Utc::now().timestamp();
@@ -2112,109 +2459,165 @@ fn decrypt_secret_payload(item_id: &str, master_password: &str) -> Result<Secret
     };
     let item_type = detail.item_type;
     detail.revoke();
-    Ok(SecretPayload {
+    SecretPayload {
         username,
         password,
         totp,
         totp_remaining,
         profile_fields: (item_type != 1).then_some(profile_map),
-    })
+    }
 }
 
 impl VaultPreview {
-    async fn handle_unlock_pin(
-        weak: &gpui::WeakEntity<Self>,
-        app: &mut gpui::AsyncWindowContext,
-        req_id: u64,
-        payload: &Value,
-        responder: oneshot::Sender<Vec<u8>>,
-    ) {
+    /// Browser unlocks share the desktop operation queue, cancellation and timeout handling.
+    fn start_browser_unlock(
+        &mut self,
+        req: &WireRequest,
+        browser: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<oneshot::Receiver<Vec<u8>>, (&'static str, &'static str)> {
+        let id = req.id;
+        let (tx, rx) = oneshot::channel();
+        if !self.settings.browser_integration
+            || !self.client.ready()
+            || self.closing
+            || self.lock_queued
+            || self.client.session_transition_pending
+        {
+            return Err(("sessionChanged", "请等待保险库就绪后重试"));
+        }
+        if self.client.state() == Session::Unlocked {
+            let _ = tx.send(Self::serialize_ok(id, self.current_browser_status_json()));
+            return Ok(rx);
+        }
+        let account = self
+            .client
+            .active()
+            .filter(|a| a.session() == Session::Locked)
+            .ok_or(("locked", "请先登录"))?;
+        let account_id = account.id.clone();
+        let hello = req.kind == "unlock_hello";
         let pin = Zeroizing::new(
-            payload
+            req.payload
                 .get("pin")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .trim()
                 .to_owned(),
         );
-        if pin.is_empty() {
-            let _ = responder.send(Self::serialize_err(req_id, "wrongPin", "请输入 PIN 码"));
-            return;
-        }
-        let prep = weak
-            .update(app, |this, cx| {
-                if this.client.state() == Session::Unlocked {
-                    return Ok(None);
-                }
-                let Some(acc) = this
-                    .client
-                    .active()
-                    .filter(|a| a.session() == Session::Locked && a.pin_enabled)
-                else {
-                    return Err(("pinNotEnabled", "当前账户未开启 PIN 码解锁"));
+        let hwnd = if hello {
+            crate::tray::restore_window_to_front(window);
+            window.activate_window();
+            if !account.hello_enabled {
+                self.open_unlock(window, cx);
+                return Err(("helloNotEnabled", "请在桌面端输入主密码解锁"));
+            }
+            Some(
+                crate::tray::window_hwnd_usize(window)
+                    .filter(|h| *h != 0)
+                    .ok_or(("helloUnavailable", "无法获取桌面窗口句柄"))?,
+            )
+        } else {
+            if !account.pin_enabled {
+                return Err(("pinNotEnabled", "当前账户未开启 PIN 码解锁"));
+            }
+            if pin.is_empty() {
+                return Err(("wrongPin", "请输入 PIN 码"));
+            }
+            None
+        };
+        let page = req
+            .payload
+            .get("fillUrl")
+            .and_then(Value::as_str)
+            .filter(|_| hello)
+            .map(str::to_owned);
+        let browser = browser.to_owned();
+        let bridge = self.browser_bridge.access_generation;
+        let form = self.client.form_generation;
+        let expected = account_id.clone();
+        let token = Request::begin();
+        self.client.session_transition_pending = true;
+        self.run(
+            "正在为浏览器解锁",
+            Some(token),
+            cx,
+            move || {
+                let result = match hwnd {
+                    Some(hwnd) => token.unlock_hello(&account_id, hwnd),
+                    None => token.unlock_pin(&account_id, &pin),
                 };
-                Ok(Some((acc.id.clone(), cx.background_executor().clone())))
-            })
-            .unwrap_or(Err(("closed", "桌面端已关闭")));
-
-        match prep {
-            Ok(None) => {
-                let status = weak
-                    .update(app, |this, _| this.current_browser_status_json())
-                    .unwrap_or(Value::Null);
-                let _ = responder.send(Self::serialize_ok(req_id, status));
-            }
-            Ok(Some((account_id, bg))) => {
-                let token = Request::begin();
-                let unlocked = bg
-                    .spawn(async move {
-                        match token.unlock_pin(&account_id, &pin) {
-                            Ok(()) => {
-                                let accounts = desktop::accounts().map_err(|e| (e, None))?;
-                                let overview = desktop::overview().ok();
-                                Ok((accounts, overview))
-                            }
-                            Err(err) => {
-                                let refreshed = (err.code() == "pinRevoked")
-                                    .then(|| desktop::accounts().ok())
-                                    .flatten();
-                                Err((err, refreshed))
-                            }
+                match result {
+                    Ok(()) => crate::client::snapshot().map_err(|err| (err, None, true)),
+                    Err(err) => {
+                        let refreshed = (err.code() == "pinRevoked")
+                            .then(|| desktop::accounts().ok())
+                            .flatten();
+                        Err((err, refreshed, false))
+                    }
+                }
+            },
+            move |this, result, cx| {
+                this.client.session_transition_pending = false;
+                if this.lock_queued
+                    || !this.settings.browser_integration
+                    || this.client.form_generation != form
+                    || this.browser_bridge.access_generation != bridge
+                    || this.client.active().is_none_or(|a| a.id != expected)
+                {
+                    this.lock_queued = true;
+                    let _ = tx.send(Self::serialize_err(
+                        id,
+                        "sessionChanged",
+                        "解锁期间保险库状态已变化",
+                    ));
+                    return;
+                }
+                let reply = match result {
+                    Ok(snapshot) => {
+                        this.close_form(cx);
+                        this.apply_snapshot(snapshot, cx);
+                        this.session_notice();
+                        let mut status = this.current_browser_status_json();
+                        if let Some(page) = page
+                            && let Some(scope) = this
+                                .browser_access_scope()
+                                .filter(|s| s.account_id == expected)
+                            && let Some(item) = this
+                                .client
+                                .overview
+                                .as_ref()
+                                .and_then(|ov| single_login(&ov.items, &page))
+                        {
+                            let ticket = uuid::Uuid::new_v4();
+                            status["helloTicket"] = json!(ticket.to_string());
+                            status["fillItem"] = json!(item.id);
+                            this.browser_bridge.hello_fill = Some(HelloFill {
+                                scope,
+                                browser,
+                                page,
+                                ticket,
+                                item_id: item.id.clone(),
+                                start: std::time::Instant::now(),
+                            });
                         }
-                    })
-                    .await;
-                let reply = weak
-                    .update(app, |this, cx| match unlocked {
-                        Ok((accounts, overview)) => {
-                            this.close_form(cx);
+                        Self::serialize_ok(id, status)
+                    }
+                    Err((err, refreshed, committed)) => {
+                        if let Some(accounts) = refreshed {
                             this.client.accounts = accounts;
-                            if let Some(ov) = overview {
-                                this.client.set_overview(ov);
-                            }
-                            this.invalidate_query();
-                            this.session_notice();
+                            this.client.unlock_with_pin = false;
                             this.broadcast_browser_state();
-                            cx.notify();
-                            Self::serialize_ok(req_id, this.current_browser_status_json())
                         }
-                        Err((err, refreshed)) => {
-                            if let Some(accounts) = refreshed {
-                                this.client.accounts = accounts;
-                                this.client.unlock_with_pin = false;
-                                this.broadcast_browser_state();
-                                cx.notify();
-                            }
-                            let msg = crate::client::status_text(&err);
-                            Self::serialize_err(req_id, err.code(), &msg)
-                        }
-                    })
-                    .unwrap_or_else(|_| Self::serialize_err(req_id, "closed", "桌面端已关闭"));
-                let _ = responder.send(reply);
-            }
-            Err((code, msg)) => {
-                let _ = responder.send(Self::serialize_err(req_id, code, msg));
-            }
-        }
+                        this.lock_queued |= committed;
+                        Self::serialize_err(id, err.code(), &crate::client::status_text(&err))
+                    }
+                };
+                let _ = tx.send(reply);
+            },
+        );
+        Ok(rx)
     }
 
     async fn handle_get_autofill_profile(
@@ -2223,6 +2626,7 @@ impl VaultPreview {
         req_id: u64,
         payload: &Value,
         responder: oneshot::Sender<Vec<u8>>,
+        browser: &str,
     ) {
         let item_id = payload
             .get("id")
@@ -2239,6 +2643,17 @@ impl VaultPreview {
             return;
         }
 
+        // A card or an identity has no site to be checked against, so the
+        // dialog is the only thing that vouches for the request.
+        let Some(tab_host) = secure_page_host(&tab_url) else {
+            let _ = responder.send(Self::serialize_err(
+                req_id,
+                "originRequired",
+                "无法确认请求来自哪个网站，已拒绝",
+            ));
+            return;
+        };
+
         let Some(scope) = weak
             .update(app, |this, _| this.browser_access_scope())
             .ok()
@@ -2252,17 +2667,7 @@ impl VaultPreview {
             return;
         };
 
-        enum ProfilePlan {
-            Direct(gpui::BackgroundExecutor),
-            Hello {
-                account_id: String,
-                hwnd: usize,
-                bg: gpui::BackgroundExecutor,
-            },
-            Modal(oneshot::Receiver<Result<SecretPayload, String>>),
-        }
-
-        let plan = weak
+        let opened = weak
             .update_in(app, |this, window, cx| {
                 if !this.settings.browser_integration {
                     return Err(("disabled", "浏览器联动已关闭"));
@@ -2287,89 +2692,50 @@ impl VaultPreview {
                     return Err(("notFound", "找不到对应的填表条目"));
                 };
 
-                let needs_reprompt = item.reprompt;
-                let needs_gate = this.settings.browser_biometric_gate || needs_reprompt;
-                if !needs_gate {
-                    return Ok((item, ProfilePlan::Direct(cx.background_executor().clone())));
-                }
-                if !needs_reprompt
-                    && let Some(acc) = this.client.active().filter(|a| a.hello_enabled)
-                    && let Some(hwnd) = crate::tray::window_hwnd_usize(window)
-                {
-                    crate::tray::restore_window_to_front(window);
-                    return Ok((
-                        item,
-                        ProfilePlan::Hello {
-                            account_id: acc.id.clone(),
-                            hwnd,
-                            bg: cx.background_executor().clone(),
-                        },
-                    ));
-                }
-
-                crate::tray::restore_window_to_front(window);
-                window.activate_window();
                 let (tx, rx) = oneshot::channel();
                 let password_input = cx.new(|cx| Input::new("输入主密码以授权填表", true, cx));
-                if needs_reprompt {
+                if item.reprompt {
                     password_input.read(cx).focus(window);
                 }
-                let origin_host = extract_url_host(&tab_url).unwrap_or_else(|| "当前网页".into());
+                let origin = web_origin(&tab_url).unwrap_or_else(|| tab_host.clone());
+                crate::tray::restore_window_to_front(window);
+                window.activate_window();
                 this.cancel_browser_approval(cx);
                 this.browser_bridge.pending_approval = Some(PendingBrowserApproval {
                     scope: scope.clone(),
                     item_id: item.id.clone(),
                     item_name: item.name.clone(),
                     username: item.subtitle.clone(),
-                    origin_host,
+                    origin,
+                    browser: browser.to_owned(),
                     action_label: if item.item_type == 3 {
                         "填充银行卡信息"
                     } else {
                         "填充身份信息"
                     },
-                    needs_password: needs_reprompt,
+                    needs_password: item.reprompt,
                     password_input,
                     error: None,
                     busy: false,
                     reply: Some(tx),
+                    write: None,
                 });
                 cx.notify();
-                Ok((item, ProfilePlan::Modal(rx)))
+                Ok((item, rx))
             })
             .unwrap_or(Err(("closed", "桌面端已关闭")));
 
-        let (item, plan) = match plan {
-            Ok(v) => v,
+        let (item, receiver) = match opened {
+            Ok(opened) => opened,
             Err((code, msg)) => {
                 let _ = responder.send(Self::serialize_err(req_id, code, msg));
                 return;
             }
         };
 
-        let res = match plan {
-            ProfilePlan::Direct(bg) => {
-                let id_clone = item.id.clone();
-                bg.spawn(async move { decrypt_secret_payload(&id_clone, "") })
-                    .await
-            }
-            ProfilePlan::Hello {
-                account_id,
-                hwnd,
-                bg,
-            } => {
-                let id_clone = item.id.clone();
-                bg.spawn(async move {
-                    Request::begin()
-                        .verify_hello(&account_id, hwnd)
-                        .map_err(|e| crate::client::status_text(&e))?;
-                    decrypt_secret_payload(&id_clone, "")
-                })
-                .await
-            }
-            ProfilePlan::Modal(rx) => match rx.await {
-                Ok(r) => r,
-                Err(_) => Err("已取消授权".into()),
-            },
+        let res = match receiver.await {
+            Ok(result) => result,
+            Err(_) => Err("已取消授权".into()),
         };
 
         if !matches!(
@@ -2412,6 +2778,9 @@ impl VaultPreview {
 
 #[cfg(windows)]
 mod win_pipe {
+    pub(crate) mod ssh_pipe {
+        include!("ssh_pipe.rs");
+    }
     use super::*;
     use std::{
         ffi::c_void,
@@ -2594,6 +2963,8 @@ mod win_pipe {
         stop_event: Arc<OwnedHandle>,
         clients: Arc<Mutex<Vec<Arc<PipeClientWriter>>>>,
         client_count: Arc<AtomicUsize>,
+        rejected: Arc<AtomicUsize>,
+        last_rejection: Arc<Mutex<Option<&'static str>>>,
     }
 
     impl BridgeServer {
@@ -2601,6 +2972,20 @@ mod win_pipe {
             pipe_name: &str,
             inbound: mpsc::UnboundedSender<InboundBridgeEvent>,
         ) -> Result<Self, String> {
+            Self::start_with(pipe_name, inbound, desktop_peer_verifier())
+        }
+
+        /// `verifier` decides per connecting PID whether the client may use the
+        /// bridge. An untrusted client is disconnected before any of its bytes
+        /// are read.
+        pub fn start_with(
+            pipe_name: &str,
+            inbound: mpsc::UnboundedSender<InboundBridgeEvent>,
+            verifier: PeerVerifier,
+        ) -> Result<Self, String> {
+            // Without a descriptor of our own the pipe would get a default DACL.
+            let security = peer::PipeSecurity::new()
+                .ok_or_else(|| "无法创建浏览器桥接管道的安全描述符".to_owned())?;
             let stop_event_raw = unsafe { CreateEventW(null(), 1, 0, null()) };
             if stop_event_raw.is_null() {
                 return Err("CreateEventW failed".into());
@@ -2609,12 +2994,16 @@ mod win_pipe {
             let stop_flag = Arc::new(AtomicBool::new(false));
             let clients: Arc<Mutex<Vec<Arc<PipeClientWriter>>>> = Arc::new(Mutex::new(Vec::new()));
             let client_count = Arc::new(AtomicUsize::new(0));
+            let rejected = Arc::new(AtomicUsize::new(0));
+            let last_rejection: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
 
             let pipe_wide = wide_null(pipe_name);
             let stop_flag_bg = stop_flag.clone();
             let stop_event_bg = stop_event.clone();
             let clients_bg = clients.clone();
             let count_bg = client_count.clone();
+            let rejected_bg = rejected.clone();
+            let last_rejection_bg = last_rejection.clone();
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
             std::thread::Builder::new()
@@ -2639,7 +3028,7 @@ mod win_pipe {
                                 64 * 1024,
                                 64 * 1024,
                                 0,
-                                null(),
+                                security.attributes().cast(),
                             )
                         };
                         if pipe_raw.is_null() || pipe_raw == INVALID_HANDLE_VALUE {
@@ -2683,7 +3072,9 @@ mod win_pipe {
                             }
                         }
 
-                        // Verify client belongs to the exact same desktop Windows session.
+                        // The client has to be our native-host relay, started by
+                        // a known browser, in the same desktop session. It is
+                        // disconnected before any of its bytes are read.
                         let mut client_pid = 0u32;
                         let mut client_session = u32::MAX;
                         let same_session = unsafe {
@@ -2691,7 +3082,28 @@ mod win_pipe {
                                 && ProcessIdToSessionId(client_pid, &mut client_session) != 0
                                 && client_session == own_session
                         };
-                        if !same_session {
+                        let browser = match peer_browser(if same_session {
+                            verifier(client_pid)
+                        } else {
+                            PeerVerdict::Untrusted("sessionMismatch")
+                        }) {
+                            Ok(browser) => browser,
+                            Err(reason) => {
+                                rejected_bg.fetch_add(1, Ordering::Relaxed);
+                                if let Ok(mut last) = last_rejection_bg.lock() {
+                                    *last = Some(reason);
+                                }
+                                unsafe {
+                                    let _ = DisconnectNamedPipe(pipe.0);
+                                }
+                                continue;
+                            }
+                        };
+                        // Every client owns a thread; a flood must not exhaust them.
+                        if clients_bg
+                            .lock()
+                            .is_ok_and(|clients| clients.len() >= MAX_BRIDGE_CLIENTS)
+                        {
                             unsafe {
                                 let _ = DisconnectNamedPipe(pipe.0);
                             }
@@ -2739,6 +3151,7 @@ mod win_pipe {
                                             .unbounded_send(InboundBridgeEvent::Request {
                                                 request: req,
                                                 responder: tx,
+                                                browser: browser.clone(),
                                             })
                                             .is_err()
                                         {
@@ -2773,7 +3186,17 @@ mod win_pipe {
                 stop_event,
                 clients,
                 client_count,
+                rejected,
+                last_rejection,
             })
+        }
+
+        /// How many connections were refused since the server started, and why
+        /// the most recent one was. Carries no data about the peer.
+        pub fn rejection_summary(&self) -> Option<(usize, &'static str)> {
+            let rejected = self.rejected.load(Ordering::Relaxed);
+            let last = self.last_rejection.lock().ok().and_then(|last| *last);
+            Some((rejected, last?))
         }
 
         pub fn client_count(&self) -> usize {
@@ -2840,6 +3263,18 @@ mod win_pipe {
         None
     }
 
+    fn pipe_server_is_our_image(pipe: Handle) -> bool {
+        static REFERENCE: std::sync::OnceLock<peer::ReferenceImage> = std::sync::OnceLock::new();
+        let mut server_pid = 0u32;
+        let known = unsafe { GetNamedPipeServerProcessId(pipe, &mut server_pid) } != 0;
+        known
+            && server_pid != 0
+            && server_is_our_image(
+                server_pid,
+                REFERENCE.get_or_init(peer::ReferenceImage::current_exe),
+            )
+    }
+
     fn spawn_desktop_app() {
         // Launch MSIX packaged Bytewarden if registered; fallback to sibling Bytewarden-GPUI-Preview.exe.
         let launched_msix = std::process::Command::new("explorer.exe")
@@ -2865,6 +3300,11 @@ mod win_pipe {
         let try_attach =
             |stdout_mutex: &Arc<Mutex<io::Stdout>>| -> Option<(Arc<OwnedHandle>, OwnedHandle)> {
                 let pipe = connect_pipe_once(&pipe_wide)?;
+                // The desktop gets PINs, submitted passwords and clipboard text.
+                // A pipe created by some other program must not see any of it.
+                if !pipe_server_is_our_image(pipe.0) {
+                    return None;
+                }
                 let write_ev = OwnedHandle(unsafe { CreateEventW(null(), 1, 0, null()) });
                 if write_ev.0.is_null() {
                     return None;
@@ -3107,6 +3547,7 @@ mod win_pipe {
         fn DisconnectNamedPipe(pipe: Handle) -> i32;
         fn WaitNamedPipeW(name: *const u16, timeout: u32) -> i32;
         fn GetNamedPipeClientProcessId(pipe: Handle, client_pid: *mut u32) -> i32;
+        fn GetNamedPipeServerProcessId(pipe: Handle, server_pid: *mut u32) -> i32;
         fn CreateFileW(
             name: *const u16,
             access: u32,
@@ -3205,12 +3646,26 @@ mod win_pipe {
             let tag = format!("test-{}", uuid::Uuid::new_v4().simple());
             let pipe_name = pipe_name_for_scope(&tag);
             let (tx, mut rx) = mpsc::unbounded();
-            let server = BridgeServer::start(&pipe_name, tx).expect("bridge server starts");
+            let server = BridgeServer::start_with(
+                &pipe_name,
+                tx,
+                Arc::new(|_| PeerVerdict::Trusted {
+                    browser: "firefox.exe".into(),
+                }),
+            )
+            .expect("bridge server starts");
 
             // Spawn a responder thread that echoes ping requests.
             let responder_handle = std::thread::spawn(move || {
                 while let Some(ev) = futures::executor::block_on(rx.next()) {
-                    if let InboundBridgeEvent::Request { request, responder } = ev {
+                    if let InboundBridgeEvent::Request {
+                        request,
+                        responder,
+                        browser,
+                    } = ev
+                    {
+                        // The verified browser travels with every request.
+                        assert_eq!(browser, "firefox.exe");
                         let out = serde_json::to_vec(&json!({
                             "id": request.id,
                             "ok": true,
@@ -3260,6 +3715,87 @@ mod win_pipe {
             responder_handle.join().unwrap();
             server.stop();
         }
+
+        #[test]
+        fn bridge_disconnects_a_client_that_was_not_started_by_a_browser() {
+            let tag = format!("test-{}", uuid::Uuid::new_v4().simple());
+            let pipe_name = pipe_name_for_scope(&tag);
+            let (tx, mut rx) = mpsc::unbounded();
+            // The production verifier. This test binary is its own image, so
+            // only the "started by a known browser" rule can reject it.
+            let server = BridgeServer::start(&pipe_name, tx).expect("bridge server starts");
+
+            // Answer any request that reaches the application, so a regression
+            // fails the assertion below instead of blocking the client read.
+            let responder_handle = std::thread::spawn(move || {
+                while let Some(ev) = futures::executor::block_on(rx.next()) {
+                    if let InboundBridgeEvent::Request {
+                        request, responder, ..
+                    } = ev
+                    {
+                        let _ = responder.send(
+                            serde_json::to_vec(&json!({ "id": request.id, "ok": true })).unwrap(),
+                        );
+                    }
+                }
+            });
+
+            let wide = wide_null(&pipe_name);
+            let client = connect_pipe_once(&wide).expect("client connects to named pipe");
+            let write_ev = OwnedHandle(unsafe { CreateEventW(null(), 1, 0, null()) });
+            let read_ev = OwnedHandle(unsafe { CreateEventW(null(), 1, 0, null()) });
+            let req_bytes = serde_json::to_vec(&json!({
+                "id": 8,
+                "type": "get_credentials",
+                "payload": {}
+            }))
+            .unwrap();
+            // The server may disconnect before the request is even written.
+            let _ = unsafe { write_pipe_frame(client.0, write_ev.0, &req_bytes) };
+            let reply = unsafe { read_pipe_frame(client.0, read_ev.0) };
+            assert!(
+                reply.is_err(),
+                "a client that is not the native-host relay must not be answered"
+            );
+            assert_eq!(server.rejection_summary(), Some((1, "parentNotBrowser")));
+            drop(client);
+            server.stop();
+            responder_handle.join().unwrap();
+        }
+
+        #[test]
+        fn relay_shares_the_pipe_only_with_a_server_running_this_image() {
+            let tag = format!("test-{}", uuid::Uuid::new_v4().simple());
+            let pipe_name = pipe_name_for_scope(&tag);
+            let (tx, rx) = mpsc::unbounded();
+            // Keep the test pipe connected until the client has checked its
+            // owner. Immediate rejection can disconnect it before Windows
+            // answers GetNamedPipeServerProcessId, even for our own process.
+            let (checked, wait) = std::sync::mpsc::sync_channel::<()>(1);
+            let wait = Mutex::new(wait);
+            let server = BridgeServer::start_with(
+                &pipe_name,
+                tx,
+                Arc::new(move |_| {
+                    let _ = wait
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(5));
+                    PeerVerdict::Untrusted("testPeer")
+                }),
+            )
+            .expect("bridge server starts");
+
+            let client = connect_pipe_once(&wide_null(&pipe_name)).expect("client connects");
+            // This test process owns the pipe and is also the reference image.
+            assert!(pipe_server_is_our_image(client.0));
+            // Anything that is not a pipe owned by a process cannot vouch for it.
+            assert!(!pipe_server_is_our_image(null_mut()));
+            checked.send(()).unwrap();
+            drop(client);
+            server.stop();
+            drop(rx);
+        }
     }
 }
 
@@ -3271,7 +3807,6 @@ mod unix_pipe {
         net::Shutdown,
         os::unix::{
             fs::{DirBuilderExt, MetadataExt, PermissionsExt},
-            io::AsRawFd,
             net::{UnixListener, UnixStream},
         },
         path::Path,
@@ -3302,32 +3837,22 @@ mod unix_pipe {
         Ok(())
     }
 
-    fn verify_peer_same_uid(stream: &UnixStream) -> bool {
-        let own_uid = unsafe { libc::geteuid() };
-        #[cfg(target_os = "linux")]
-        {
-            let mut cred = libc::ucred {
-                pid: 0,
-                uid: u32::MAX,
-                gid: u32::MAX,
-            };
-            let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-            let rc = unsafe {
-                libc::getsockopt(
-                    stream.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_PEERCRED,
-                    (&mut cred as *mut libc::ucred).cast(),
-                    &mut len,
-                )
-            };
-            rc == 0 && cred.uid == own_uid
+    /// The client has to belong to this user and pass the injected verifier.
+    /// The PID comes from the kernel, not from the peer.
+    fn client_verdict(stream: &UnixStream, verifier: &PeerVerifier) -> PeerVerdict {
+        match peer::peer_credentials(stream) {
+            Some((pid, uid)) if uid == unsafe { libc::geteuid() } => verifier(pid),
+            _ => PeerVerdict::Untrusted("uidMismatch"),
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (stream, own_uid);
-            true
-        }
+    }
+
+    /// The desktop gets PINs, submitted passwords and clipboard text, so a
+    /// socket created by some other program must not see any of it.
+    fn server_is_our_image(stream: &UnixStream, reference: &peer::ReferenceImage) -> bool {
+        peer::peer_credentials(stream)
+            .filter(|(_, uid)| *uid == unsafe { libc::geteuid() })
+            .and_then(|(pid, _)| inspect_process(pid, reference).ok())
+            .is_ok_and(|facts| matches!(judge_server(&facts), PeerVerdict::Trusted { .. }))
     }
 
     struct UnixClientWriter {
@@ -3361,12 +3886,25 @@ mod unix_pipe {
         stop_flag: Arc<AtomicBool>,
         clients: Arc<Mutex<Vec<Arc<UnixClientWriter>>>>,
         client_count: Arc<AtomicUsize>,
+        rejected: Arc<AtomicUsize>,
+        last_rejection: Arc<Mutex<Option<&'static str>>>,
     }
 
     impl BridgeServer {
         pub fn start(
             pipe_name: &str,
             inbound: mpsc::UnboundedSender<InboundBridgeEvent>,
+        ) -> Result<Self, String> {
+            Self::start_with(pipe_name, inbound, desktop_peer_verifier())
+        }
+
+        /// `verifier` decides per connecting PID whether the client may use the
+        /// bridge. An untrusted client is disconnected before any of its bytes
+        /// are read.
+        pub fn start_with(
+            pipe_name: &str,
+            inbound: mpsc::UnboundedSender<InboundBridgeEvent>,
+            verifier: PeerVerifier,
         ) -> Result<Self, String> {
             let socket_path = PathBuf::from(pipe_name);
             ensure_secure_socket_parent(&socket_path)?;
@@ -3378,10 +3916,14 @@ mod unix_pipe {
             let stop_flag = Arc::new(AtomicBool::new(false));
             let clients: Arc<Mutex<Vec<Arc<UnixClientWriter>>>> = Arc::new(Mutex::new(Vec::new()));
             let client_count = Arc::new(AtomicUsize::new(0));
+            let rejected = Arc::new(AtomicUsize::new(0));
+            let last_rejection: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
 
             let stop_bg = stop_flag.clone();
             let clients_bg = clients.clone();
             let count_bg = client_count.clone();
+            let rejected_bg = rejected.clone();
+            let last_rejection_bg = last_rejection.clone();
 
             std::thread::Builder::new()
                 .name("bw-browser-bridge".into())
@@ -3398,7 +3940,24 @@ mod unix_pipe {
                             std::thread::sleep(Duration::from_millis(50));
                             continue;
                         };
-                        if !verify_peer_same_uid(&stream) {
+                        // An untrusted client is shut down before any of its
+                        // bytes are read.
+                        let browser = match peer_browser(client_verdict(&stream, &verifier)) {
+                            Ok(browser) => browser,
+                            Err(reason) => {
+                                rejected_bg.fetch_add(1, Ordering::Relaxed);
+                                if let Ok(mut last) = last_rejection_bg.lock() {
+                                    *last = Some(reason);
+                                }
+                                let _ = stream.shutdown(Shutdown::Both);
+                                continue;
+                            }
+                        };
+                        // Every client owns a thread; a flood must not exhaust them.
+                        if clients_bg
+                            .lock()
+                            .is_ok_and(|clients| clients.len() >= MAX_BRIDGE_CLIENTS)
+                        {
                             let _ = stream.shutdown(Shutdown::Both);
                             continue;
                         }
@@ -3438,6 +3997,7 @@ mod unix_pipe {
                                         .unbounded_send(InboundBridgeEvent::Request {
                                             request: req,
                                             responder: tx,
+                                            browser: browser.clone(),
                                         })
                                         .is_err()
                                     {
@@ -3468,7 +4028,17 @@ mod unix_pipe {
                 stop_flag,
                 clients,
                 client_count,
+                rejected,
+                last_rejection,
             })
+        }
+
+        /// How many connections were refused since the server started, and why
+        /// the most recent one was. Carries no data about the peer.
+        pub fn rejection_summary(&self) -> Option<(usize, &'static str)> {
+            let rejected = self.rejected.load(Ordering::Relaxed);
+            let last = self.last_rejection.lock().ok().and_then(|last| *last);
+            Some((rejected, last?))
         }
 
         pub fn client_count(&self) -> usize {
@@ -3529,9 +4099,13 @@ mod unix_pipe {
     pub fn run_stdio_relay(pipe_name: &str) -> io::Result<()> {
         let sock_path = PathBuf::from(pipe_name);
         let stdout_mutex = Arc::new(Mutex::new(io::stdout()));
+        let reference = peer::ReferenceImage::current_exe();
 
         let try_attach = |stdout_mutex: &Arc<Mutex<io::Stdout>>| -> Option<UnixStream> {
             let stream = UnixStream::connect(&sock_path).ok()?;
+            if !server_is_our_image(&stream, &reference) {
+                return None;
+            }
             let mut reader = stream.try_clone().ok()?;
             let stdout_reader = stdout_mutex.clone();
             std::thread::Builder::new()
@@ -3651,11 +4225,25 @@ mod unix_pipe {
             let tag = format!("test-{}", uuid::Uuid::new_v4().simple());
             let sock_path = pipe_name_for_scope(&tag);
             let (tx, mut rx) = mpsc::unbounded();
-            let server = BridgeServer::start(&sock_path, tx).expect("unix bridge server starts");
+            let server = BridgeServer::start_with(
+                &sock_path,
+                tx,
+                Arc::new(|_| PeerVerdict::Trusted {
+                    browser: "firefox".into(),
+                }),
+            )
+            .expect("unix bridge server starts");
 
             let responder_handle = std::thread::spawn(move || {
                 while let Some(ev) = futures::executor::block_on(rx.next()) {
-                    if let InboundBridgeEvent::Request { request, responder } = ev {
+                    if let InboundBridgeEvent::Request {
+                        request,
+                        responder,
+                        browser,
+                    } = ev
+                    {
+                        // The verified browser travels with every request.
+                        assert_eq!(browser, "firefox");
                         let out = serde_json::to_vec(&json!({
                             "id": request.id,
                             "ok": true,
@@ -3781,14 +4369,131 @@ mod tests {
         assert_eq!(ff["allowed_extensions"][0], FIREFOX_EXTENSION_ID);
         assert!(ff.get("allowed_origins").is_none());
 
-        let ids = vec![DEFAULT_CHROMIUM_EXTENSION_ID.to_owned()];
-        let cr = build_chromium_host_manifest(shim, &ids);
+        let cr = build_chromium_host_manifest(shim);
         assert_eq!(cr["name"], NATIVE_HOST_NAME);
         assert_eq!(cr["type"], "stdio");
         assert_eq!(
-            cr["allowed_origins"][0],
-            format!("chrome-extension://{DEFAULT_CHROMIUM_EXTENSION_ID}/")
+            cr["allowed_origins"],
+            json!([format!(
+                "chrome-extension://{DEFAULT_CHROMIUM_EXTENSION_ID}/"
+            )]),
+            "only the built-in extension is allowed"
         );
         assert!(cr.get("allowed_extensions").is_none());
+    }
+    #[test]
+    fn sensitive_requests_need_an_https_host_without_userinfo() {
+        assert_eq!(
+            secure_page_host("https://login.example:8443/").as_deref(),
+            Some("login.example")
+        );
+        for url in [
+            "http://login.example",
+            "https://user@login.example",
+            "about:blank",
+            "login.example",
+        ] {
+            assert_eq!(secure_page_host(url), None);
+        }
+    }
+
+    #[test]
+    fn the_dialog_shows_the_scheme_host_and_port_of_the_requesting_page() {
+        assert_eq!(
+            web_origin("HTTPS://Example.COM:8443/Path?query=1#hash").as_deref(),
+            Some("https://example.com:8443")
+        );
+        assert_eq!(
+            web_origin("http://192.168.1.5/login").as_deref(),
+            Some("http://192.168.1.5")
+        );
+        assert_eq!(
+            web_origin("http://[::1]:8080/login").as_deref(),
+            Some("http://[::1]:8080")
+        );
+        // Credentials in the address are not part of what is shown.
+        assert_eq!(
+            web_origin("https://user@example.com/").as_deref(),
+            Some("https://example.com")
+        );
+        for raw in [
+            "",
+            "about:blank",
+            "javascript:alert(1)",
+            "moz-extension://abc/popup.html",
+            "file:///etc/passwd",
+            // A bare host is not an address a request can be bound to.
+            "example.com",
+        ] {
+            assert_eq!(web_origin(raw), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn password_checks_are_rationed_per_site() {
+        let start = std::time::Instant::now();
+        let mut limiter = SaveCheckLimiter::default();
+        for _ in 0..SAVE_CHECK_LIMIT {
+            assert!(limiter.allow("example.com", start));
+        }
+        assert!(
+            !limiter.allow("example.com", start),
+            "the next check inside the minute is refused"
+        );
+        assert!(
+            limiter.allow("other.example", start),
+            "another site has its own allowance"
+        );
+        assert!(
+            limiter.allow(
+                "example.com",
+                start + SAVE_CHECK_WINDOW + std::time::Duration::from_secs(1)
+            ),
+            "the allowance returns with a new window"
+        );
+        // A clock that jumps backwards leaves the site throttled rather than reset.
+        let mut limiter = SaveCheckLimiter::default();
+        for _ in 0..SAVE_CHECK_LIMIT {
+            assert!(limiter.allow("example.com", start));
+        }
+        assert!(!limiter.allow("example.com", start - std::time::Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn a_password_change_has_to_name_the_page_it_comes_from() {
+        let (request, page) = BrowserWriteRequest::parse(
+            "update_login_password",
+            &json!({ "id": " item ", "password": "synthetic-new", "tabUrl": "https://example.com/login" }),
+        )
+        .unwrap();
+        assert!(matches!(
+            request,
+            BrowserWriteRequest::UpdatePassword { ref item_id, .. } if item_id == "item"
+        ));
+        assert_eq!(page, "https://example.com/login");
+        for payload in [
+            json!({ "id": "item", "password": "" }),
+            json!({ "id": " ", "password": "synthetic-new" }),
+            // An extension too old to name the page cannot have its request bound.
+            json!({ "id": "item", "password": "synthetic-new" }),
+            json!({ "id": "item", "password": "synthetic-new", "tabUrl": "about:blank" }),
+        ] {
+            assert!(
+                BrowserWriteRequest::parse("update_login_password", &payload).is_err(),
+                "{payload}"
+            );
+        }
+
+        // A new login is described by the site it is saved for.
+        let (request, page) = BrowserWriteRequest::parse(
+            "create_login",
+            &json!({ "uri": "example.com", "username": " user " }),
+        )
+        .unwrap();
+        assert!(matches!(
+            request,
+            BrowserWriteRequest::Create { ref name, .. } if name == "example.com"
+        ));
+        assert_eq!(page, "example.com");
     }
 }

@@ -249,12 +249,6 @@ async function updateBadgeForActiveTab() {
   } catch {}
 }
 
-async function copySecretInBackground(secret, generation = bridgeGeneration) {
-  if (!secret || !bridgeScopeIsCurrent(generation, false)) return false;
-  const nativeCopy = await sendNative("copy_clipboard", { text: secret }, 2500).catch(() => null);
-  return bridgeScopeIsCurrent(generation, false) && !!(nativeCopy && nativeCopy.ok);
-}
-
 function webOrigin(rawUrl) {
   try {
     const url = new URL(rawUrl);
@@ -264,14 +258,29 @@ function webOrigin(rawUrl) {
   }
 }
 
-async function fillCredentialsInTab(tabId, frameId, itemId, tabUrl) {
-  const expectedOrigin = webOrigin(tabUrl);
-  if (!expectedOrigin) return { ok: false, message: "无法确认目标网页来源" };
+async function prepareFill(tabId, frameId, expectedUrl) {
+  const expectedOrigin = webOrigin(expectedUrl);
+  if (!expectedOrigin.startsWith("https://")) return null;
+  const opts = { frameId: Number.isInteger(frameId) && frameId >= 0 ? frameId : 0 };
+  const ready = await browser.tabs.sendMessage(tabId, {
+    type: "bw:prepare_fill", expectedOrigin, expectedUrl,
+  }, opts).catch(() => null);
+  return ready?.ok && typeof ready.ticket === "string" && ready.ticket
+    ? { expectedOrigin, opts, ticket: ready.ticket } : null;
+}
+
+async function fillCredentialsInTab(tabId, frameId, itemId, tabUrl, prepared, helloTicket) {
   const generation = bridgeGeneration;
+  const target = prepared || await prepareFill(tabId, frameId, tabUrl);
+  if (!bridgeScopeIsCurrent(generation)) return { ok: false, error: "sessionChanged" };
+  if (!target) {
+    return { ok: false, message: "请在原 HTTPS 页面或同源框架中重新发起填充" };
+  }
+  const { expectedOrigin, opts, ticket } = target;
   const res = await sendNative("get_credentials", {
     id: itemId,
     tabUrl: tabUrl || "",
-    action: "fill",
+    action: "fill", helloTicket,
   });
   if (!res || !res.ok || !res.data) {
     return res || { ok: false, message: "获取凭据失败" };
@@ -280,13 +289,12 @@ async function fillCredentialsInTab(tabId, frameId, itemId, tabUrl) {
     return { ok: false, error: "sessionChanged" };
   }
   const { username, password, totp } = res.data;
-  const opts = { frameId: Number.isInteger(frameId) && frameId >= 0 ? frameId : 0 };
   const filled = await Promise.resolve(
     browser.tabs.sendMessage(
       tabId,
       {
         type: "bw:perform_fill",
-        expectedOrigin,
+        expectedOrigin, ticket,
         username: username || "",
         password: password || "",
         totp: totp || "",
@@ -297,15 +305,17 @@ async function fillCredentialsInTab(tabId, frameId, itemId, tabUrl) {
   if (!bridgeScopeIsCurrent(generation)) return { ok: false, error: "sessionChanged" };
   if (!filled || !filled.ok) return { ok: false, message: "目标页面已变更或无法填充" };
 
-  const totpCopied = totp ? await copySecretInBackground(totp, generation) : false;
-  if (!bridgeScopeIsCurrent(generation)) return { ok: false, error: "sessionChanged" };
-  return { ok: true, data: { totpCopied } };
+  return { ok: true, data: { totpCopied: false } };
 }
 
 async function fillProfileInTab(tabId, frameId, itemId, tabUrl) {
-  const expectedOrigin = webOrigin(tabUrl);
-  if (!expectedOrigin) return { ok: false, message: "无法确认目标网页来源" };
   const generation = bridgeGeneration;
+  const target = await prepareFill(tabId, frameId, tabUrl);
+  if (!bridgeScopeIsCurrent(generation)) return { ok: false, error: "sessionChanged" };
+  if (!target) {
+    return { ok: false, message: "请在原 HTTPS 页面或同源框架中重新发起填充" };
+  }
+  const { expectedOrigin, opts, ticket } = target;
   const res = await sendNative("get_autofill_profile", {
     id: itemId,
     tabUrl: tabUrl || "",
@@ -316,13 +326,12 @@ async function fillProfileInTab(tabId, frameId, itemId, tabUrl) {
   if (!bridgeScopeIsCurrent(generation)) {
     return { ok: false, error: "sessionChanged" };
   }
-  const opts = { frameId: Number.isInteger(frameId) && frameId >= 0 ? frameId : 0 };
   const filled = await browser.tabs
     .sendMessage(
       tabId,
       {
         type: "bw:perform_profile_fill",
-        expectedOrigin,
+        expectedOrigin, ticket,
         kind: res.data.kind,
         fields: res.data.fields || {},
       },
@@ -366,8 +375,9 @@ browser.contextMenus.onClicked.addListener(async (info, tab) => {
   }
   if (info.menuItemId === "bw-generate-fill") {
     const generation = bridgeGeneration;
-    const expectedOrigin = webOrigin(info.frameUrl || tab.url || "");
-    if (!expectedOrigin || !bridgeScopeIsCurrent(generation, false)) return;
+    const target = await prepareFill(tab.id, info.frameId, info.frameUrl || tab.url || "");
+    if (!target || !bridgeScopeIsCurrent(generation, false)) return;
+    const { expectedOrigin, ticket, opts } = target;
     const gen = await sendNative("generate_password", {
       length: 20,
       uppercase: true,
@@ -376,48 +386,62 @@ browser.contextMenus.onClicked.addListener(async (info, tab) => {
       symbols: true,
     });
     if (bridgeScopeIsCurrent(generation, false) && gen && gen.ok && gen.data && gen.data.value) {
-      const filled = await Promise.resolve(
+      await Promise.resolve(
         browser.tabs.sendMessage(
           tab.id,
-          { type: "bw:fill_generated_password", password: gen.data.value, expectedOrigin },
-          { frameId: Number.isInteger(info.frameId) && info.frameId >= 0 ? info.frameId : 0 }
+          { type: "bw:fill_generated_password", password: gen.data.value, expectedOrigin, ticket },
+          opts
         )
       ).catch(() => null);
-      if (filled && filled.ok && bridgeScopeIsCurrent(generation, false)) {
-        await copySecretInBackground(gen.data.value, generation);
-      }
     }
     return;
   }
   if (info.menuItemId === "bw-fill-best") {
-    const generation = bridgeGeneration;
-    if (!bridgeScopeIsCurrent(generation)) return;
-    const url = info.frameUrl || tab.url || "";
-    const list = await sendNative("query_logins", { url, query: "", limit: 5 });
-    if (!bridgeScopeIsCurrent(generation)) return;
-    if (list && list.ok && list.data && list.data.tabMatches && list.data.tabMatches.length > 0) {
-      await fillCredentialsInTab(tab.id, info.frameId, list.data.tabMatches[0].id, url);
-    } else {
-      await sendNative("focus_desktop", {});
-    }
+    await quickFill(tab.id, info.frameId, info.frameUrl || tab.url || "");
   }
 });
+
+async function quickFill(tabId, frameId, url) {
+  let generation = bridgeGeneration;
+  const target = await prepareFill(tabId, frameId, url);
+  if (!target || !bridgeScopeIsCurrent(generation, false)) return;
+  if (bridgeState.session !== "unlocked") {
+    const account = bridgeState.accountId;
+    if (bridgeState.session !== "locked" || !bridgeState.helloEnabled || !account) {
+      await sendNative("focus_desktop", {});
+      return;
+    }
+    const result = await sendNative("unlock_hello", { fillUrl: url });
+    if (!result?.ok || result.data?.accountId !== account || result.data.session !== "unlocked") return;
+    // The desktop can broadcast the unlock before its RPC response. Allow only that transition.
+    const { helloTicket, fillItem, ...status } = result.data;
+    if (generation === bridgeGeneration) applyBridgeState(status);
+    if (!bridgeScopeIsCurrent(generation + 1) || bridgeState.accountId !== account) return;
+    generation = bridgeGeneration;
+    if (helloTicket && fillItem) {
+      await fillCredentialsInTab(tabId, frameId, fillItem, url, target, helloTicket);
+      return;
+    }
+  }
+  const list = await sendNative("query_logins", { url, query: "", limit: 5 });
+  if (!bridgeScopeIsCurrent(generation) || !list?.ok) return;
+  const matches = list.data?.tabMatches || [];
+  if (matches.length === 1) {
+    await fillCredentialsInTab(tabId, frameId, matches[0].id, url, target);
+  } else if (matches.length > 1) {
+    await browser.tabs.sendMessage(tabId, { type: "bw:choose_login", expectedOrigin: target.expectedOrigin,
+      ticket: target.ticket }, target.opts).catch(() => null);
+  } else {
+    await sendNative("focus_desktop", {});
+  }
+}
 
 browser.commands.onCommand.addListener(async (command) => {
   if (command !== "autofill-active") return;
   const generation = bridgeGeneration;
   const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
   if (generation !== bridgeGeneration || !tab || tab.id == null || !tab.url) return;
-  if (bridgeState.session !== "unlocked") {
-    await sendNative("focus_desktop", {});
-    return;
-  }
-  if (!bridgeScopeIsCurrent(generation)) return;
-  const list = await sendNative("query_logins", { url: tab.url, query: "", limit: 5 });
-  if (!bridgeScopeIsCurrent(generation)) return;
-  if (list && list.ok && list.data && list.data.tabMatches && list.data.tabMatches.length > 0) {
-    await fillCredentialsInTab(tab.id, undefined, list.data.tabMatches[0].id, tab.url);
-  }
+  await quickFill(tab.id, 0, tab.url);
 });
 
 browser.tabs.onActivated.addListener(() => {
@@ -484,7 +508,7 @@ function handleRuntimeMessage(msg, sender) {
       if (scoped && !bridgeScopeIsCurrent(generation, requiresUnlocked)) {
         return Promise.resolve({ ok: false, error: "sessionChanged" });
       }
-      return sendNative(msg.command, msg.payload || {}, msg.timeoutMs || 45000).then((res) => {
+      return sendNative(msg.command, msg.command === "unlock_hello" ? {} : (msg.payload || {}), msg.timeoutMs || 45000).then((res) => {
         if (scoped && !bridgeScopeIsCurrent(generation, requiresUnlocked)) {
           return { ok: false, error: "sessionChanged" };
         }
@@ -494,12 +518,6 @@ function handleRuntimeMessage(msg, sender) {
         return res;
       });
     }
-
-    case "bw:copy_secret":
-      if (typeof msg.text !== "string" || msg.text.length > 65536) {
-        return Promise.resolve({ ok: false, error: "invalidClipboardText" });
-      }
-      return copySecretInBackground(msg.text).then(ok => ({ ok }));
 
     case "bw:fill_item": {
       const targetTabId = privileged ? msg.tabId : sender.tab && sender.tab.id;
@@ -579,13 +597,16 @@ function handleRuntimeMessage(msg, sender) {
       if (webOrigin(sourceUrl) !== webOrigin(entry.url) || (sender.frameId ?? 0) !== entry.frameId) {
         return Promise.resolve({ ok: false, error: "originChanged" });
       }
+      // Both writes wait for the user to allow them in the desktop dialog,
+      // so they get the same patience as a Windows Hello prompt.
       if (entry.mode === "update" && entry.existingId) {
         const updatePayload = {
           id: entry.existingId,
           password: entry.password,
+          tabUrl: entry.url,
         };
         clearPendingSaveForTab(tabId);
-        return sendNative("update_login_password", updatePayload, 10000);
+        return sendNative("update_login_password", updatePayload, 120000);
       }
       const payload = {
         name: entry.name,
@@ -594,7 +615,7 @@ function handleRuntimeMessage(msg, sender) {
         uri: entry.url,
       };
       clearPendingSaveForTab(tabId);
-      return sendNative("create_login", payload, 10000);
+      return sendNative("create_login", payload, 120000);
     }
 
     case "bw:dismiss_save_banner": {

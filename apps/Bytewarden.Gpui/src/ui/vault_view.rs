@@ -1,6 +1,4 @@
-//! Upgraded Vault workspace view: single-row header, Type Filter Chips,
-//! full-width 58px virtual list rows with hover quick-copy pills, resizable
-//! pane splitter, inline Detail/Editor pane, and polished Hero welcome/lock screens.
+//! Virtual vault list, search and creation tools, draggable divider and detail pane.
 
 use std::{
     rc::Rc,
@@ -9,7 +7,6 @@ use std::{
 
 use bytewarden_core::desktop::{Item, Session};
 use gpui::{Context, CursorStyle, Div, MouseButton, Stateful, div, prelude::*, px, uniform_list};
-use zeroize::Zeroizing;
 
 use crate::{
     QuickCopyAction, Submit, VaultPreview,
@@ -20,12 +17,17 @@ use crate::{
 use super::{
     brand::brand_logo,
     components::{
-        BtnVariant, badge, btn, elevated_card, empty_state, glyph_icon, icon_btn, item_monogram,
+        BtnVariant, btn, elevated_card, empty_state, glyph_icon, icon_btn, item_monogram,
         make_tooltip, pill_chip, surface_card,
     },
     spring::clamp_opacity,
-    tokens::{font, glyph, radius, size, space},
+    tokens::{family, font, glyph, radius, size, space},
 };
+
+const LIST_INSET: f32 = 8.;
+const ROW_GAP: f32 = 4.;
+const ROW_PADDING: f32 = 12.;
+const ROW_SPACING: f32 = 12.;
 
 const TYPE_CHIPS: &[(Filter, &str)] = &[
     (Filter::All, "全部"),
@@ -42,13 +44,14 @@ const TYPE_CHIPS: &[(Filter, &str)] = &[
 impl VaultPreview {
     pub fn render_vault_workspace(
         &mut self,
-        indices: Rc<[usize]>,
-        narrow: bool,
+        indices: Rc<Vec<usize>>,
+        layout: crate::motion::VaultLayout,
         list_progress: f32,
         now: Instant,
         cx: &mut Context<Self>,
     ) -> Div {
         let pal = theme::palette();
+        let narrow = layout.single;
 
         // Signed-out / Locked / Unsynced hero screen — clean centered Fluent welcome card.
         if self.client.overview.is_none() {
@@ -70,7 +73,7 @@ impl VaultPreview {
                             .child(
                                 div()
                                     .text_size(px(font::BODY_LG))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(hex(pal.text))
                                     .child(self.client.busy.unwrap_or("正在锁定保险库…")),
                             ),
@@ -79,70 +82,208 @@ impl VaultPreview {
             return self.render_vault_gate_screen(cx);
         }
 
+        let show_right = !narrow || self.selected.is_some() || self.client.editor.is_some();
+        let show_list = !narrow || !show_right;
+        let (narrow_p, _) =
+            self.ui
+                .vault_narrow_spring
+                .sample_staggered(now, Duration::ZERO, self.animate);
+        let narrow_x = if narrow {
+            22. * self.ui.vault_narrow_dir * (1. - narrow_p)
+        } else {
+            0.
+        };
+        let narrow_opacity = if narrow {
+            clamp_opacity(0.35 + 0.65 * narrow_p)
+        } else {
+            1.
+        };
+
+        div()
+            .relative()
+            .left(px(narrow_x))
+            .opacity(narrow_opacity)
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .when(show_list, |el| {
+                el.child(self.render_vault_list_pane(indices, layout, list_progress, now, cx))
+            })
+            .when(!narrow, |el| el.child(self.pane_splitter(layout, cx)))
+            .when(show_right, |el| {
+                if self.client.editor.is_some() {
+                    el.child(self.render_inline_editor_pane(layout, now, cx))
+                } else {
+                    el.child(self.render_detail_pane(layout, now, cx))
+                }
+            })
+    }
+
+    // Avoid constructing a hidden pane, its controls or its closures in a narrow window.
+    fn render_vault_list_pane(
+        &mut self,
+        indices: Rc<Vec<usize>>,
+        layout: crate::motion::VaultLayout,
+        list_progress: f32,
+        now: Instant,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let pal = theme::palette();
+        let narrow = layout.single;
         let folder_navigation = self.render_folder_navigation(now, cx);
         let count = indices.len();
-        let show_type_chips = !self.selection.active
-            && (self.client.selected_folder.is_some()
-                || matches!(self.filter, Filter::All | Filter::Kind(_)));
+        // Folder views can still refine by type within the selected folder.
+        let show_type_chips = !self.selection.active && self.client.selected_folder.is_some();
         let (new_menu_p, _) =
             self.ui
                 .new_menu_spring
                 .sample_staggered(now, Duration::ZERO, self.animate);
 
-        let heading_title: String = if let Some(folder_id) = self.client.selected_folder.as_deref()
-        {
-            if folder_id.is_empty() {
-                "无文件夹".into()
+        let heading_title: gpui::SharedString =
+            if let Some(folder_id) = self.client.selected_folder.as_deref() {
+                if folder_id.is_empty() {
+                    "无文件夹".into()
+                } else {
+                    self.folders
+                        .name(folder_id, self.client.overview.as_ref())
+                        .to_owned()
+                        .into()
+                }
             } else {
-                self.folders
-                    .name(folder_id, self.client.overview.as_ref())
-                    .to_owned()
-            }
-        } else {
-            FILTERS
-                .iter()
-                .find(|(filter, _, _)| *filter == self.filter)
-                .map_or("全部条目", |(_, name, _)| {
-                    if *name == "我的保险库" {
-                        "全部条目"
-                    } else {
-                        *name
-                    }
-                })
-                .to_owned()
-        };
+                FILTERS
+                    .iter()
+                    .find(|(filter, _, _)| *filter == self.filter)
+                    .map_or("全部条目", |(_, name, _)| {
+                        if *name == "我的保险库" {
+                            "全部条目"
+                        } else {
+                            *name
+                        }
+                    })
+                    .into()
+            };
 
-        let type_counts = self.ui.vault_type_counts(
-            self.client.overview_generation,
-            self.client.overview.as_ref(),
-            self.client.selected_folder.as_deref(),
-        );
-
-        // Compact single-row header above the list pane.
+        let search = div()
+            .id("list-search")
+            .debug_selector(|| "list-search".into())
+            .flex_1()
+            .min_w_0()
+            .h(px(32.))
+            .rounded(px(radius::CONTROL))
+            .bg(hex(pal.input))
+            .border_1()
+            .border_color(hex(pal.input))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .hover(move |style| style.border_color(hex(pal.text_muted)))
+            .child(glyph_icon(glyph::SEARCH, 13.).text_color(hex(pal.text_muted)))
+            .child(div().flex_1().min_w_0().child(self.client.search.clone()))
+            .when(self.query.is_empty() && layout.list_width >= 292., |bar| {
+                bar.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.))
+                        .text_color(hex(pal.text_muted))
+                        .child("Ctrl+F"),
+                )
+            })
+            .when(!self.query.is_empty(), |bar| {
+                bar.child(
+                    icon_btn("clear-search", glyph::CLOSE, "清除搜索", None)
+                        .size(px(20.))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.client.search.update(cx, |input, cx| input.set("", cx));
+                            this.query.clear();
+                            this.invalidate_query();
+                            this.client.search.read(cx).focus(window);
+                            cx.notify();
+                        })),
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.client.search.read(cx).focus(window);
+                }),
+            );
+        let can_create = self.write_chrome_visible(now) && !self.selection.active;
+        let top = div()
+            .h(px(size::PANE_HEADER))
+            .flex_shrink_0()
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .when(layout.show_menu, |el| el.child(self.sidebar_button(cx)))
+            .child(search)
+            .when(!self.selection.active, |el| {
+                el.child(
+                    btn("new-item", BtnVariant::Primary)
+                        .debug_selector(|| "new-item".into())
+                        .h(px(32.))
+                        .px(px(12.))
+                        .gap(px(6.))
+                        .child(glyph_icon(glyph::ADD, 13.))
+                        .child("新建")
+                        .when(!can_create, |b| b.opacity(0.45).cursor_default())
+                        .tooltip(move |_, cx| {
+                            make_tooltip(
+                                if can_create {
+                                    "按类型新建条目"
+                                } else {
+                                    "当前无法新建条目"
+                                },
+                                Some("Ctrl+N"),
+                                cx,
+                            )
+                        })
+                        .when(can_create, |b| {
+                            b.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let open = !this.ui.new_menu_open;
+                                    this.ui.close_popovers(this.animate);
+                                    this.ui.new_menu_open = open;
+                                    this.ui.new_menu_spring.retarget(
+                                        if open { 1. } else { 0. },
+                                        Instant::now(),
+                                        this.animate,
+                                    );
+                                    cx.notify();
+                                }))
+                        }),
+                )
+            });
         let list_header = div()
-            .px(px(space::M))
-            .pt(px(space::M))
-            .pb(px(space::S))
+            .w(px(layout.list_width))
             .flex()
             .flex_col()
-            .gap(px(space::S))
+            .flex_shrink_0()
+            .child(top)
             .child(
                 div()
+                    .pt(px(10.))
+                    .pb(px(6.))
+                    .px(px(16.))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(space::S))
+                    .gap(px(6.))
                     .child(
                         div()
                             .min_w_0()
                             .flex_1()
                             .flex()
-                            .items_baseline()
-                            .gap(px(8.))
+                            .items_center()
+                            .gap(px(6.))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .truncate()
-                                    .text_size(px(17.))
+                                    .line_height(px(18.))
+                                    .text_size(px(15.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(hex(pal.text))
                                     .child(heading_title),
@@ -150,9 +291,10 @@ impl VaultPreview {
                             .child(
                                 div()
                                     .flex_shrink_0()
+                                    .line_height(px(18.))
                                     .text_size(px(font::CAPTION))
                                     .text_color(hex(pal.text_muted))
-                                    .child(format!("{count} 项")),
+                                    .child(count.to_string()),
                             ),
                     )
                     .child(
@@ -168,6 +310,7 @@ impl VaultPreview {
                                     format!("排序：{}（点击切换）", self.sort.label()),
                                     None,
                                 )
+                                .size(px(26.))
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.sort = this.sort.next();
@@ -203,6 +346,7 @@ impl VaultPreview {
                                             },
                                             Some("Ctrl+Shift+S"),
                                         )
+                                        .size(px(26.))
                                         .when(self.selection.active, |b| {
                                             b.bg(pal.tint(pal.accent_fill))
                                                 .text_color(hex(pal.accent_text))
@@ -212,70 +356,19 @@ impl VaultPreview {
                                         ),
                                     )
                                 },
-                            )
-                            .when(
-                                self.write_chrome_visible(now) && !self.selection.active,
-                                |el| {
-                                    el.child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .child(
-                                                btn("new-item", BtnVariant::Primary)
-                                                    .h(px(28.))
-                                                    .px(px(10.))
-                                                    .rounded_r_none()
-                                                    .text_size(px(font::CAPTION))
-                                                    .child(glyph_icon(glyph::ADD, 12.))
-                                                    .child("新增")
-                                                    .tooltip(|_, cx| {
-                                                        make_tooltip("新增条目", Some("Ctrl+N"), cx)
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.ui.close_popovers(this.animate);
-                                                            this.new_item(window, cx)
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                btn("new-item-menu", BtnVariant::Primary)
-                                                    .h(px(28.))
-                                                    .w(px(22.))
-                                                    .px_0()
-                                                    .rounded_l_none()
-                                                    .border_l_1()
-                                                    .border_color(gpui::hsla(0., 0., 1., 0.22))
-                                                    .child(glyph_icon(glyph::CHEVRON_DOWN, 9.))
-                                                    .tooltip(|_, cx| {
-                                                        make_tooltip("按类型新建条目", None, cx)
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        let now = Instant::now();
-                                                        this.ui.new_menu_open =
-                                                            !this.ui.new_menu_open;
-                                                        this.ui.new_menu_spring.retarget(
-                                                            if this.ui.new_menu_open {
-                                                                1.
-                                                            } else {
-                                                                0.
-                                                            },
-                                                            now,
-                                                            this.animate,
-                                                        );
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    )
-                                },
                             ),
                     ),
             )
-            // Type Filter Chips row (when in All / Kind / Folder views and not batch selecting).
             .when(show_type_chips, |el| {
+                let type_counts = self.ui.vault_type_counts(
+                    self.client.overview_generation,
+                    self.client.overview.as_ref(),
+                    self.client.selected_folder.as_deref(),
+                );
                 el.child(
                     div()
                         .id("type-filter-chips")
+                        .px(px(12.))
                         .w_full()
                         .overflow_x_scroll()
                         .flex()
@@ -312,16 +405,8 @@ impl VaultPreview {
                         )),
                 )
             })
-            // Active folder filter badge chip (clearable with 1 click).
             .when(self.client.selected_folder.is_some(), |el| {
-                el.child(folder_navigation)
-            })
-            // Batch selection toolbar.
-            .when(self.selection.active, |el| {
-                el.child(self.render_selection_controls(now, cx))
-            })
-            .when(self.selection.move_picker, |el| {
-                el.child(self.render_selection_folders(now, cx))
+                el.child(div().px(px(12.)).child(folder_navigation))
             });
 
         let list_opacity = clamp_opacity(0.80 + 0.20 * list_progress);
@@ -350,7 +435,7 @@ impl VaultPreview {
                 (
                     glyph::SHIELD,
                     "这里还没有条目".to_owned(),
-                    "点击「新增」创建你的第一条加密凭据。".to_owned(),
+                    "点击「新建」创建条目。".to_owned(),
                 )
             };
             div()
@@ -382,7 +467,7 @@ impl VaultPreview {
                         el.child(
                             btn("empty-new-item", BtnVariant::Primary)
                                 .child(glyph_icon(glyph::ADD, 13.))
-                                .child("新增条目")
+                                .child("新建条目")
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.new_item(window, cx)),
                                 ),
@@ -391,11 +476,14 @@ impl VaultPreview {
                 )
                 .into_any_element()
         } else {
+            // Keep measurement and visible rows on the same fixed grid.
+            let row_width = (layout.list_width - 2. * LIST_INSET).max(0.);
             div()
                 .flex_1()
                 .min_h_0()
-                .px(px(6.))
-                .pb(px(6.))
+                .px(px(LIST_INSET))
+                .pt(px(6.))
+                .pb(px(12.))
                 .relative()
                 .top(px(list_y))
                 .opacity(list_opacity)
@@ -404,20 +492,44 @@ impl VaultPreview {
                         "item-list",
                         count,
                         cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                            let Some(overview) = this.client.overview.as_ref() else {
-                                return Vec::new();
-                            };
-                            range
-                                .filter_map(|i| {
-                                    let index = *indices.get(i)?;
-                                    Some(this.render_vault_row(
-                                        index,
-                                        overview.items.get(index)?,
-                                        now,
-                                        cx,
-                                    ))
-                                })
-                                .collect::<Vec<_>>()
+                            let height = px(size::ROW + ROW_GAP);
+                            // GPUI also requests a single row to measure the list.
+                            // Delay constructing its contents until prepaint so a
+                            // measurement never shapes text or requests an icon.
+                            // A real single search result still paints normally.
+                            if range.len() == 1 {
+                                let index = indices[range.start];
+                                let view = cx.entity();
+                                return vec![
+                                    gpui::canvas(
+                                        move |bounds, window, app| {
+                                            let mut row = view.update(app, |this, cx| {
+                                                this.vault_list_row(index, row_width, now, cx)
+                                            })?;
+                                            row.prepaint_as_root(
+                                                bounds.origin,
+                                                bounds.size.into(),
+                                                window,
+                                                app,
+                                            );
+                                            Some(row)
+                                        },
+                                        |_, row, window, app| {
+                                            if let Some(mut row) = row {
+                                                row.paint(window, app);
+                                            }
+                                        },
+                                    )
+                                    .w(px(row_width))
+                                    .h(height)
+                                    .into_any_element(),
+                                ];
+                            }
+                            let mut rows = Vec::with_capacity(range.len());
+                            rows.extend(range.filter_map(|i| {
+                                this.vault_list_row(indices[i], row_width, now, cx)
+                            }));
+                            rows
                         }),
                     )
                     .track_scroll(self.scroll.clone())
@@ -426,7 +538,9 @@ impl VaultPreview {
                 .into_any_element()
         };
 
-        let list_pane = surface_card()
+        div()
+            .debug_selector(|| "list-pane".into())
+            .bg(hex(pal.list))
             .relative()
             .flex()
             .flex_col()
@@ -434,23 +548,42 @@ impl VaultPreview {
             .min_h_0()
             .overflow_hidden()
             .when(narrow, |el| el.flex_1())
-            .when(!narrow, |el| el.w(px(self.ui.list_width)).flex_shrink_0())
+            .when(!narrow, |el| el.w(px(layout.list_width)).flex_shrink_0())
             .child(list_header)
-            .child(
-                div()
-                    .h(px(1.))
-                    .mx(px(space::M))
-                    .bg(hex(pal.border_subtle))
-                    .flex_shrink_0(),
-            )
             .child(list_body)
-            .when(new_menu_p > 0.02 && self.write_available(), |pane| {
+            .when(self.selection.active, |pane| {
+                pane.child(
+                    div()
+                        .id("batch-bar")
+                        .debug_selector(|| "batch-bar".into())
+                        .flex_shrink_0()
+                        .max_h(gpui::relative(0.52))
+                        .overflow_y_scroll()
+                        .border_t_1()
+                        .border_color(hex(pal.border))
+                        .bg(hex(pal.layer))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(self.render_selection_controls(now, cx).flex_shrink_0())
+                        .when(self.selection.move_picker, |bar| {
+                            bar.child(self.render_selection_folders(now, cx).flex_shrink_0())
+                        }),
+                )
+            })
+            .when(new_menu_p > 0.02 && can_create, |pane| {
                 pane.child(
                     elevated_card()
                         .absolute()
-                        .top(px(44. + 8. * (1. - new_menu_p)))
+                        .top(px(50. + 8. * (1. - new_menu_p)))
                         .right(px(space::M))
                         .w(px(172.))
+                        .id("new-item-menu")
+                        .debug_selector(|| "new-item-menu".into())
+                        .max_h(gpui::relative(0.8))
+                        .overflow_y_scroll()
                         .p(px(6.))
                         .opacity(clamp_opacity(new_menu_p))
                         .occlude()
@@ -459,39 +592,80 @@ impl VaultPreview {
                         .gap(px(2.))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .children(
-                            [
-                                (1u8, "登录", glyph::GLOBE),
-                                (2, "安全笔记", "\u{e8a5}"),
-                                (3, "银行卡", "\u{e8c7}"),
-                                (4, "身份信息", glyph::PERSON),
-                                (5, "SSH 密钥", glyph::KEY),
-                            ]
-                            .into_iter()
-                            .map(|(kind, label, icon_code)| {
-                                btn(("new-kind", usize::from(kind)), BtnVariant::Subtle)
-                                    .w_full()
-                                    .justify_start()
-                                    .h(px(30.))
-                                    .text_size(px(font::CAPTION))
-                                    .child(
-                                        div()
-                                            .text_color(hex(pal.accent_text))
-                                            .child(glyph_icon(icon_code, 12.)),
-                                    )
-                                    .child(label)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.ui.close_popovers(this.animate);
-                                        this.new_item_of_kind(kind, window, cx);
-                                    }))
-                            }),
+                            FILTERS
+                                .iter()
+                                .filter_map(|&(filter, label, icon)| {
+                                    if let Filter::Kind(kind) = filter {
+                                        Some((kind, label, icon))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .map(|(kind, label, icon_code)| {
+                                    btn(("new-kind", usize::from(kind)), BtnVariant::Subtle)
+                                        .w_full()
+                                        .justify_start()
+                                        .h(px(30.))
+                                        .text_size(px(font::CAPTION))
+                                        .child(
+                                            div()
+                                                .text_color(hex(pal.accent_text))
+                                                .child(glyph_icon(icon_code, 12.)),
+                                        )
+                                        .child(label)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.ui.close_popovers(this.animate);
+                                            this.new_item_of_kind(kind, window, cx);
+                                        }))
+                                }),
+                        )
+                        .child(
+                            btn("smart-paste", BtnVariant::Subtle)
+                                .w_full()
+                                .justify_start()
+                                .h(px(30.))
+                                .text_size(px(font::CAPTION))
+                                .child(glyph_icon(glyph::COPY, 12.))
+                                .child(if cfg!(target_os = "macos") {
+                                    "智能粘贴  ⌘V"
+                                } else {
+                                    "智能粘贴  Ctrl+V"
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.ui.close_popovers(this.animate);
+                                    this.smart_paste(window, cx);
+                                })),
+                        )
+                        .child(
+                            btn("new-developer", BtnVariant::Subtle)
+                                .w_full()
+                                .justify_start()
+                                .h(px(30.))
+                                .text_size(px(font::CAPTION))
+                                .child(glyph_icon(glyph::KEY, 12.))
+                                .child("开发者密钥")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.ui.close_popovers(this.animate);
+                                    this.new_item_of_kind(2, window, cx);
+                                })),
                         ),
                 )
-            });
+            })
+    }
 
-        // Draggable splitter between List & Detail on wide windows.
-        let splitter = div()
+    // A five-pixel hit target around a single-pixel divider. All three
+    // workspaces share the same drag geometry and saved list width.
+    pub(crate) fn pane_splitter(
+        &self,
+        layout: crate::motion::VaultLayout,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let pal = theme::palette();
+        div()
             .id("vault-pane-splitter")
-            .w(px(10.))
+            .debug_selector(|| "splitter".into())
+            .w(px(size::SPLITTER + 4.))
+            .mx(px(-2.))
             .h_full()
             .flex_shrink_0()
             .cursor(CursorStyle::ResizeLeftRight)
@@ -501,69 +675,47 @@ impl VaultPreview {
             .group("splitter")
             .child(
                 div()
-                    .w(px(if self.ui.resizing_list { 3. } else { 2. }))
-                    .h(px(if self.ui.resizing_list { 72. } else { 36. }))
-                    .rounded(px(radius::PILL))
-                    .bg(if self.ui.resizing_list {
-                        hex(pal.accent_fill)
+                    .w(px(if self.ui.resizing_list { 2. } else { 1. }))
+                    .h_full()
+                    .bg(hex(if self.ui.resizing_list {
+                        pal.indicator
                     } else {
-                        hex(pal.border)
-                    })
-                    .group_hover("splitter", move |s| {
-                        s.w(px(3.)).h(px(64.)).bg(hex(pal.accent_fill))
-                    }),
+                        pal.border
+                    }))
+                    .group_hover("splitter", move |s| s.w(px(2.)).bg(hex(pal.indicator))),
             )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
                     this.ui.resizing_list = true;
                     this.ui.resize_origin_x = f32::from(event.position.x);
-                    this.ui.resize_start_width = this.ui.list_width;
+                    this.ui.resize_start_width = layout.list_width;
                     cx.notify();
                 }),
-            );
+            )
+    }
 
-        let right_pane = if self.client.editor.is_some() {
-            self.render_inline_editor_pane(narrow, now, cx)
-                .into_any_element()
-        } else {
-            self.render_detail_pane(narrow, now, cx).into_any_element()
-        };
-
-        let show_right = !narrow || self.selected.is_some() || self.client.editor.is_some();
-        let show_list = !narrow || (!show_right);
-        let (narrow_p, _) =
-            self.ui
-                .vault_narrow_spring
-                .sample_staggered(now, Duration::ZERO, self.animate);
-        let narrow_x = if narrow {
-            22. * self.ui.vault_narrow_dir * (1. - narrow_p)
-        } else {
-            0.
-        };
-        let narrow_opacity = if narrow {
-            clamp_opacity(0.35 + 0.65 * narrow_p)
-        } else {
-            1.
-        };
-
-        div()
-            .relative()
-            .left(px(narrow_x))
-            .opacity(narrow_opacity)
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .flex()
-            .when(show_list, |el| el.child(list_pane))
-            .when(!narrow, |el| el.child(splitter))
-            .when(show_right, |el| el.child(right_pane))
+    fn vault_list_row(
+        &self,
+        index: usize,
+        width: f32,
+        now: Instant,
+        cx: &Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let item = self.client.overview.as_ref()?.items.get(index)?;
+        // The measurement canvas reserves the full pitch including the gap.
+        // A visible row needs only its own interactive bounds.
+        Some(
+            self.render_vault_row(index, item, width, now, cx)
+                .into_any_element(),
+        )
     }
 
     fn render_vault_row(
         &self,
         index: usize,
         item: &Item,
+        row_width: f32,
         now: Instant,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -583,10 +735,17 @@ impl VaultPreview {
             self.ui
                 .selection_spring
                 .sample_staggered(now, Duration::ZERO, self.animate);
-        let (copy_pulse, _) =
-            self.ui
-                .copy_pulse
-                .sample_staggered(now, Duration::ZERO, self.animate);
+        let show_checkbox = selection_mode || sel_p > 0.02;
+        let checkbox_width = (20. * sel_p).clamp(0., 22.);
+        let content_width = row_width
+            - 2. * ROW_PADDING
+            - size::FAVICON
+            - ROW_SPACING
+            - if show_checkbox {
+                checkbox_width + ROW_SPACING
+            } else {
+                0.
+            };
 
         let can_quick_copy = !self.selection.active
             && !restricted
@@ -624,13 +783,61 @@ impl VaultPreview {
                 .is_some_and(|detail| detail.totp.is_some());
         let has_launch_host = item.item_type == 1 && item.website_host.is_some();
         let quick_bg = if is_selected {
-            hex(pal.card)
+            pal.selected
+        } else if is_hovered {
+            pal.row_hover
         } else {
-            hex(pal.hover)
+            pal.list
+        };
+
+        let title = div()
+            .debug_selector(move || format!("vault-title-{index}"))
+            .min_w_0()
+            .h(px(18.))
+            .truncate()
+            .line_height(px(18.))
+            .text_size(px(14.))
+            .font_weight(if item.name.is_ascii() {
+                gpui::FontWeight::MEDIUM
+            } else {
+                gpui::FontWeight::NORMAL
+            })
+            .font_family(family::for_text(&item.name))
+            .text_color(hex(pal.text))
+            .child(gpui::SharedString::new(item.name.as_str()));
+        // Plain titles already occupy the full line. Only add a horizontal
+        // layout when a status icon shares that space with the label.
+        let title = if item.has_passkey
+            || item.favorite
+            || item.reprompt
+            || item.organization_id.is_some()
+        {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .h(px(18.))
+                .min_w_0()
+                .child(title)
+                .when(item.has_passkey, |el| {
+                    el.child(glyph_icon(glyph::PASSKEY, 12.).text_color(hex(pal.text_muted)))
+                })
+                .when(item.favorite, |el| {
+                    el.child(glyph_icon(glyph::STAR_SOLID, 12.).text_color(hex(pal.text_secondary)))
+                })
+                .when(item.reprompt, |el| {
+                    el.child(glyph_icon(glyph::LOCK, 12.).text_color(hex(pal.text_secondary)))
+                })
+                .when(item.organization_id.is_some(), |el| {
+                    el.child(glyph_icon(glyph::BUILDING, 12.).text_color(hex(pal.text_muted)))
+                })
+        } else {
+            title.w(px(content_width.max(0.)))
         };
 
         div()
             .id(("item", index))
+            .debug_selector(move || format!("vault-row-{index}"))
             .cursor_pointer()
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 let next = if *hovered {
@@ -648,38 +855,22 @@ impl VaultPreview {
                 }
             }))
             .relative()
-            .w_full()
+            .w(px(row_width))
             .h(px(size::ROW))
-            .px(px(10.))
-            .rounded(px(radius::CARD - 2.))
+            .px(px(ROW_PADDING))
+            .rounded(px(radius::CONTROL))
             .flex()
             .items_center()
-            .gap(px(10.))
-            .when(is_selected, |row| {
-                row.bg(pal.tint(pal.accent_fill))
-                    .border_1()
-                    .border_color(pal.tint_border(pal.accent_fill))
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(2.))
-                            .top(px(14.))
-                            .w(px(3.))
-                            .h(px(30.))
-                            .rounded(px(radius::PILL))
-                            .bg(hex(pal.accent_fill)),
-                    )
-            })
+            .gap(px(ROW_SPACING))
+            .when(is_selected, |row| row.bg(hex(pal.selected)))
             .when(!is_selected, |row| {
-                row.border_1()
-                    .border_color(gpui::hsla(0., 0., 0., 0.))
-                    .hover(move |s| s.bg(hex(pal.hover)))
+                row.hover(move |s| s.bg(hex(pal.row_hover)))
             })
-            .when(self.selection.active || sel_p > 0.02, |row| {
+            .when(show_checkbox, |row| {
                 row.when(self.selection.active, |r| r.focusable().tab_index(0))
                     .child(
                         div()
-                            .w(px((20. * sel_p).clamp(0., 22.)))
+                            .w(px(checkbox_width))
                             .overflow_hidden()
                             .opacity(clamp_opacity(sel_p))
                             .flex()
@@ -727,67 +918,38 @@ impl VaultPreview {
                         ))
                     })
             })
-            .child(self.render_item_tile(item, size::FAVICON, 8., cx))
+            .child(self.render_item_tile(item, size::FAVICON, 7., cx))
             .child(
                 div()
+                    .w(px(content_width.max(0.)))
                     .min_w_0()
-                    .flex_1()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(px(3.))
+                    .child(title)
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(font::BODY))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(hex(pal.text))
-                                    .child(item.name.clone()),
-                            )
-                            .when(item.favorite, |el| {
-                                el.child(
-                                    div()
-                                        .text_color(hex(pal.warning))
-                                        .flex_shrink_0()
-                                        .child(glyph_icon(glyph::STAR_SOLID, 10.)),
-                                )
-                            })
-                            .when(item.reprompt, |el| {
-                                el.child(
-                                    div()
-                                        .text_color(hex(pal.warning))
-                                        .flex_shrink_0()
-                                        .child(glyph_icon(glyph::LOCK, 10.)),
-                                )
-                            })
-                            .when(item.organization_id.is_some(), |el| {
-                                el.child(
-                                    div()
-                                        .text_color(hex(pal.text_muted))
-                                        .flex_shrink_0()
-                                        .child(glyph_icon(glyph::BUILDING, 10.)),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
+                            .debug_selector(move || format!("vault-subtitle-{index}"))
                             .truncate()
+                            .h(px(16.))
+                            .line_height(px(16.))
                             .text_size(px(font::CAPTION))
-                            .text_color(hex(pal.text_secondary))
+                            .font_family(family::for_text(&item.subtitle))
+                            .text_color(hex(pal.text_muted))
                             .child(if item.subtitle.is_empty() {
-                                type_label(item.item_type).to_owned()
+                                gpui::SharedString::from(type_label(item.item_type))
                             } else {
-                                item.subtitle.clone()
+                                gpui::SharedString::new(item.subtitle.as_str())
                             }),
                     ),
             )
             // Mount quick-copy pill cluster ONLY on the hovered (or recently-copied) row so
             // scrolling 10,000 items pays zero hidden button/closure/string overhead per row.
             .when(mount_quick_copy, |row| {
+                let (copy_pulse, _) =
+                    self.ui
+                        .copy_pulse
+                        .sample_staggered(now, Duration::ZERO, self.animate);
                 let pri_id = item.id.clone();
                 let sec_id = item.id.clone();
                 let totp_id = item.id.clone();
@@ -833,13 +995,11 @@ impl VaultPreview {
                     div()
                         .absolute()
                         .right(px(8.))
-                        .top(px(14.))
-                        .px(px(3.))
-                        .py(px(2.))
+                        .top(px(17.))
+                        .px(px(2.))
+                        .py(px(1.))
                         .rounded(px(radius::CONTROL))
-                        .bg(quick_bg)
-                        .border_1()
-                        .border_color(hex(pal.border_subtle))
+                        .bg(hex(quick_bg))
                         .flex()
                         .items_center()
                         .gap(px(2.))
@@ -986,7 +1146,58 @@ impl VaultPreview {
             }))
     }
 
-    /// Render a crisp favicon tile or vibrant monogram tile for an item.
+    fn icon_choice(&self, item: &Item) -> super::site_icon::Choice {
+        if item.item_type != 1 {
+            return super::site_icon::Choice::Auto;
+        }
+        self.settings
+            .item_icons
+            .get(self.ui.icon_scope.as_deref(), &item.id)
+    }
+
+    pub(super) fn local_item_tile(
+        &self,
+        item: &Item,
+        tile_size: f32,
+        corner: f32,
+        cx: &Context<Self>,
+    ) -> Div {
+        let choice = self.icon_choice(item);
+        self.local_choice_tile(item, tile_size, corner, choice, cx)
+    }
+
+    fn local_choice_tile(
+        &self,
+        item: &Item,
+        tile_size: f32,
+        corner: f32,
+        choice: super::site_icon::Choice,
+        cx: &Context<Self>,
+    ) -> Div {
+        use super::{
+            components::item_tile,
+            site_icon::{Choice, Symbols},
+        };
+        if item.item_type == 1 {
+            if let Some(code) = choice.symbol() {
+                return item_tile(tile_size, corner)
+                    .child(glyph_icon(code, (tile_size * 0.54).round()));
+            }
+            if choice == Choice::Auto
+                && let Some(code) = self.ui.symbols.for_site(item.website_host.as_deref(), cx)
+            {
+                return Symbols::tile(item_tile(tile_size, corner), code, tile_size);
+            }
+        }
+        item_monogram(
+            &item.name,
+            item.item_type,
+            vault_list::icon_for(item),
+            tile_size,
+            corner,
+        )
+    }
+
     pub fn render_item_tile(
         &self,
         item: &Item,
@@ -994,45 +1205,44 @@ impl VaultPreview {
         corner: f32,
         cx: &Context<Self>,
     ) -> Div {
-        let pal = theme::palette();
-        let fallback = || {
-            item_monogram(
-                &item.name,
-                item.item_type,
-                vault_list::icon_for(item),
-                tile_size,
-                corner,
-            )
-        };
-        if !self.settings.website_icons {
+        let choice = self.icon_choice(item);
+        let fallback = || self.local_choice_tile(item, tile_size, corner, choice, cx);
+        if choice != super::site_icon::Choice::Auto
+            || !self.settings.website_icons
+            || item.item_type != 1
+            || item.website_host.is_none()
+        {
             return fallback();
         }
         let Some(account) = self.client.active() else {
             return fallback();
         };
-        let server_mode = account.server_mode;
-        let server_url = account.server_url.clone();
         match self.favicon_cache.lookup(item.website_host.as_deref()) {
-            Some(crate::favicon::Lookup::Ready(image)) => div()
-                .size(px(tile_size))
-                .rounded(px(corner))
-                .bg(hex(pal.layer))
-                .border_1()
-                .border_color(hex(pal.border_subtle))
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .child(
-                    gpui::img(image)
-                        .size(px((tile_size * 0.70).round()))
-                        .object_fit(gpui::ObjectFit::Contain),
-                ),
+            Some(crate::favicon::Lookup::Ready(image)) => {
+                let pal = theme::palette();
+                div()
+                    .size(px(tile_size))
+                    .rounded(px(corner))
+                    .bg(hex(pal.layer))
+                    .border_1()
+                    .border_color(hex(pal.border_subtle))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(
+                        gpui::img(image)
+                            .size(px((tile_size * 0.70).round()))
+                            .object_fit(gpui::ObjectFit::Contain),
+                    )
+            }
             Some(crate::favicon::Lookup::Start {
                 host,
                 request_id,
                 registration,
             }) => {
+                let server_mode = account.server_mode;
+                let server_url = account.server_url.clone();
                 let executor = cx.background_executor().clone();
                 let timeout_executor = executor.clone();
                 let host_for_completion = host.clone();
@@ -1079,7 +1289,7 @@ impl VaultPreview {
             ),
             Session::SignedOut => (
                 "欢迎使用 Bytewarden",
-                "原生 Rust 驱动的桌面密码保险库，安全、轻盈、即刻响应。",
+                "连接 Bitwarden 账户，访问你的保险库。",
             ),
         };
 
@@ -1093,13 +1303,13 @@ impl VaultPreview {
             .child(
                 surface_card()
                     .w_full()
-                    .max_w(px(420.))
+                    .max_w(px(380.))
                     .p(px(space::XXL))
                     .flex()
                     .flex_col()
                     .items_center()
                     .gap(px(space::L))
-                    .child(brand_logo(72.))
+                    .child(brand_logo(52.))
                     .child(
                         div()
                             .flex()
@@ -1186,15 +1396,7 @@ impl VaultPreview {
                                     this.begin_sign_in(window, cx)
                                 })),
                         })
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(badge("US / EU / 自托管", pal.info))
-                            .child(badge("本地 DPAPI 加密", pal.success)),
-                    ),
+                    }),
             )
     }
 
@@ -1202,9 +1404,15 @@ impl VaultPreview {
         let Some(pending) = self.pending_quick_copy.take() else {
             return;
         };
-        if self.selected_item_id.as_deref() != Some(pending.item_id.as_str())
-            || self.client.detail.is_none()
+        if self.selected_item_id.as_deref() != Some(pending.item_id.as_str()) {
+            return;
+        }
+        if self.client.overview_generation != pending.overview_generation
+            || self.selected_detail().is_none()
         {
+            self.close_detail();
+            self.client.notice = "条目已变化，请重新选择。".into();
+            cx.notify();
             return;
         }
         match pending.action {
@@ -1259,11 +1467,13 @@ impl VaultPreview {
     }
 
     fn launch_detail_primary_uri(&mut self, cx: &mut Context<Self>) {
-        let uri = self
-            .client
-            .detail
-            .as_ref()
-            .and_then(|detail| detail.fields.iter().find_map(|f| f.launch_uri.clone()));
+        let uri = self.selected_detail().and_then(|(_, detail)| {
+            detail
+                .fields
+                .iter()
+                .filter(|f| !f.custom)
+                .find_map(|f| f.launch_uri.clone())
+        });
         if let Some(url) = uri {
             cx.open_url(&url);
         } else {
@@ -1279,17 +1489,16 @@ impl VaultPreview {
         tag: &str,
         cx: &mut Context<Self>,
     ) {
-        let field = self.client.detail.as_ref().and_then(|detail| {
-            detail
-                .fields
-                .iter()
-                .find(|field| field.label.contains(target_label) && !field.value.is_empty())
-                .map(|field| (field.label.clone(), Zeroizing::new(field.value.clone())))
-        });
-        if let Some((label, value)) = field {
-            self.copy_protected_labeled(value, tag, &label, cx);
+        if !self.client.ready() {
+            return;
+        }
+        let Some((_, detail)) = self.selected_detail() else {
+            return;
+        };
+        if let Some(value) = detail.quick_copy_value(target_label) {
+            self.copy_protected_labeled(value, tag, target_label, cx);
         } else {
-            self.client.notice = format!("此登录条目没有可复制的{target_label}。");
+            self.client.notice = format!("此条目没有可复制的{target_label}。");
             cx.notify();
         }
     }
@@ -1299,7 +1508,7 @@ impl VaultPreview {
     }
 
     fn quick_copy_totp_with_tag(&mut self, tag: &str, cx: &mut Context<Self>) {
-        if !self.client.ready() || !self.totp_allowed_now() {
+        if !self.client.ready() || self.selected_detail().is_none() || !self.totp_allowed_now() {
             self.client.notice = "当前无权读取此条目的验证码。".into();
             cx.notify();
             return;

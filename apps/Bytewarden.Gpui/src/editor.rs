@@ -2,6 +2,9 @@ use bytewarden_core::desktop::{Draft, DraftField, DraftUri, Request};
 use gpui::{Context, Entity, Window, div, prelude::*, px};
 use zeroize::{Zeroize, Zeroizing};
 
+#[path = "developer.rs"]
+pub(crate) mod developer;
+
 use crate::{
     VaultPreview,
     client::{Form, status_text},
@@ -16,15 +19,38 @@ mod state_tests;
 #[path = "editor_workflow_tests.rs"]
 mod workflow_tests;
 
+type CoreFields = Vec<(&'static str, Editable)>;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CustomScope {
+    Shared,
+    Note,
+    Ssh,
+}
+
+impl CustomScope {
+    fn for_kind(kind: u8) -> Self {
+        match kind {
+            2 => Self::Note,
+            5 => Self::Ssh,
+            _ => Self::Shared,
+        }
+    }
+}
+
 pub struct Editor {
+    blob_encryption: bool,
+    paste: Option<Box<developer::PastePreview>>,
+    ssh: Option<Box<developer::SshEditor>>,
     pub(crate) draft: Draft,
     password: Zeroizing<String>,
     name: Entity<Input>,
     notes: Editable,
-    fields: Vec<(&'static str, Editable)>,
+    fields: CoreFields,
     uris: Vec<UriEditor>,
     custom_fields: Vec<CustomEditor>,
-    type_fields: std::collections::BTreeMap<u8, Vec<(&'static str, Editable)>>,
+    type_fields: std::collections::BTreeMap<u8, CoreFields>,
+    inactive_custom: std::collections::BTreeMap<CustomScope, Vec<(usize, CustomEditor)>>,
     folder_id: Option<String>,
     show_folders: bool,
     pub(crate) must_resync: bool,
@@ -659,9 +685,12 @@ impl CustomEditor {
         }
     }
 
-    fn set_kind(&mut self, kind: u8, item_type: u8, cx: &mut gpui::App) {
+    fn set_kind(&mut self, kind: u8, item_type: u8, cx: &mut gpui::App) -> bool {
         if !self.committed(cx) || self.kind == kind {
-            return;
+            return self.kind == kind;
+        }
+        if self.kind <= 1 && kind >= 2 && !self.value.read(cx).value().is_empty() {
+            return false;
         }
         let current = if self.kind == 2 {
             Zeroizing::new(if self.boolean { "true" } else { "false" }.to_owned())
@@ -679,6 +708,7 @@ impl CustomEditor {
             value.set_masked(kind == 1, cx);
             value.set(if kind == 2 || kind == 3 { "" } else { &current }, cx);
         });
+        true
     }
 
     fn committed(&self, cx: &gpui::App) -> bool {
@@ -766,6 +796,12 @@ impl Editor {
     }
 
     fn for_each_input(&self, mut visit: impl FnMut(&Entity<Input>)) {
+        if let Some(ssh) = &self.ssh {
+            visit(&ssh.passphrase);
+            for (_, field) in &ssh.previous {
+                visit(&field.input);
+            }
+        }
         visit(&self.name);
         visit(&self.notes.input);
         for (_, field) in self
@@ -778,15 +814,28 @@ impl Editor {
         for uri in &self.uris {
             visit(&uri.input);
         }
-        for field in &self.custom_fields {
+        for field in self
+            .custom_fields
+            .iter()
+            .chain(self.inactive_custom.values().flatten().map(|(_, f)| f))
+        {
             visit(&field.name);
             visit(&field.value);
         }
     }
 
     fn set_read_only(&self, read_only: bool, cx: &mut gpui::App) {
+        let prepared = self.ssh_key_prepared(cx);
         self.for_each_input(|input| {
-            input.update(cx, |input, cx| input.set_read_only(read_only, cx));
+            let derived = self.draft.item_type == 5
+                && self.fields.iter().any(|(key, f)| {
+                    (matches!(*key, "publicKey" | "fingerprint")
+                        || prepared && *key == "privateKey")
+                        && f.input.entity_id() == input.entity_id()
+                });
+            input.update(cx, |input, cx| {
+                input.set_read_only(read_only || derived, cx)
+            });
         });
     }
 
@@ -796,7 +845,11 @@ impl Editor {
         self.for_each_input(|input| {
             input.update(cx, |input, cx| input.set("", cx));
         });
+        if let Some(p) = self.paste.take() {
+            p.clear_inputs(cx);
+        }
         self.password.zeroize();
+        self.ssh = None;
         self.draft = Draft::default();
     }
 
@@ -831,7 +884,10 @@ impl Editor {
             .map(|field| CustomEditor::new(Some(field), draft.item_type, cx))
             .collect();
         let folder_id = draft.folder_id.clone();
-        Self {
+        let editor = Self {
+            blob_encryption: false,
+            paste: None,
+            ssh: (draft.item_type == 5).then(|| developer::SshEditor::new(cx)),
             draft,
             password,
             name,
@@ -840,20 +896,29 @@ impl Editor {
             uris,
             custom_fields,
             type_fields: Default::default(),
+            inactive_custom: Default::default(),
             folder_id,
             show_folders: false,
             must_resync: false,
+        };
+        if editor.ssh.is_some() {
+            editor.set_read_only(false, cx);
         }
+        editor
     }
 
     fn make_fields(draft: &Draft, cx: &mut gpui::App) -> Vec<(&'static str, Editable)> {
         specs(draft.item_type)
             .iter()
             .map(|&(key, label, masked)| {
-                (
-                    key,
-                    Editable::new(label, masked, draft.values.get(key).map(String::as_str), cx),
-                )
+                let field =
+                    Editable::new(label, masked, draft.values.get(key).map(String::as_str), cx);
+                if draft.item_type == 5 && matches!(key, "publicKey" | "fingerprint") {
+                    field
+                        .input
+                        .update(cx, |input, cx| input.set_read_only(true, cx));
+                }
+                (key, field)
             })
             .collect()
     }
@@ -897,11 +962,58 @@ impl Editor {
         self.must_resync |= matches!(code, "conflict" | "notSynced" | "writeUncertain");
     }
 
+    fn switch_custom_fields(&mut self, kind: u8) {
+        let from = CustomScope::for_kind(self.draft.item_type);
+        let to = CustomScope::for_kind(kind);
+        if from == to {
+            return;
+        }
+        // Only links follow the user across scopes. They have no stored value
+        // and must stay visible until removed or made compatible with the type.
+        let mut parked = Vec::new();
+        for (index, field) in std::mem::take(&mut self.custom_fields)
+            .into_iter()
+            .enumerate()
+        {
+            if field.kind == 3 {
+                self.custom_fields.push(field);
+            } else {
+                parked.push((index, field));
+            }
+        }
+        if !parked.is_empty() {
+            self.inactive_custom.insert(from, parked);
+        }
+        if let Some(restored) = self.inactive_custom.remove(&to) {
+            self.custom_fields.reserve(restored.len());
+            for (index, field) in restored {
+                self.custom_fields
+                    .insert(index.min(self.custom_fields.len()), field);
+            }
+        }
+    }
+
     fn switch_kind(&mut self, kind: u8, cx: &mut gpui::App) -> bool {
         if self.draft.id.is_some() || self.draft.item_type == kind || !self.committed(cx) {
             return false;
         }
         let previous = self.draft.item_type;
+        if self.ssh.is_some() {
+            self.finish_rotation(false, cx);
+            if let Some(ssh) = self.ssh.take() {
+                ssh.passphrase.update(cx, |v, cx| v.set("", cx));
+            }
+        }
+        self.ssh = (kind == 5).then(|| developer::SshEditor::new(cx));
+        for input in std::iter::once(&self.notes.input)
+            .chain(self.fields.iter().map(|(_, f)| &f.input))
+            .chain(self.custom_fields.iter().map(|f| &f.value))
+        {
+            if input.read(cx).revealed() {
+                input.update(cx, |input, cx| input.set_revealed(false, cx));
+            }
+        }
+        self.switch_custom_fields(kind);
         self.type_fields
             .insert(previous, std::mem::take(&mut self.fields));
         self.draft.item_type = kind;
@@ -910,16 +1022,23 @@ impl Editor {
             value.zeroize();
         }
         self.draft.values.clear();
+        self.draft.custom_fields.clear();
         self.fields = self
             .type_fields
             .remove(&kind)
             .unwrap_or_else(|| Self::make_fields(&self.draft, cx));
+        self.set_read_only(false, cx);
         true
     }
 
     fn committed(&self, cx: &gpui::App) -> bool {
-        self.name.read(cx).committed()
+        self.paste.is_none()
+            && self.name.read(cx).committed()
             && self.notes.committed(cx)
+            && self
+                .ssh
+                .as_ref()
+                .is_none_or(|s| s.passphrase.read(cx).committed())
             && self.fields.iter().all(|(_, field)| field.committed(cx))
             && self.uris.iter().all(|uri| uri.input.read(cx).committed())
             && self.custom_fields.iter().all(|field| field.committed(cx))
@@ -937,6 +1056,24 @@ impl VaultPreview {
                 .overview
                 .as_ref()
                 .is_some_and(|overview| !overview.read_only)
+    }
+
+    fn editor_for_draft(
+        &self,
+        draft: Draft,
+        password: Zeroizing<String>,
+        cx: &mut gpui::App,
+    ) -> Editor {
+        let mut editor = Editor::new(draft, password, cx);
+        editor.blob_encryption = self.client.overview.as_ref().is_some_and(|overview| {
+            overview.personal_blob_encryption
+                && editor.draft.id.as_ref().is_none_or(|id| {
+                    self.selected
+                        .and_then(|index| overview.items.get(index))
+                        .is_some_and(|item| item.id == *id && item.organization_id.is_none())
+                })
+        });
+        editor
     }
 
     pub fn new_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -960,7 +1097,7 @@ impl VaultPreview {
             .as_ref()
             .filter(|id| !id.is_empty())
             .cloned();
-        let editor = Editor::new(draft, Zeroizing::default(), cx);
+        let editor = self.editor_for_draft(draft, Zeroizing::default(), cx);
         editor.name.read(cx).focus(window);
         self.client.editor = Some(editor);
         self.ui.trigger_vault_narrow(true, self.animate);
@@ -1016,7 +1153,7 @@ impl VaultPreview {
                 } else {
                     (draft, password)
                 };
-                self.client.editor = Some(Editor::new(draft, password, cx));
+                self.client.editor = Some(self.editor_for_draft(draft, password, cx));
                 self.session_notice();
             }
             Ok(_) => {
@@ -1072,6 +1209,11 @@ impl VaultPreview {
         let Some(editor) = self.client.editor.as_mut() else {
             return;
         };
+        if editor.paste.is_some() {
+            self.client.notice = "请先确认或取消粘贴预览。".into();
+            cx.notify();
+            return;
+        }
         if editor.must_resync {
             self.client.notice =
                 "草稿已保留。请取消编辑并同步核对后重新编辑，避免重复提交。".into();
@@ -1088,7 +1230,17 @@ impl VaultPreview {
             cx.notify();
             return;
         }
+        if editor.rotating_key() {
+            self.client.notice = "请先确认更换密钥，或取消更换。".into();
+            cx.notify();
+            return;
+        }
         editor.collect(cx);
+        if let Err(message) = developer::validate(editor, cx) {
+            self.client.notice = message.into();
+            cx.notify();
+            return;
+        }
         if editor.draft.name.is_empty() {
             self.client.notice = "请输入条目名称。".into();
             cx.notify();
@@ -1102,7 +1254,7 @@ impl VaultPreview {
         pending_view.item_type = editor.draft.item_type;
         pending_view.id = editor.draft.id.clone();
         pending_view.name = editor.draft.name.clone();
-        let draft = std::mem::replace(&mut editor.draft, pending_view);
+        let mut draft = std::mem::replace(&mut editor.draft, pending_view);
         let password = Zeroizing::new(editor.password.to_string());
         // Keep the editor reachable for synchronous lock/dismissal cleanup,
         // while freezing inputs until this draft's response is processed.
@@ -1113,9 +1265,23 @@ impl VaultPreview {
             "正在保存条目",
             Some(req),
             cx,
-            move || (req.save_item(&draft, &password), draft),
-            move |this, (result, draft), cx| {
-                this.finish_editor_save(form_generation, result, draft, cx);
+            move || {
+                let result =
+                    developer::normalize_ssh(&mut draft).map(|()| req.save_item(&draft, &password));
+                (result, draft)
+            },
+            move |this, (result, draft), cx| match result {
+                Ok(result) => this.finish_editor_save(form_generation, result, draft, cx),
+                Err(message) => {
+                    if !this.lock_queued
+                        && this.client.form_generation == form_generation
+                        && let Some(editor) = &mut this.client.editor
+                    {
+                        editor.draft = draft;
+                        editor.set_read_only(false, cx);
+                        this.client.notice = message.into();
+                    }
+                }
             },
         );
     }
@@ -1166,6 +1332,9 @@ impl VaultPreview {
 
         let pal = theme::palette();
         let editor = self.client.editor.as_ref().expect("editor is open");
+        if let Some(preview) = &editor.paste {
+            return self.render_paste_preview(preview);
+        }
         let folder = editor.folder_id.as_deref().map_or("无文件夹", |id| {
             self.folders.name(id, self.client.overview.as_ref())
         });
@@ -1210,7 +1379,9 @@ impl VaultPreview {
                                     )
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
-                                            if let Some(editor) = &mut this.client.editor {
+                                            if this.client.ready()
+                                                && let Some(editor) = &mut this.client.editor
+                                            {
                                                 if !editor.switch_kind(kind, cx)
                                                     && !editor.committed(cx)
                                                 {
@@ -1293,6 +1464,9 @@ impl VaultPreview {
                     }),
             );
         stack = stack.child(card_group("基本信息", Some(glyph::EDIT)).child(basic_body));
+        if matches!(editor.draft.item_type, 2 | 5) {
+            stack = stack.child(self.developer_tools(editor, cx));
+        }
 
         // 2. Type-specific credential/detail fields card.
         if !editor.fields.is_empty() {
@@ -1494,12 +1668,12 @@ impl VaultPreview {
                                                             && let Some(field) =
                                                                 editor.custom_fields.get_mut(index)
                                                         {
-                                                            if field.committed(cx) {
-                                                                field.set_kind(kind, item_type, cx);
-                                                            } else {
+                                                            if !field.committed(cx) {
                                                                 this.client.notice =
                                                                     "请先完成输入法文字输入。"
                                                                         .into();
+                                                            } else if !field.set_kind(kind, item_type, cx) {
+                                                                this.client.notice = "切换会丢失原值，请先清空该字段。".into();
                                                             }
                                                             cx.notify();
                                                         }

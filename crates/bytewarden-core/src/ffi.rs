@@ -545,7 +545,7 @@ fn runtime() -> Option<&'static tokio::runtime::Runtime> {
 }
 
 #[cfg(test)]
-pub(in crate::ffi) static AUTH_TEST_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static AUTH_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn auth_client() -> &'static Mutex<AuthAccounts> {
     AUTH_CLIENT.get_or_init(|| Mutex::new(AuthAccounts::default()))
@@ -1897,6 +1897,39 @@ pub unsafe extern "C" fn bw_vault_editor(
             session.vault.editor(&session.client, &id, &password),
         )) {
             Ok(Ok(data)) if auth_request::is_current(request_id) => vault_success(&data),
+            Ok(Ok(_)) | Err(RequestError::Cancelled) => vault_error("cancelled"),
+            Err(RequestError::TimedOut) => vault_error("timedOut"),
+            Ok(Err(error)) => vault_error(&error.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| vault_error("internal"))
+}
+
+/// Website hosts of one item. The reply carries no field value.
+#[no_mangle]
+pub unsafe extern "C" fn bw_vault_item_hosts(id: *const c_char, request_id: u64) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(id) = (unsafe { read_utf8(id) }) else {
+            return vault_error("notFound");
+        };
+        let Some(runtime) = runtime() else {
+            return vault_error("internal");
+        };
+        let guard = auth_client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(session) = guard
+            .active
+            .as_ref()
+            .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
+        else {
+            return vault_access_error();
+        };
+        match runtime.block_on(auth_request::run(
+            request_id,
+            session.vault.item_hosts(&session.client, &id),
+        )) {
+            Ok(Ok(hosts)) if auth_request::is_current(request_id) => vault_success(&hosts),
             Ok(Ok(_)) | Err(RequestError::Cancelled) => vault_error("cancelled"),
             Err(RequestError::TimedOut) => vault_error("timedOut"),
             Ok(Err(error)) => vault_error(&error.to_string()),

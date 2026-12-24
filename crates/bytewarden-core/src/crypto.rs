@@ -16,6 +16,30 @@ const KEY_LEN: usize = 32;
 #[derive(Clone)]
 pub struct LocalKey(Zeroizing<[u8; KEY_LEN]>);
 
+/// Process-local history only. The ephemeral key is dropped with the entry.
+/// This limits accidental plaintext retention, not access by a compromised process.
+pub struct HistorySecret {
+    key: LocalKey,
+    encrypted: EncryptedSnapshot,
+}
+
+impl HistorySecret {
+    pub fn seal(value: &str) -> Result<Self, CoreError> {
+        let mut key = LocalKey(Zeroizing::new([0; KEY_LEN]));
+        OsRng
+            .try_fill_bytes(&mut *key.0)
+            .map_err(|_| CoreError::EncryptionFailed)?;
+        let encrypted = encrypt_snapshot(&key, value.as_bytes())?;
+        Ok(Self { key, encrypted })
+    }
+
+    pub fn open(&self) -> Result<Zeroizing<String>, CoreError> {
+        let bytes = Zeroizing::new(decrypt_snapshot(&self.key, &self.encrypted)?);
+        let value = std::str::from_utf8(&bytes).map_err(|_| CoreError::InvalidSnapshot)?;
+        Ok(Zeroizing::new(value.to_owned()))
+    }
+}
+
 impl LocalKey {
     pub fn as_bytes(&self) -> &[u8; KEY_LEN] {
         &self.0

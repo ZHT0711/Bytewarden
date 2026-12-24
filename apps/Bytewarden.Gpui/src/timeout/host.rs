@@ -35,6 +35,8 @@ mod native {
     }
     #[link(name = "user32")]
     unsafe extern "system" {
+        fn RegisterHotKey(window: Hwnd, id: i32, modifiers: u32, key: u32) -> i32;
+        fn UnregisterHotKey(window: Hwnd, id: i32) -> i32;
         fn RegisterSuspendResumeNotification(window: Hwnd, flags: u32) -> *mut c_void;
         fn UnregisterSuspendResumeNotification(registration: *mut c_void) -> i32;
         fn GetLastInputInfo(info: *mut LastInput) -> i32;
@@ -60,8 +62,10 @@ mod native {
         (unsafe { GetLastInputInfo(&mut input) } != 0)
             .then(|| u64::from(unsafe { GetTickCount() }.wrapping_sub(input.time)))
     }
+    const LOCK_HOTKEY: i32 = 0x4257;
     struct State {
         attached: Cell<bool>,
+        hotkey: Cell<bool>,
         callback: Rc<dyn Fn(Event)>,
     }
     pub struct Host {
@@ -85,7 +89,11 @@ mod native {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let state = unsafe { &*(reference as *const State) };
             let event = match (message, parameter) {
-                (0x02B1, 0x07) => Some(Event::Lock), // WM_WTSSESSION_CHANGE / WTS_SESSION_LOCK
+                (0x0312, id) if state.hotkey.get() && id == LOCK_HOTKEY as usize => {
+                    Some(Event::Emergency)
+                }
+                // Console disconnect (fast user switch), remote disconnect, lock.
+                (0x02B1, 0x02 | 0x04 | 0x07) => Some(Event::Lock),
                 (0x0218, 0x04 | 0x12) => Some(Event::Sleep), // suspend and automatic resume
                 _ => None,
             };
@@ -93,6 +101,9 @@ mod native {
                 (state.callback)(event);
             }
             if message == 0x0082 {
+                if state.hotkey.get() {
+                    unsafe { UnregisterHotKey(window, LOCK_HOTKEY) };
+                }
                 // WM_NCDESTROY: invalidate before the handle can be reused.
                 state.attached.set(false);
                 unsafe {
@@ -111,8 +122,12 @@ mod native {
                 return None;
             };
             let window = handle.hwnd.get() as Hwnd;
+            Self::attach(window, callback)
+        }
+        fn attach(window: Hwnd, callback: impl Fn(Event) + 'static) -> Option<Self> {
             let state = Box::new(State {
                 attached: Cell::new(false),
+                hotkey: Cell::new(false),
                 callback: Rc::new(callback),
             });
             let reference = (&*state as *const State) as usize;
@@ -122,6 +137,10 @@ mod native {
                 return None;
             }
             state.attached.set(true);
+            // Ctrl+Alt+Shift+L, MOD_NOREPEAT. A conflicting registration is reported in Settings.
+            state
+                .hotkey
+                .set(unsafe { RegisterHotKey(window, LOCK_HOTKEY, 0x4007, b'L' as u32) } != 0);
             Some(Self {
                 window,
                 state: Some(state),
@@ -131,6 +150,10 @@ mod native {
         }
         pub fn capabilities(&self) -> Capabilities {
             Capabilities {
+                hotkey: self
+                    .state
+                    .as_ref()
+                    .is_some_and(|s| s.attached.get() && s.hotkey.get()),
                 lock: self.lock,
                 sleep: !self.power.is_null(),
                 idle: true,
@@ -148,6 +171,9 @@ mod native {
             if let Some(state) = self.state.take()
                 && state.attached.replace(false)
             {
+                if state.hotkey.get() {
+                    unsafe { UnregisterHotKey(self.window, LOCK_HOTKEY) };
+                }
                 if self.lock {
                     unsafe {
                         WTSUnRegisterSessionNotification(self.window);
@@ -163,6 +189,62 @@ mod native {
                 }
             }
         }
+    }
+    #[test]
+    #[ignore = "briefly registers the actual Windows emergency hotkey in a dedicated process"]
+    fn native_emergency_registration_dispatch_and_release() {
+        use std::cell::RefCell;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE, SendMessageW, WM_HOTKEY,
+            WM_POWERBROADCAST, WM_WTSSESSION_CHANGE,
+        };
+        let window = unsafe {
+            CreateWindowExW(
+                0,
+                windows_sys::w!("STATIC"),
+                ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        };
+        assert!(!window.is_null());
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let received = events.clone();
+        let host = Host::attach(window, move |event| received.borrow_mut().push(event)).unwrap();
+        assert!(host.capabilities().hotkey, "hotkey unavailable or in use");
+        let send = |message, id| unsafe { SendMessageW(window, message, id, 0) };
+        send(WM_HOTKEY, 0);
+        send(WM_HOTKEY, LOCK_HOTKEY as usize);
+        for id in [2, 4, 7] {
+            send(WM_WTSSESSION_CHANGE, id);
+        }
+        for id in [4, 0x12] {
+            send(WM_POWERBROADCAST, id);
+        }
+        drop(host);
+        send(WM_HOTKEY, LOCK_HOTKEY as usize);
+        assert_eq!(
+            *events.borrow(),
+            [
+                Event::Emergency,
+                Event::Lock,
+                Event::Lock,
+                Event::Lock,
+                Event::Sleep,
+                Event::Sleep
+            ]
+        );
+        let host = Host::attach(window, |_| {}).unwrap();
+        assert!(host.capabilities().hotkey);
+        assert_ne!(unsafe { DestroyWindow(window) }, 0);
+        assert!(!host.capabilities().hotkey);
     }
 }
 #[cfg(windows)]

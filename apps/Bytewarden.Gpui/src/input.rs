@@ -135,7 +135,7 @@ pub struct Input {
     geometry: Option<Geometry>,
     dragging: bool,
     borderless: bool,
-    read_only: bool,
+    edit_restrictions: u8,
 }
 
 struct Geometry {
@@ -297,6 +297,9 @@ fn accepted(value: &str, multiline: bool) -> bool {
 }
 
 impl Input {
+    const READ_ONLY: u8 = 1 << 0;
+    const IDENTIFIER_ONLY: u8 = 1 << 1;
+
     pub fn new(placeholder: &'static str, masked: bool, cx: &mut Context<Self>) -> Self {
         Self {
             // With an externally tracked handle GPUI reads tab eligibility from
@@ -317,17 +320,32 @@ impl Input {
             geometry: None,
             dragging: false,
             borderless: false,
-            read_only: false,
+            edit_restrictions: 0,
         }
+    }
+
+    /// Block paste into a public identifier, even if a secret looks like a valid name.
+    /// Typing and IME input are unchanged. The caller still validates the final name.
+    pub fn set_identifier_only(&mut self) {
+        self.edit_restrictions |= Self::IDENTIFIER_ONLY;
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.edit_restrictions & Self::READ_ONLY != 0
     }
 
     /// Freeze user edits while an owned draft is being submitted. Programmatic
     /// clearing remains available for lock, account switching and shutdown.
     pub fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) {
-        if self.read_only != read_only {
-            self.read_only = read_only;
-            cx.notify();
+        if self.is_read_only() == read_only {
+            return;
         }
+        if read_only {
+            self.edit_restrictions |= Self::READ_ONLY;
+        } else {
+            self.edit_restrictions &= !Self::READ_ONLY;
+        }
+        cx.notify();
     }
 
     pub fn set_borderless(&mut self, borderless: bool) {
@@ -494,7 +512,7 @@ impl Input {
         }
     }
     fn replace(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
-        if self.read_only {
+        if self.is_read_only() {
             return;
         }
         // Dropping the old full buffer wipes deleted bytes as well as retained bytes.
@@ -678,7 +696,7 @@ impl EntityInputHandler for Input {
             .map(|range| self.real_range(range))
             .or_else(|| self.marked.clone())
             .unwrap_or_else(|| self.selected());
-        if self.read_only
+        if self.is_read_only()
             || self.value.len() - range.len() + text.len() > 65_536
             || !accepted(text, self.multiline)
         {
@@ -737,7 +755,7 @@ impl EntityInputHandler for Input {
 impl Render for Input {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
-        let read_only = self.read_only;
+        let read_only = self.is_read_only();
         let pal = crate::theme::palette();
         div()
             .relative()
@@ -758,11 +776,7 @@ impl Render for Input {
             .overflow_hidden()
             .when(read_only, |el| el.opacity(0.62))
             .when(!self.borderless, |el| {
-                let hover_bg = if pal.dark {
-                    crate::theme::hex(0x28282c)
-                } else {
-                    crate::theme::hex(0xffffff)
-                };
+                let hover_bg = crate::theme::hex(pal.card);
                 el.rounded(px(crate::ui::tokens::radius::CONTROL))
                     .bg(crate::theme::hex(if read_only {
                         pal.layer
@@ -886,7 +900,7 @@ impl Render for Input {
                 }
             }))
             .on_action(cx.listener(|this, _: &Cut, _, cx| {
-                if !this.read_only
+                if !this.is_read_only()
                     && this.committed()
                     && !this.confidential
                     && !this.selected().is_empty()
@@ -898,7 +912,9 @@ impl Render for Input {
                 }
             }))
             .on_action(cx.listener(|this, _: &Paste, window, cx| {
-                if this.read_only {
+                if this.edit_restrictions & (Self::READ_ONLY | Self::IDENTIFIER_ONLY) != 0
+                    || !this.committed()
+                {
                     return;
                 }
                 if let Some(value) = cx.read_from_clipboard().and_then(|item| item.text()) {
@@ -1231,6 +1247,83 @@ mod state_tests;
 #[cfg(test)]
 mod tests {
     use super::{accepted, from_utf16, line_ranges};
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    fn identifier_only_blocks_paste_but_keeps_native_editing(cx: &mut gpui::TestAppContext) {
+        use super::{Input, init};
+        use gpui::{ClipboardItem, EntityInputHandler};
+
+        cx.update(init);
+        cx.write_to_clipboard(ClipboardItem::new_string("SYNTHETIC_TOKEN".into()));
+        for identifier_only in [true, false] {
+            let (input, cx) = cx.add_window_view(|window, cx| {
+                let mut input = Input::new("name", false, cx);
+                if identifier_only {
+                    input.set_identifier_only();
+                }
+                input.set("KEY", cx);
+                input.set_read_only(true, cx);
+                input.set_read_only(false, cx);
+                input.focus(window);
+                input
+            });
+            let mut check_paste = |shortcut: &str| {
+                cx.simulate_keystrokes("ctrl-a");
+                cx.simulate_keystrokes(shortcut);
+                cx.update(|window, cx| {
+                    input.update(cx, |input, cx| {
+                        if identifier_only {
+                            assert_eq!(input.value(), "KEY");
+                            assert_eq!(input.selected(), 0..3);
+                            input.replace_and_mark_text_in_range(None, "中", None, window, cx);
+                            assert_eq!(input.value(), "中");
+                            assert!(!input.committed());
+                            input.replace_text_in_range(None, "KEY", window, cx);
+                            assert!(input.committed());
+                            assert_eq!(input.value(), "KEY");
+                        } else {
+                            assert_eq!(input.value(), "SYNTHETIC_TOKEN");
+                            assert!(input.selected().is_empty());
+                        }
+                    });
+                });
+            };
+            check_paste("ctrl-v");
+            #[cfg(target_os = "macos")]
+            check_paste("cmd-v");
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    fn paste_preserves_ime_composition_until_commit(cx: &mut gpui::TestAppContext) {
+        use super::{Input, init};
+        use gpui::{ClipboardItem, EntityInputHandler};
+
+        cx.update(init);
+        let (input, cx) = cx.add_window_view(|window, cx| {
+            let mut input = Input::new("name", false, cx);
+            input.set("A", cx);
+            input.replace_and_mark_text_in_range(None, "中😀", Some(1..3), window, cx);
+            input.focus(window);
+            input
+        });
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("paste".into())));
+
+        cx.simulate_keystrokes("ctrl-v");
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                assert_eq!(input.value(), "A中😀");
+                assert_eq!(input.marked_text_range(window, cx), Some(1..4));
+                assert_eq!(input.selected(), 4..8);
+                input.replace_text_in_range(None, "中文", window, cx);
+                assert!(input.committed());
+            });
+        });
+        cx.simulate_keystrokes("ctrl-v");
+        cx.update(|_, cx| assert_eq!(input.read(cx).value(), "A中文paste"));
+    }
 
     #[test]
     fn newline_layout_keeps_empty_rows_and_original_byte_offsets() {

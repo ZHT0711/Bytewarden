@@ -246,11 +246,11 @@ impl Client {
             provider: Provider::Authenticator,
             remember: false,
             device: None,
-            search: cx.new(|cx| Input::new("搜索保险库", false, cx)),
+            search: cx.new(|cx| Input::new("搜索…", false, cx)),
             email: cx.new(|cx| Input::new("电子邮箱", false, cx)),
             server,
             password: cx.new(|cx| Input::new("主密码", true, cx)),
-            pin: cx.new(|cx| Input::new("输入 PIN 码（至少 4 位）", true, cx)),
+            pin: cx.new(|cx| Input::new("输入 PIN 码（至少 6 位）", true, cx)),
             pin_require_mp_on_restart: false,
             unlock_with_pin: false,
             enroll_hello_on_login: cfg!(all(windows, not(test))),
@@ -349,12 +349,12 @@ impl Drop for Client {
     }
 }
 
-struct Snapshot {
+pub(crate) struct Snapshot {
     accounts: Vec<Account>,
     overview: Option<Overview>,
     overview_error: Option<Error>,
 }
-fn snapshot() -> Result<Snapshot, Error> {
+pub(crate) fn snapshot() -> Result<Snapshot, Error> {
     let accounts = desktop::accounts()?;
     let (overview, overview_error) = if desktop::session() == Session::Unlocked {
         match desktop::overview() {
@@ -455,7 +455,7 @@ pub(crate) fn status_text(err: &Error) -> String {
         "helloUnavailable" => "Windows Hello 当前不可用，请使用主密码。",
         "helloFailed" => "Windows Hello 验证失败。请用主密码解锁后重新设置。",
         "helloNotEnabled" => "当前账户尚未启用 Windows Hello。",
-        "wrongPin" => "PIN 码不正确，请重试（连续输错 5 次将退回主密码）。",
+        "wrongPin" => "PIN 码不正确，稍等片刻再试（连续输错 5 次将退回主密码）。",
         "pinRevoked" => "PIN 码连续输错次数超限，已自动撤销并退回主密码解锁。",
         "pinNotEnabled" => "当前账户尚未启用 PIN 码解锁。",
         "localStorage" => "无法保存本机设置，请检查存储后重试。",
@@ -463,6 +463,9 @@ pub(crate) fn status_text(err: &Error) -> String {
         "notSynced" => "本机存在尚待核对的写入结果。请同步后再继续操作。",
         "notFound" => "没有找到数据，或账户尚未同步。",
         "validation" => "请检查输入内容。",
+        "developerFieldTooLong" => {
+            "名称、备注、密钥或字段历史超出服务器可同步长度，未提交修改。请缩短内容或拆分条目。"
+        }
         "cacheRevocationFailed" => "无法撤销本机缓存，请重试；若仍失败，请检查本机存储。",
         _ => "操作未完成。请重试或同步后核对。",
     }
@@ -560,7 +563,7 @@ impl VaultPreview {
         );
     }
 
-    fn apply_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
+    pub(crate) fn apply_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
         let Snapshot {
             accounts,
             overview,
@@ -578,6 +581,11 @@ impl VaultPreview {
             self.client.clear_overview();
         }
         let scope = crate::generator_preferences::Scope::for_account(self.client.active());
+        self.ui.icon_scope = match &scope {
+            crate::generator_preferences::Scope::Account(key) => Some(key.clone()),
+            _ => None,
+        };
+        self.ui.icon_picker = None;
         self.generator.refresh_preference_scope(scope, cx);
         let icon_account = self
             .client
@@ -640,6 +648,11 @@ impl VaultPreview {
     }
 
     pub fn close_detail(&mut self) {
+        #[cfg(windows)]
+        {
+            self.ssh_agent = None;
+        }
+        self.ui.icon_picker = None;
         self.selected = None;
         self.selected_item_id = None;
         self.confirm_attachment = None;
@@ -651,6 +664,9 @@ impl VaultPreview {
     }
 
     pub fn clear_account_view(&mut self, cx: &mut Context<Self>) {
+        self.ui.icon_scope = None;
+        self.ui.icon_picker = None;
+        self.dismiss_quick_access(cx);
         self.invalidate_browser_access(cx);
         self.favicon_cache.clear();
         let retired = self.favicon_cache.take_retired();
@@ -670,6 +686,7 @@ impl VaultPreview {
         self.flush_generator_preferences(cx);
         self.generator.clear_inputs(cx);
         self.generator.clear();
+        self.generator_return = crate::Page::Vault;
         self.folders = crate::folders::Folders::default();
         self.sends.clear(cx);
         self.backup.clear(cx);
@@ -687,6 +704,10 @@ impl VaultPreview {
     }
 
     pub(crate) fn close_form(&mut self, cx: &mut Context<Self>) {
+        // Login, unlock and editor saves can remove a focused input from a
+        // worker callback. Return shortcuts to the vault unless another form
+        // or overlay has taken its place before the next window update.
+        let restore_focus = self.client.form.is_some() || self.client.editor.is_some();
         if self.client.local_unlock_pending {
             // A local unlock may commit before its worker reply reaches the UI.
             // Invalidate the request now and always reconcile via a compensating lock.
@@ -704,6 +725,29 @@ impl VaultPreview {
             desktop::cancel_login();
         }
         self.client.form_generation = self.client.form_generation.wrapping_add(1);
+        if restore_focus {
+            let generation = self.client.form_generation;
+            let handle = self.window_handle;
+            let owner = cx.weak_entity();
+            cx.defer(move |app| {
+                let _ = handle.update(app, |_, window, app| {
+                    if let Some(owner) = owner.upgrade() {
+                        let view = owner.read(app);
+                        if view.client.form_generation == generation
+                            && view.navigation_available()
+                            && !view.ui.palette_open
+                            && !view.ui.shortcuts_open
+                            && !view.folders.has_form()
+                            && !view.passkeys.has_modal()
+                            && !view.browser_bridge.has_modal()
+                            && !view.closing
+                        {
+                            view.focus.focus(window);
+                        }
+                    }
+                });
+            });
+        }
         self.client.form = None;
         self.client.reconnect_account = None;
         self.client.hello_window = None;
@@ -1215,9 +1259,9 @@ impl VaultPreview {
         };
         let id = account.id.clone();
         let pin = Zeroizing::new(self.client.pin.read(cx).value().trim().to_owned());
-        if pin.chars().count() < 4 {
+        if pin.chars().count() < 6 {
             self.ui.trigger_auth_shake(self.animate);
-            self.client.notice = "PIN 码至少需要 4 个字符。".into();
+            self.client.notice = "PIN 码至少需要 6 个字符。".into();
             cx.notify();
             return;
         }
@@ -1551,6 +1595,34 @@ impl VaultPreview {
         self.fetch_detail(index, Zeroizing::default(), cx);
     }
 
+    /// A detail can outlive a refresh. Explicit field actions still need to
+    /// refer to the item and revision currently shown in the overview.
+    pub(crate) fn matching_detail(&self) -> Option<(&desktop::Item, &Detail)> {
+        if self.lock_queued
+            || self.closing
+            || self.client.session_transition_pending
+            || self.client.state() != Session::Unlocked
+            || self.client.form.is_some()
+            || self.client.editor.is_some()
+        {
+            return None;
+        }
+        let item = self.client.overview.as_ref()?.items.get(self.selected?)?;
+        let detail = self.client.detail.as_ref()?;
+        (self.selected_item_id.as_deref() == Some(&item.id)
+            && item.restricted == detail.restricted
+            && item.item_type == detail.item_type
+            && item.revision_date == detail.revision_date)
+            .then_some((item, detail))
+    }
+
+    /// Shortcuts exclude trash and partial items even when their visible
+    /// fields can be inspected individually in the detail pane.
+    pub(crate) fn selected_detail(&self) -> Option<(&desktop::Item, &Detail)> {
+        self.matching_detail()
+            .filter(|(item, _)| !item.restricted && !item.deleted)
+    }
+
     pub(crate) fn request_quick_copy(
         &mut self,
         item_id: String,
@@ -1558,7 +1630,9 @@ impl VaultPreview {
         cx: &mut Context<Self>,
     ) {
         if !self.client.ready()
-            || self.client.busy.is_some()
+            || self.client.session_transition_pending
+            || self.client.state() != Session::Unlocked
+            || self.closing
             || self.client.form.is_some()
             || self.client.editor.is_some()
             || self.selection.active
@@ -1576,18 +1650,23 @@ impl VaultPreview {
         }) else {
             return;
         };
+        let pending = PendingQuickCopy {
+            item_id,
+            overview_generation: self.client.overview_generation,
+            action,
+        };
         if self.selected == Some(index)
-            && self.selected_item_id.as_deref() == Some(item_id.as_str())
+            && self.selected_item_id.as_deref() == Some(pending.item_id.as_str())
             && self.client.detail.is_some()
         {
-            self.pending_quick_copy = Some(PendingQuickCopy { item_id, action });
+            self.pending_quick_copy = Some(pending);
             self.complete_pending_quick_copy(cx);
             return;
         }
         self.close_detail();
         self.selected = Some(index);
-        self.selected_item_id = Some(item_id.clone());
-        self.pending_quick_copy = Some(PendingQuickCopy { item_id, action });
+        self.selected_item_id = Some(pending.item_id.clone());
+        self.pending_quick_copy = Some(pending);
         self.fetch_detail(index, Zeroizing::default(), cx);
     }
 
@@ -1618,9 +1697,9 @@ impl VaultPreview {
                     this.ui.detail_loading_since = None;
                     this.client.detail = Some(detail);
                     this.watch_totp(cx);
+                    this.session_notice();
                     this.complete_pending_quick_copy(cx);
                     this.detail_motion = this.transition();
-                    this.session_notice();
                 }
                 Ok(detail) => detail.revoke(),
                 Err(e)
@@ -1656,19 +1735,11 @@ impl VaultPreview {
         let Some(expected_id) = self.selected_item_id.clone() else {
             return;
         };
-        let Some(detail) = self
-            .client
-            .detail
-            .as_ref()
-            .filter(|d| !d.restricted && !d.password_hidden)
-        else {
-            return;
-        };
-        let Some(pw) = detail
-            .fields
-            .iter()
-            .find(|f| f.label == "密码" && !f.value.is_empty())
-            .map(|f| Zeroizing::new(f.value.clone()))
+        let generation = self.client.overview_generation;
+        let Some(pw) = self
+            .selected_detail()
+            .and_then(|(_, detail)| detail.login_password())
+            .map(|value| Zeroizing::new(value.to_owned()))
         else {
             return;
         };
@@ -1683,10 +1754,16 @@ impl VaultPreview {
                 .spawn(async move { req.check_password_exposed(&pw) })
                 .await;
             let _ = weak.update(app, |this, cx| {
+                // Reopening the same item must not accept the previous check.
+                if this.ui.detail_breach_req != Some(req) {
+                    return;
+                }
                 if this.selected_item_id.as_deref() != Some(expected_id.as_str())
-                    || this.client.detail.is_none()
-                    || this.lock_queued
+                    || this.client.overview_generation != generation
+                    || this.selected_detail().is_none()
                 {
+                    this.ui.clear_detail_breach();
+                    cx.notify();
                     return;
                 }
                 this.ui.detail_breach_req = None;
@@ -1881,12 +1958,12 @@ impl VaultPreview {
             Form::SignIn if reconnect.is_some() => "登录后同步此账户的最新数据。",
             Form::SignIn => "连接到 Bitwarden 官方云或自托管服务器",
             Form::Unlock if using_pin_unlock => {
-                "输入本地短 PIN 码快速解密保险库（连续输错 5 次自动回退主密码）"
+                "输入本地 PIN 码快速解密保险库（连续输错 5 次自动回退主密码）"
             }
             Form::Unlock => "输入主密码以离线解密本机快照",
             Form::HelloEnrollment => "先确认主密码，再完成 Windows Hello 验证。",
             Form::PinEnrollment => {
-                "验证主密码并设置至少 4 位本地 PIN 码（连续输错 5 次自动回退主密码）。"
+                "验证主密码并设置至少 6 位本地 PIN 码（连续输错 5 次自动回退主密码）。"
             }
             Form::Detail | Form::EditorPassword | Form::Reverify(_) => {
                 "此条目受主密码复验保护，请输入主密码继续。"
@@ -2407,7 +2484,7 @@ impl VaultPreview {
                             div()
                                 .text_size(px(font::CAPTION))
                                 .text_color(hex(pal.text_secondary))
-                                .child("设置 PIN 码（至少 4 位数字或字母）"),
+                                .child("设置 PIN 码（至少 6 位，建议 8 位以上）"),
                         )
                         .child(self.client.pin.clone()),
                 )
@@ -2442,7 +2519,15 @@ impl VaultPreview {
                                 }
                             })),
                         ),
-                );
+                )
+                .when(!self.client.pin_require_mp_on_restart, |panel| {
+                    panel.child(
+                        div()
+                            .text_size(px(font::CAPTION))
+                            .text_color(hex(pal.warning))
+                            .child("不开启上项时，由 PIN 保护的密钥会保存到本机；能读取本机账户数据的人可以离线猜 PIN，请使用较长的 PIN。"),
+                    )
+                });
         }
         let submit_variant = if matches!(form, Form::Confirm(_)) {
             BtnVariant::Danger

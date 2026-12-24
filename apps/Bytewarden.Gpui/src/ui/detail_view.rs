@@ -1,9 +1,8 @@
-//! Upgraded Detail Hero, staggered Fluent FieldGroup cards, syntax-colored passwords,
-//! Canvas TOTP countdown ring, collapsible metadata, and Inline Detail Editor pane.
+//! Fixed item actions and scrollable field groups shared by both vault layouts.
 
 use std::time::{Duration, Instant};
 
-use bytewarden_core::desktop::{Detail, Field, ItemAction};
+use bytewarden_core::desktop::{Detail, Field, ItemAction, token_expiry};
 use gpui::{Context, Div, MouseButton, Stateful, div, prelude::*, px};
 use zeroize::Zeroizing;
 
@@ -14,27 +13,201 @@ use crate::{
 
 use super::{
     components::{
-        BtnVariant, badge, btn, card_group, detail_skeleton, elevated_card, empty_state,
-        format_totp, glyph_icon, icon_btn, make_tooltip, password_colored, rotating_chevron,
-        strength_meter, surface_card, totp_ring,
+        BtnVariant, btn, card_group, detail_skeleton, elevated_card, empty_state, format_totp,
+        glyph_icon, icon_btn, make_tooltip, password_colored, rotating_chevron, strength_ring,
+        surface_card, token_expiry_label, totp_ring,
     },
     spring::clamp_opacity,
     tokens::{family, font, glyph, radius, size, space},
     vault_view::type_label,
 };
 
+// A rendered row index is meaningful only for the request and overview that
+// produced it. Keep this copyable so callbacks never retain the field value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DetailTarget {
+    request: u64,
+    overview: u64,
+}
+
 impl VaultPreview {
+    fn detail_target(&self) -> DetailTarget {
+        DetailTarget {
+            request: self.client.generation,
+            overview: self.client.overview_generation,
+        }
+    }
+
+    fn detail_for_action(&self, target: DetailTarget) -> Option<&Detail> {
+        if !self.client.ready() || self.detail_target() != target {
+            return None;
+        }
+        self.matching_detail().map(|(_, detail)| detail)
+    }
+
+    fn field_for_action(&self, target: DetailTarget, index: usize) -> Option<(&Detail, &Field)> {
+        let detail = self.detail_for_action(target)?;
+        let field = detail.fields.get(index)?;
+        (!field.value.is_empty()
+            && (!field.sensitive || !(detail.password_hidden || detail.restricted)))
+            .then_some((detail, field))
+    }
+
     pub fn render_detail_pane(
         &self,
-        narrow: bool,
+        layout: crate::motion::VaultLayout,
         now: Instant,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let pal = theme::palette();
+        let narrow = layout.single;
+        let gutter = detail_gutter(layout.detail_width);
         let detail = self.client.detail.as_ref();
         let item = self
             .selected
             .and_then(|index| self.client.overview.as_ref()?.items.get(index));
+
+        let scope = if item.is_some_and(|it| it.organization_id.is_some()) {
+            "组织库"
+        } else {
+            "个人库"
+        };
+        let toolbar = div()
+            .debug_selector(|| "detail-toolbar".into())
+            .h(px(size::PANE_HEADER))
+            .flex_shrink_0()
+            .px(px(gutter))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .when(narrow, |bar| {
+                bar.child(
+                    btn("back", BtnVariant::Secondary)
+                        .h(px(28.))
+                        .px(px(8.))
+                        .text_size(px(font::CAPTION))
+                        .child(glyph_icon(glyph::BACK, 12.))
+                        .child("列表")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.ui.close_popovers(this.animate);
+                            this.ui.trigger_vault_narrow(false, this.animate);
+                            this.close_detail();
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(font::CAPTION))
+                    .text_color(hex(pal.text_muted))
+                    .font_family(family::CJK)
+                    .child(format!("{scope} · {}", self.server_label())),
+            );
+        let container = div()
+            .id("details")
+            .bg(hex(pal.layer))
+            .relative()
+            .w(px(layout.detail_width))
+            .flex_shrink_0()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col();
+        let scroll = div()
+            .id("detail-content")
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_y_scroll()
+            .px(px(gutter))
+            .pt(px(20.))
+            .pb(px(72.));
+
+        let Some(detail) = detail else {
+            let container = container.child(toolbar);
+            return if let Some(it) = item {
+                let elapsed = self
+                    .ui
+                    .detail_loading_since
+                    .map_or(Duration::ZERO, |started| {
+                        now.saturating_duration_since(started)
+                    });
+                if elapsed >= Duration::from_millis(120) {
+                    container.child(scroll.child(detail_skeleton(0.25)))
+                } else {
+                    // Render the selected item's known Hero header immediately from Overview
+                    // metadata so an intermediate VSync frame never flashes an empty dark slab.
+                    let folder_label = it.folder_id.as_deref().map(|id| {
+                        self.folders
+                            .name(id, self.client.overview.as_ref())
+                            .to_owned()
+                    });
+                    let pending_hero = div()
+                        .w_full()
+                        .max_w(px(size::DETAIL_MAX))
+                        .mx_auto()
+                        .flex()
+                        .items_center()
+                        .gap(px(16.))
+                        .child(self.render_item_tile(it, size::HERO_ICON, 12., cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .line_height(px(27.))
+                                        .text_size(px(font::SUBTITLE))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(hex(pal.text))
+                                        .child(gpui::SharedString::new(it.name.as_str())),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(detail_tag(type_label(it.item_type)))
+                                        .when_some(folder_label, |row, label| {
+                                            row.child(
+                                                div()
+                                                    .min_w_0()
+                                                    .max_w_full()
+                                                    .px(px(6.))
+                                                    .py(px(2.))
+                                                    .text_size(px(font::CAPTION))
+                                                    .line_height(px(16.))
+                                                    .text_color(hex(pal.text_secondary))
+                                                    .child(detail_folder_path(label)),
+                                            )
+                                        }),
+                                ),
+                        );
+                    container.child(scroll.child(pending_hero))
+                }
+            } else {
+                container.child(
+                    empty_state(
+                        glyph::SHIELD,
+                        "选择一个条目查看详情",
+                        "点击左侧列表中的任意条目，或按 Ctrl+K 快速检索。",
+                    )
+                    .w(px(layout.detail_width))
+                    .flex_1()
+                    .min_h_0(),
+                )
+            };
+        };
 
         // Sample staggered spring offsets for buttery Hero -> Credentials -> Tools entrance.
         let (hero_p, _) = self
@@ -54,148 +227,6 @@ impl VaultPreview {
                 .favorite_pulse
                 .sample_staggered(now, Duration::ZERO, self.animate);
 
-        let mut container = surface_card()
-            .id("details")
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col();
-
-        if narrow {
-            container = container.child(
-                div()
-                    .px(px(space::L))
-                    .pt(px(space::M))
-                    .pb(px(space::S))
-                    .border_b_1()
-                    .border_color(hex(pal.border_subtle))
-                    .child(
-                        btn("back", BtnVariant::Subtle)
-                            .h(px(30.))
-                            .px(px(8.))
-                            .child(glyph_icon(glyph::BACK, 13.))
-                            .child("返回条目列表")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.ui.trigger_vault_narrow(false, this.animate);
-                                this.close_detail();
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
-
-        let Some(detail) = detail else {
-            return if let Some(it) = item {
-                let elapsed = self
-                    .ui
-                    .detail_loading_since
-                    .map_or(Duration::ZERO, |started| {
-                        now.saturating_duration_since(started)
-                    });
-                if elapsed >= Duration::from_millis(120) {
-                    container.child(detail_skeleton(0.25))
-                } else {
-                    // Render the selected item's known Hero header immediately from Overview
-                    // metadata so an intermediate VSync frame never flashes an empty dark slab.
-                    let folder_label = it.folder_id.as_deref().map(|id| {
-                        self.folders
-                            .name(id, self.client.overview.as_ref())
-                            .to_owned()
-                    });
-                    let pending_hero = div()
-                        .flex()
-                        .items_start()
-                        .justify_between()
-                        .gap(px(space::M))
-                        .pb(px(space::M))
-                        .border_b_1()
-                        .border_color(hex(pal.border_subtle))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(14.))
-                                .min_w_0()
-                                .flex_1()
-                                .child(self.render_item_tile(it, size::HERO_ICON, 12., cx))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(5.))
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(font::SUBTITLE))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(hex(pal.text))
-                                                .child(it.name.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap(px(6.))
-                                                .child(badge(type_label(it.item_type), pal.info))
-                                                .when_some(folder_label, |el, name| {
-                                                    el.child(
-                                                        div()
-                                                            .px(px(8.))
-                                                            .py(px(2.))
-                                                            .rounded(px(radius::PILL))
-                                                            .bg(hex(pal.layer))
-                                                            .border_1()
-                                                            .border_color(hex(pal.border))
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(4.))
-                                                            .text_size(px(font::MICRO))
-                                                            .text_color(hex(pal.text_secondary))
-                                                            .child(glyph_icon(glyph::FOLDER, 10.))
-                                                            .child(name),
-                                                    )
-                                                })
-                                                .when(it.archived, |el| {
-                                                    el.child(badge("已归档", pal.warning))
-                                                })
-                                                .when(it.deleted, |el| {
-                                                    el.child(badge("回收站", pal.danger))
-                                                })
-                                                .when(it.reprompt, |el| {
-                                                    el.child(badge("主密码复验", pal.warning))
-                                                }),
-                                        ),
-                                ),
-                        );
-                    container.child(
-                        div()
-                            .w_full()
-                            .max_w(px(size::DETAIL_MAX))
-                            .mx_auto()
-                            .p(px(space::XL))
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::L))
-                            .child(pending_hero),
-                    )
-                }
-            } else {
-                container.child(div().flex_1().flex().items_center().justify_center().child(
-                    empty_state(
-                        glyph::SHIELD,
-                        "选择一个条目查看详情",
-                        "点击左侧列表中的任意条目，或按 Ctrl+K 快速检索。",
-                    ),
-                ))
-            };
-        };
-
         let can_mutate = item.is_some()
             && self.client.ready()
             && self
@@ -204,8 +235,8 @@ impl VaultPreview {
                 .as_ref()
                 .is_some_and(|overview| !overview.read_only);
 
-        let folder_id = item.and_then(|it| it.folder_id.clone());
-        let folder_label = folder_id.as_deref().map(|id| {
+        let folder_id = item.and_then(|it| it.folder_id.as_deref());
+        let folder_label = folder_id.map(|id| {
             self.folders
                 .name(id, self.client.overview.as_ref())
                 .to_owned()
@@ -230,24 +261,49 @@ impl VaultPreview {
         let is_restricted = item.is_some_and(|it| it.restricted) || detail.restricted;
 
         let hero = div()
+            .w_full()
+            .flex_shrink_0()
             .relative()
             .top(px(5. * (1. - hero_p)))
             .opacity(clamp_opacity(0.88 + 0.12 * hero_p))
             .flex()
-            .items_start()
-            .justify_between()
-            .gap(px(space::M))
-            .pb(px(space::M))
-            .border_b_1()
-            .border_color(hex(pal.border_subtle))
+            .items_center()
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(14.))
+                    .gap(px(16.))
                     .min_w_0()
                     .flex_1()
-                    .child(hero_icon)
+                    .child(
+                        if detail.item_type == 1 && self.ui.icon_scope.is_some() && item.is_some() {
+                            hero_icon
+                                .id("choose-site-icon")
+                                .relative()
+                                .when_some(self.ui.icon_picker, |icon, key| {
+                                    icon.when(self.icon_key() == Some(key), |icon| {
+                                        icon.child(self.icon_picker(key, cx))
+                                    })
+                                })
+                                .debug_selector(|| "choose-site-icon".into())
+                                .cursor_pointer()
+                                .focusable()
+                                .tab_index(0)
+                                .tooltip(|_, cx| make_tooltip("选择图标", None, cx))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.focus.focus(window);
+                                    this.toggle_icon_picker(cx)
+                                }))
+                                .on_action(cx.listener(|this, _: &crate::Submit, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_icon_picker(cx)
+                                }))
+                                .into_any_element()
+                        } else {
+                            hero_icon.into_any_element()
+                        },
+                    )
                     .child(
                         div()
                             .min_w_0()
@@ -257,41 +313,39 @@ impl VaultPreview {
                             .gap(px(5.))
                             .child(
                                 div()
-                                    .truncate()
+                                    .line_height(px(27.))
                                     .text_size(px(font::SUBTITLE))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(hex(pal.text))
-                                    .child(detail.name.clone()),
+                                    .child(gpui::SharedString::new(detail.name.as_str())),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap(px(6.))
-                                    .child(badge(type_label(detail.item_type), pal.info))
+                                    .gap(px(8.))
+                                    .child(detail_tag(type_label(detail.item_type)))
                                     .when_some(folder_label, |el, name| {
-                                        let target_folder = folder_id.clone();
+                                        let target_folder = folder_id.map(str::to_owned);
                                         el.child(
                                             div()
                                                 .id("detail-folder-jump")
+                                                .min_w_0()
+                                                .max_w_full()
                                                 .cursor_pointer()
-                                                .px(px(8.))
+                                                .px(px(6.))
                                                 .py(px(2.))
-                                                .rounded(px(radius::PILL))
-                                                .bg(hex(pal.layer))
-                                                .border_1()
-                                                .border_color(hex(pal.border))
+                                                .rounded(px(radius::SM))
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(4.))
-                                                .text_size(px(font::MICRO))
+                                                .text_size(px(font::CAPTION))
+                                                .line_height(px(16.))
                                                 .text_color(hex(pal.text_secondary))
                                                 .hover(move |s| {
                                                     s.bg(hex(pal.hover)).text_color(hex(pal.text))
                                                 })
-                                                .child(glyph_icon(glyph::FOLDER, 10.))
-                                                .child(name)
+                                                .child(detail_folder_path(name))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.select_vault_view(
                                                         crate::vault_list::Filter::All,
@@ -301,121 +355,129 @@ impl VaultPreview {
                                                 })),
                                         )
                                     })
-                                    .when(is_archived, |el| el.child(badge("已归档", pal.warning)))
-                                    .when(is_deleted, |el| el.child(badge("回收站", pal.danger)))
+                                    .when(is_archived, |el| {
+                                        el.child(status_note("已归档", pal.warning))
+                                    })
+                                    .when(is_deleted, |el| {
+                                        el.child(status_note("回收站", pal.danger))
+                                    })
                                     .when(item.is_some_and(|it| it.reprompt), |el| {
-                                        el.child(badge("主密码复验", pal.warning))
+                                        el.child(status_note("主密码复验", pal.warning))
                                     }),
                             ),
                     ),
+            );
+        let toolbar = toolbar.when(can_mutate, |el| {
+            el.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .flex_shrink_0()
+                    .when(!is_deleted && !is_restricted, |bar| {
+                        bar.child(
+                            icon_btn(
+                                "hero-favorite",
+                                if is_favorite {
+                                    glyph::STAR_SOLID
+                                } else {
+                                    glyph::STAR
+                                },
+                                if is_favorite {
+                                    "取消收藏"
+                                } else {
+                                    "收藏此条目"
+                                },
+                                None,
+                            )
+                            .relative()
+                            .top(px(-fav_pulse * 4.))
+                            .when(is_favorite, |b| b.text_color(hex(pal.text)))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.ui.favorite_pulse.impulse(
+                                        14.,
+                                        Instant::now(),
+                                        this.animate,
+                                    );
+                                    this.begin_action(
+                                        if is_favorite {
+                                            ItemAction::Unfavorite
+                                        } else {
+                                            ItemAction::Favorite
+                                        },
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                        .child(
+                            btn("edit-item", BtnVariant::Subtle)
+                                .h(px(28.))
+                                .px(px(8.))
+                                .text_size(px(font::CAPTION))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(hex(pal.text))
+                                .child(glyph_icon(glyph::EDIT, 13.))
+                                .font_family(family::CJK)
+                                .child("编辑")
+                                .tooltip(|_, cx| make_tooltip("编辑条目", Some("Ctrl+E"), cx))
+                                .on_click(cx.listener(|this, _, _, cx| this.edit_item(cx))),
+                        )
+                    })
+                    .when(is_deleted, |bar| {
+                        bar.child(
+                            btn("hero-restore", BtnVariant::Tinted)
+                                .h(px(30.))
+                                .text_size(px(font::CAPTION))
+                                .child(glyph_icon(glyph::RESTORE, 12.))
+                                .child("还原")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.begin_action(ItemAction::Restore, cx)
+                                })),
+                        )
+                        .child(
+                            btn("hero-delete-perm", BtnVariant::Danger)
+                                .h(px(30.))
+                                .text_size(px(font::CAPTION))
+                                .child(glyph_icon(glyph::DELETE, 12.))
+                                .child("永久删除")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.begin_action(ItemAction::Delete, cx)
+                                })),
+                        )
+                    })
+                    .when(!is_deleted, |bar| {
+                        bar.child(
+                            icon_btn("hero-more", glyph::MORE, "更多操作", None)
+                                .debug_selector(|| "hero-more".into())
+                                .when(self.ui.item_menu_open, |b| b.bg(hex(pal.selected)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let now = Instant::now();
+                                    let open = !this.ui.item_menu_open;
+                                    this.ui.close_popovers(this.animate);
+                                    this.ui.item_menu_open = open;
+                                    this.ui.item_menu_spring.retarget(
+                                        if this.ui.item_menu_open { 1. } else { 0. },
+                                        now,
+                                        this.animate,
+                                    );
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             )
-            .when(can_mutate, |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .flex_shrink_0()
-                        .when(!is_deleted && !is_restricted, |bar| {
-                            bar.child(
-                                icon_btn(
-                                    "hero-favorite",
-                                    if is_favorite {
-                                        glyph::STAR_SOLID
-                                    } else {
-                                        glyph::STAR
-                                    },
-                                    if is_favorite {
-                                        "取消收藏"
-                                    } else {
-                                        "收藏此条目"
-                                    },
-                                    None,
-                                )
-                                .relative()
-                                .top(px(-fav_pulse * 4.))
-                                .when(is_favorite, |b| b.text_color(hex(pal.warning)))
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.ui.favorite_pulse.impulse(
-                                            14.,
-                                            Instant::now(),
-                                            this.animate,
-                                        );
-                                        this.begin_action(
-                                            if is_favorite {
-                                                ItemAction::Unfavorite
-                                            } else {
-                                                ItemAction::Favorite
-                                            },
-                                            cx,
-                                        );
-                                    },
-                                )),
-                            )
-                            .child(
-                                btn("edit-item", BtnVariant::Primary)
-                                    .h(px(30.))
-                                    .px(px(12.))
-                                    .text_size(px(font::CAPTION))
-                                    .child(glyph_icon(glyph::EDIT, 12.))
-                                    .child("编辑")
-                                    .tooltip(|_, cx| make_tooltip("编辑条目", Some("Ctrl+E"), cx))
-                                    .on_click(cx.listener(|this, _, _, cx| this.edit_item(cx))),
-                            )
-                        })
-                        .when(is_deleted, |bar| {
-                            bar.child(
-                                btn("hero-restore", BtnVariant::Tinted)
-                                    .h(px(30.))
-                                    .text_size(px(font::CAPTION))
-                                    .child(glyph_icon(glyph::RESTORE, 12.))
-                                    .child("还原")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.begin_action(ItemAction::Restore, cx)
-                                    })),
-                            )
-                            .child(
-                                btn("hero-delete-perm", BtnVariant::Danger)
-                                    .h(px(30.))
-                                    .text_size(px(font::CAPTION))
-                                    .child(glyph_icon(glyph::DELETE, 12.))
-                                    .child("永久删除")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.begin_action(ItemAction::Delete, cx)
-                                    })),
-                            )
-                        })
-                        .when(!is_deleted, |bar| {
-                            bar.child(
-                                icon_btn("hero-more", glyph::MORE, "更多操作", None)
-                                    .when(self.ui.item_menu_open, |b| b.bg(hex(pal.selected)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let now = Instant::now();
-                                        this.ui.item_menu_open = !this.ui.item_menu_open;
-                                        this.ui.item_menu_spring.retarget(
-                                            if this.ui.item_menu_open { 1. } else { 0. },
-                                            now,
-                                            this.animate,
-                                        );
-                                        cx.notify();
-                                    })),
-                            )
-                        }),
-                )
-            });
+        });
 
-        // 2. Group fields cleanly into Credentials/Main, Websites, Notes, Other.
+        // Keep labels inside each field. Their surrounding group only needs a hairline.
         let mut primary_fields: Vec<(usize, &Field)> = Vec::new();
         let mut website_fields: Vec<(usize, &Field)> = Vec::new();
         let mut note_fields: Vec<(usize, &Field)> = Vec::new();
         for (i, field) in detail.fields.iter().enumerate() {
-            if field.launch_uri.is_some()
-                || field.label.contains("网站")
-                || field.label.contains("URI")
-            {
+            if !field.custom && (field.launch_uri.is_some() || field.label == "网站") {
                 website_fields.push((i, field));
-            } else if field.label == "备注" || field.value.contains('\n') {
+            } else if !field.custom && field.label == "备注" || field.value.contains('\n') {
                 note_fields.push((i, field));
             } else {
                 primary_fields.push((i, field));
@@ -423,15 +485,32 @@ impl VaultPreview {
         }
 
         let mut cards_stack = div()
+            .w_full()
+            .flex_shrink_0()
             .relative()
             .top(px(6. * (1. - fields_p)))
             .opacity(clamp_opacity(0.84 + 0.16 * fields_p))
             .flex()
             .flex_col()
-            .gap(px(space::M));
+            .gap(px(12.));
 
+        #[cfg(windows)]
+        if detail.item_type == 5
+            && !detail.restricted
+            && !detail.password_hidden
+            && item.is_some_and(|it| !it.deleted && !it.archived && !it.restricted)
+        {
+            cards_stack = cards_stack.child(self.agent_card(cx));
+        }
+        if detail.item_type == 2
+            && !detail.restricted
+            && !detail.password_hidden
+            && let Some(label) = token_reminder(&detail.fields, chrono::Utc::now().date_naive())
+        {
+            cards_stack = cards_stack.child(status_note(label, pal.accent_text));
+        }
         if !primary_fields.is_empty() || detail.totp.is_some() {
-            let mut cred_card = card_group("凭据与信息", Some(glyph::KEY));
+            let mut cred_card = field_group();
             let total_rows = primary_fields.len();
             for (pos, (idx, field)) in primary_fields.into_iter().enumerate() {
                 let is_last = pos + 1 == total_rows && detail.totp.is_none();
@@ -448,28 +527,40 @@ impl VaultPreview {
                 );
                 cred_card = cred_card.child(
                     div()
-                        .px(px(space::L))
-                        .py(px(10.))
+                        .px(px(16.))
+                        .py(px(7.))
+                        .bg(hex(pal.auxiliary))
                         .border_t_1()
                         .border_color(hex(pal.border_subtle))
                         .flex()
                         .flex_col()
-                        .gap(px(8.))
+                        .gap(px(6.))
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(space::M))
-                                .child(div().flex_1().min_w_0().child(strength_meter(score)))
+                                .gap(px(space::S))
+                                .child(
+                                    strength_ring(score)
+                                        .flex_shrink_0()
+                                        .text_size(px(font::CAPTION))
+                                        .line_height(px(16.))
+                                        .text_color(hex(pal.text_muted)),
+                                )
                                 .when(can_check_breach, |row| {
                                     row.child(
                                         btn("detail-check-breach", BtnVariant::Subtle)
                                             .h(px(26.))
                                             .px(px(8.))
-                                            .text_size(px(font::MICRO))
-                                            .when(checking, |b| b.opacity(0.5))
-                                            .child(glyph_icon(glyph::SHIELD, 11.))
+                                            .gap(px(5.))
+                                            .text_size(px(font::CAPTION))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(hex(pal.accent_text))
+                                            .when(checking, |b| b.opacity(0.55))
+                                            .child(glyph_icon(glyph::SHIELD, 12.))
+                                            .font_family(family::CJK)
                                             .child(if checking {
                                                 "核验中…"
                                             } else {
@@ -490,24 +581,27 @@ impl VaultPreview {
                         )
                         .when(
                             !matches!(self.ui.detail_breach, super::state::BreachCheckState::Idle),
-                            |col| match &self.ui.detail_breach {
+                            |col| {
+                                match &self.ui.detail_breach {
                                 super::state::BreachCheckState::Idle => col,
-                                super::state::BreachCheckState::Checking => col.child(badge(
+                                super::state::BreachCheckState::Checking => col.child(status_note(
                                     "正在通过 SHA-1 前 5 位匿名哈希前缀核验泄露库…",
                                     pal.accent_text,
                                 )),
-                                super::state::BreachCheckState::Safe => {
-                                    col.child(badge("安全 · 未在公开数据泄露库中发现", pal.success))
-                                }
-                                super::state::BreachCheckState::Exposed(n) => col.child(badge(
+                                super::state::BreachCheckState::Safe => col.child(status_note(
+                                    "安全 · 未在公开数据泄露库中发现",
+                                    pal.success,
+                                )),
+                                super::state::BreachCheckState::Exposed(n) => col.child(status_note(
                                     format!(
                                         "警告：该密码已在公开数据泄露中出现 {n} 次，建议立即更换！"
                                     ),
                                     pal.danger,
                                 )),
                                 super::state::BreachCheckState::Error(msg) => {
-                                    col.child(badge(msg.clone(), pal.warning))
+                                    col.child(status_note(msg.clone(), pal.warning))
                                 }
+                            }
                             },
                         ),
                 );
@@ -516,7 +610,7 @@ impl VaultPreview {
         }
 
         if !website_fields.is_empty() {
-            let mut web_card = card_group("网站与地址", Some(glyph::GLOBE));
+            let mut web_card = div().flex().flex_col().flex_shrink_0();
             let total = website_fields.len();
             for (pos, (idx, field)) in website_fields.into_iter().enumerate() {
                 web_card =
@@ -526,7 +620,7 @@ impl VaultPreview {
         }
 
         if !note_fields.is_empty() {
-            let mut note_card = card_group("安全备注与长文本", Some("\u{e8a5}"));
+            let mut note_card = div().flex().flex_col().flex_shrink_0();
             let total = note_fields.len();
             for (pos, (idx, field)) in note_fields.into_iter().enumerate() {
                 note_card =
@@ -536,14 +630,13 @@ impl VaultPreview {
         }
 
         // 3. Tools / Passkeys / Attachments / Collapsible Meta (stagger +30ms).
-        let tools_section = div()
+        let tools_section = self
+            .render_detail_extras(detail, now, cx)
+            .w_full()
+            .flex_shrink_0()
             .relative()
             .top(px(7. * (1. - tools_p)))
-            .opacity(clamp_opacity(0.84 + 0.16 * tools_p))
-            .flex()
-            .flex_col()
-            .gap(px(space::M))
-            .child(self.render_detail_extras(detail, now, cx));
+            .opacity(clamp_opacity(0.84 + 0.16 * tools_p));
 
         // Floating `⋯` item actions menu.
         let (menu_p, _) =
@@ -553,21 +646,25 @@ impl VaultPreview {
 
         let inner = div()
             .relative()
-            .w_full()
-            .max_w(px(size::DETAIL_MAX))
+            .w(px(
+                (layout.detail_width - 2. * gutter).clamp(0., size::DETAIL_MAX)
+            ))
+            .flex_shrink_0()
             .mx_auto()
-            .p(px(space::XL))
             .flex()
             .flex_col()
-            .gap(px(space::L))
+            .gap(px(20.))
             .child(hero)
             .child(cards_stack)
-            .child(tools_section)
-            .when(can_mutate && !is_deleted && menu_p > 0.02, |el| {
+            .child(tools_section);
+
+        container.child(toolbar).child(scroll.child(inner)).when(
+            can_mutate && !is_deleted && menu_p > 0.02,
+            |el| {
                 el.child(
                     elevated_card()
                         .absolute()
-                        .top(px(62. + 8. * (1. - menu_p)))
+                        .top(px(50. + 8. * (1. - menu_p)))
                         .right(px(space::XL))
                         .w(px(184.))
                         .p(px(6.))
@@ -630,9 +727,8 @@ impl VaultPreview {
                                 })),
                         ),
                 )
-            });
-
-        container.child(inner)
+            },
+        )
     }
 
     fn render_field_row(
@@ -644,6 +740,7 @@ impl VaultPreview {
         cx: &Context<Self>,
     ) -> Div {
         let pal = theme::palette();
+        let target = self.detail_target();
         let shown = self.client.revealed.contains(&index);
         let copy_tag = format!("detail-field-{index}");
         let copied = self.ui.is_recently_copied(&copy_tag, now);
@@ -653,31 +750,46 @@ impl VaultPreview {
                 .sample_staggered(now, Duration::ZERO, self.animate);
         let is_password_like =
             field.sensitive || field.label.contains("密码") || field.label.contains("密钥");
+        let is_note = !field.custom && field.label == "备注";
 
         let value_view = if field.sensitive && !shown {
             div()
+                .min_w_0()
+                .w_full()
                 .font_family(family::MONO)
-                .text_size(px(font::BODY))
-                .text_color(hex(pal.text_secondary))
+                .text_size(px(14.))
+                .line_height(px(20.))
+                .text_color(hex(pal.text))
                 .child("••••••••••••")
         } else if is_password_like && !field.value.contains('\n') {
-            password_colored(&self.client.rendered_secrets, &field.value, font::BODY)
+            div()
+                .min_w_0()
+                .w_full()
+                .line_height(px(20.))
+                .child(password_colored(
+                    &self.client.rendered_secrets,
+                    &field.value,
+                    14.,
+                ))
         } else {
             div()
-                .text_size(px(font::BODY))
-                .text_color(hex(pal.text))
-                .when(field.value.contains('\n'), |el| {
-                    el.font_family(family::MONO)
-                })
+                .min_w_0()
+                .w_full()
+                .whitespace_normal()
+                .text_size(px(14.))
+                .line_height(px(if is_note { 21. } else { 20. }))
+                .text_color(hex(if field.launch_uri.is_some() {
+                    pal.link()
+                } else {
+                    pal.text
+                }))
+                .when(is_password_like, |el| el.font_family(family::MONO))
                 .child(self.client.rendered_secrets.text(&field.value, false))
         };
 
-        let copy_tag_click = copy_tag.clone();
-        let label_for_toast = field.label.clone();
-
         div()
-            .px(px(space::L))
-            .py(px(10.))
+            .px(px(16.))
+            .py(px(8.))
             .when(!is_last, |el| {
                 el.border_b_1().border_color(hex(pal.border_subtle))
             })
@@ -693,11 +805,20 @@ impl VaultPreview {
                     .flex()
                     .flex_col()
                     .gap(px(3.))
+                    .id(("field-value", index))
+                    .when(!field.value.is_empty(), |body| {
+                        body.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_detail_field(target, index, cx)
+                            }))
+                    })
                     .child(
                         div()
                             .text_size(px(font::CAPTION))
-                            .text_color(hex(pal.text_secondary))
-                            .child(field.label.clone()),
+                            .line_height(px(16.))
+                            .text_color(hex(pal.text_muted))
+                            .font_family(family::for_text(&field.label))
+                            .child(gpui::SharedString::new(field.label.as_str())),
                     )
                     .child(value_view),
             )
@@ -705,7 +826,7 @@ impl VaultPreview {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.))
+                    .gap(px(2.))
                     .flex_shrink_0()
                     .when(field.sensitive, |el| {
                         el.child(
@@ -719,8 +840,13 @@ impl VaultPreview {
                                 },
                                 None,
                             )
+                            .size(px(28.))
+                            .when(shown, |b| b.text_color(hex(pal.accent_text)))
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
+                                    if this.field_for_action(target, index).is_none() {
+                                        return;
+                                    }
                                     this.client.rendered_secrets.clear();
                                     if !this.client.revealed.remove(&index) {
                                         this.client.revealed.insert(index);
@@ -730,7 +856,7 @@ impl VaultPreview {
                             )),
                         )
                     })
-                    .when(field.launch_uri.is_some(), |el| {
+                    .when(!field.custom && field.launch_uri.is_some(), |el| {
                         el.child(
                             icon_btn(
                                 ("open-website", index),
@@ -738,14 +864,13 @@ impl VaultPreview {
                                 "在浏览器中打开",
                                 None,
                             )
+                            .size(px(28.))
+                            .text_color(hex(pal.link()))
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
-                                    if let Some(uri) = this
-                                        .client
-                                        .detail
-                                        .as_ref()
-                                        .and_then(|detail| detail.fields.get(index))
-                                        .and_then(|field| field.launch_uri.as_deref())
+                                    if let Some((_, field)) = this.field_for_action(target, index)
+                                        && !field.custom
+                                        && let Some(uri) = field.launch_uri.as_deref()
                                     {
                                         cx.open_url(uri);
                                     }
@@ -765,36 +890,54 @@ impl VaultPreview {
                                 },
                                 None,
                             )
+                            .size(px(28.))
                             .when(copied, |b| {
                                 b.relative()
                                     .top(px(-copy_pulse * 2.5))
                                     .bg(pal.tint(pal.success))
                                     .text_color(hex(pal.success))
                             })
+                            .when(!copied, |b| b.text_color(hex(pal.text_muted)))
                             .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    if let Some(value) = this
-                                        .client
-                                        .detail
-                                        .as_ref()
-                                        .and_then(|detail| detail.fields.get(index))
-                                    {
-                                        this.copy_protected_labeled(
-                                            Zeroizing::new(value.value.clone()),
-                                            &copy_tag_click,
-                                            &label_for_toast,
-                                            cx,
-                                        );
-                                    }
-                                },
+                                move |this, _, _, cx| this.copy_detail_field(target, index, cx),
                             )),
                         )
                     }),
             )
     }
 
+    fn copy_detail_field(&mut self, target: DetailTarget, index: usize, cx: &mut Context<Self>) {
+        let Some((detail, field)) = self.field_for_action(target, index) else {
+            return;
+        };
+        let value = if detail.item_type == 5
+            && !field.custom
+            && matches!(field.label.as_str(), "公钥" | "指纹")
+        {
+            let Some(value) = detail.quick_copy_value(&field.label) else {
+                self.client.notice = "无法核对 SSH 公钥和指纹，未复制。".into();
+                cx.notify();
+                return;
+            };
+            value
+        } else {
+            Zeroizing::new(field.value.clone())
+        };
+        let label = field.label.clone();
+        self.copy_protected_labeled(value, &format!("detail-field-{index}"), &label, cx);
+    }
+
     fn render_totp_row(&self, detail: &Detail, now: Instant, cx: &Context<Self>) -> Div {
         let pal = theme::palette();
+        let target = self.detail_target();
+        let copy = move |this: &mut Self,
+                         _: &gpui::ClickEvent,
+                         _: &mut gpui::Window,
+                         cx: &mut Context<Self>| {
+            if this.detail_for_action(target).is_some() {
+                this.quick_copy_totp(cx);
+            }
+        };
         let Some(totp_view) = self.totp_display_state(detail) else {
             return div();
         };
@@ -804,35 +947,64 @@ impl VaultPreview {
                 .copy_pulse
                 .sample_staggered(now, Duration::ZERO, self.animate);
 
+        let urgent = totp_view.urgent;
+        let text = if urgent { pal.danger } else { pal.text };
+        // Keep the timer slot mounted while the code resolves so the digits
+        // never shift sideways when the countdown ring appears.
+        let ring_slot = if totp_view.remaining_secs.is_some() {
+            div()
+                .size(px(24.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(totp_ring(totp_view.fraction, urgent, 22.))
+        } else {
+            div()
+                .size(px(24.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(hex(pal.text_muted))
+                .child(glyph_icon(glyph::CLOCK, 14.))
+        };
         div()
-            .px(px(space::L))
-            .py(px(12.))
+            .px(px(16.))
+            .py(px(8.))
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(space::M))
+            .gap(px(10.))
             .hover(move |s| s.bg(hex(pal.hover)))
             .child(
                 div()
+                    .id("totp-value")
+                    .min_w_0()
+                    .flex_1()
                     .flex()
                     .flex_col()
                     .gap(px(3.))
+                    .when(totp_view.can_copy, |value| {
+                        value.cursor_pointer().on_click(cx.listener(copy))
+                    })
                     .child(
                         div()
                             .text_size(px(font::CAPTION))
-                            .text_color(hex(pal.text_secondary))
-                            .child("一次性验证码（TOTP）"),
+                            .line_height(px(16.))
+                            .text_color(hex(if urgent { pal.danger } else { pal.text_muted }))
+                            .font_family(family::CJK)
+                            .child(match totp_view.remaining_secs {
+                                Some(secs) => format!("动态验证码 · {secs} 秒"),
+                                None => "动态验证码".into(),
+                            }),
                     )
                     .child(match &totp_view.code {
                         Some(code) => div()
                             .font_family(family::MONO)
                             .text_size(px(font::TOTP))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(hex(if totp_view.urgent {
-                                pal.danger
-                            } else {
-                                pal.accent_text
-                            }))
+                            .line_height(px(24.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(hex(text))
                             .child(
                                 self.client
                                     .rendered_secrets
@@ -840,65 +1012,40 @@ impl VaultPreview {
                             ),
                         None => div()
                             .text_size(px(font::CAPTION))
+                            .line_height(px(24.))
                             .text_color(hex(pal.text_muted))
                             .child(totp_view.status_message.clone()),
                     }),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .flex_shrink_0()
-                    .when_some(totp_view.remaining_secs, |el, secs| {
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(totp_ring(totp_view.fraction, totp_view.urgent, 28.))
-                                .child(
-                                    div()
-                                        .w(px(24.))
-                                        .font_family(family::MONO)
-                                        .text_size(px(font::CAPTION))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(hex(if totp_view.urgent {
-                                            pal.danger
-                                        } else {
-                                            pal.text_secondary
-                                        }))
-                                        .child(format!("{secs}s")),
-                                ),
-                        )
+            .child(ring_slot)
+            .when(totp_view.can_copy, |el| {
+                el.child(
+                    icon_btn(
+                        "copy-totp",
+                        if copied { glyph::CHECK } else { glyph::COPY },
+                        "复制验证码",
+                        Some("Ctrl+Shift+T"),
+                    )
+                    .size(px(28.))
+                    .when(!copied, |b| b.text_color(hex(pal.text_muted)))
+                    .when(copied, |b| {
+                        b.relative()
+                            .top(px(-copy_pulse * 2.5))
+                            .bg(pal.tint(pal.success))
+                            .text_color(hex(pal.success))
                     })
-                    .when(totp_view.can_copy, |el| {
-                        el.child(
-                            icon_btn(
-                                "copy-totp",
-                                if copied { glyph::CHECK } else { glyph::COPY },
-                                "复制验证码",
-                                Some("Ctrl+Shift+T"),
-                            )
-                            .when(copied, |b| {
-                                b.relative()
-                                    .top(px(-copy_pulse * 2.5))
-                                    .bg(pal.tint(pal.success))
-                                    .text_color(hex(pal.success))
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| this.quick_copy_totp(cx))),
-                        )
-                    }),
-            )
+                    .on_click(cx.listener(copy)),
+                )
+            })
     }
 
     fn render_detail_extras(&self, detail: &Detail, now: Instant, cx: &Context<Self>) -> Div {
         let pal = theme::palette();
         let busy = !self.client.ready();
-        let mut stack = div().flex().flex_col().gap(px(space::M));
+        let mut stack = div().flex().flex_col().gap(px(8.));
 
         if !detail.passkeys.is_empty() {
-            let mut card = card_group("通行密钥（Passkeys）", Some(glyph::PASSKEY));
+            let mut card = card_group("通行密钥", Some(glyph::PASSKEY));
             for (i, key) in detail.passkeys.iter().enumerate() {
                 card = card.child(
                     div()
@@ -914,17 +1061,21 @@ impl VaultPreview {
                         .child(
                             div()
                                 .flex()
+                                .min_w_0()
+                                .flex_1()
                                 .flex_col()
                                 .gap(px(2.))
                                 .child(
                                     div()
+                                        .truncate()
                                         .text_size(px(font::BODY))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(hex(pal.text))
-                                        .child(key.relying_party.clone()),
+                                        .child(gpui::SharedString::new(key.relying_party.as_str())),
                                 )
                                 .child(
                                     div()
+                                        .truncate()
                                         .text_size(px(font::CAPTION))
                                         .text_color(hex(pal.text_secondary))
                                         .child(format!(
@@ -934,14 +1085,14 @@ impl VaultPreview {
                                         )),
                                 ),
                         )
-                        .child(badge("已保存", pal.success)),
+                        .child(status_note("已保存", pal.success).flex_shrink_0()),
                 );
             }
             stack = stack.child(card);
         }
 
         if !detail.attachment_files.is_empty()
-            || detail.can_upload_attachments
+            || (detail.can_upload_attachments && detail.attachment_lease().is_some())
             || detail.attachment_failures > 0
         {
             let mut card = card_group("加密附件", Some(glyph::ATTACH));
@@ -1101,6 +1252,7 @@ impl VaultPreview {
         }
 
         // Collapsible Metadata & Password History footer.
+        let target = self.detail_target();
         let history_count = detail.password_history.len();
         let meta_summary = if history_count > 0 {
             format!(
@@ -1115,7 +1267,7 @@ impl VaultPreview {
         let meta_p =
             self.ui
                 .collapsible_progress(&meta_key, self.ui.meta_expanded, now, self.animate);
-        let mut meta_box = surface_card().overflow_hidden().child(
+        let mut meta_box = div().overflow_hidden().child(
             div()
                 .id("toggle-detail-meta")
                 .cursor_pointer()
@@ -1160,8 +1312,9 @@ impl VaultPreview {
                     .relative()
                     .top(px(-6. * (1. - meta_p)))
                     .opacity(clamp_opacity(meta_p))
-                    .px(px(space::L))
+                    .px(px(16.))
                     .py(px(10.))
+                    .bg(hex(pal.auxiliary))
                     .border_t_1()
                     .border_color(hex(pal.border_subtle))
                     .flex()
@@ -1231,9 +1384,10 @@ impl VaultPreview {
                                                 .child(if copied { "已复制" } else { "复制" })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if let Some(row) = this
-                                                        .client
-                                                        .detail
-                                                        .as_ref()
+                                                        .detail_for_action(target)
+                                                        .filter(|d| {
+                                                            !d.restricted && !d.password_hidden
+                                                        })
                                                         .and_then(|d| d.password_history.get(i))
                                                     {
                                                         this.copy_protected_labeled(
@@ -1258,25 +1412,30 @@ impl VaultPreview {
     /// Inline Detail Editor pane with sticky top Save/Cancel header bar and smooth spring slide-in!
     pub fn render_inline_editor_pane(
         &self,
-        _narrow: bool,
+        layout: crate::motion::VaultLayout,
         now: Instant,
         cx: &mut Context<Self>,
     ) -> Div {
         let pal = theme::palette();
+        let gutter = detail_gutter(layout.detail_width);
         let (p, _) = self
             .ui
             .editor_spring
             .sample_staggered(now, Duration::ZERO, self.animate);
         let editor = self.client.editor.as_ref().expect("editor open");
         let is_new = editor.draft.id.is_none();
-        let header_title = if is_new {
+        let previewing = editor.previewing_paste();
+        let header_title = if previewing {
+            "智能粘贴".to_owned()
+        } else if is_new {
             "新增保险库条目".to_owned()
         } else {
             format!("编辑 · {}", editor.draft.name)
         };
         let must_resync = editor.must_resync;
 
-        surface_card()
+        div()
+            .bg(hex(pal.layer))
             .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
                 if !this.client.ready() {
                     cx.stop_propagation();
@@ -1299,11 +1458,11 @@ impl VaultPreview {
             // Sticky top bar — Save & Cancel are always immediately reachable!
             .child(
                 div()
-                    .px(px(space::L))
-                    .py(px(10.))
+                    .px(px(gutter.max(16.)))
+                    .h(px(size::PANE_HEADER))
                     .border_b_1()
                     .border_color(hex(pal.border_subtle))
-                    .bg(hex(pal.card))
+                    .bg(hex(pal.layer))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1315,8 +1474,17 @@ impl VaultPreview {
                             .px(px(10.))
                             .text_size(px(font::CAPTION))
                             .child(glyph_icon(glyph::CLOSE, 11.))
-                            .child("取消")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .child(if previewing { "取消粘贴" } else { "取消" })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this
+                                    .client
+                                    .editor
+                                    .as_ref()
+                                    .is_some_and(|e| e.previewing_paste())
+                                {
+                                    this.cancel_paste_preview(window, cx);
+                                    return;
+                                }
                                 if !this.client.ready() {
                                     return;
                                 }
@@ -1354,36 +1522,46 @@ impl VaultPreview {
                             .text_color(hex(pal.text))
                             .child(header_title),
                     )
-                    .child(
-                        btn(
-                            "save-editor",
-                            if must_resync {
-                                BtnVariant::Secondary
+                    .when(previewing, |top| {
+                        top.child(div().w(px(84.)).flex_shrink_0())
+                    })
+                    .when(!previewing, |top| {
+                        top.child(
+                            btn(
+                                "save-editor",
+                                if must_resync {
+                                    BtnVariant::Secondary
+                                } else {
+                                    BtnVariant::Primary
+                                },
+                            )
+                            .h(px(30.))
+                            .px(px(14.))
+                            .text_size(px(font::CAPTION))
+                            .when(must_resync, |el| el.opacity(0.55))
+                            .child(glyph_icon(glyph::CHECK, 12.))
+                            .child(if must_resync {
+                                "请先同步核对"
                             } else {
-                                BtnVariant::Primary
-                            },
+                                "保存"
+                            })
+                            .tooltip(|_, cx| make_tooltip("保存修改", Some("Ctrl+S"), cx))
+                            .on_click(cx.listener(|this, _, _, cx| this.save_editor(cx))),
                         )
-                        .h(px(30.))
-                        .px(px(14.))
-                        .text_size(px(font::CAPTION))
-                        .when(must_resync, |el| el.opacity(0.55))
-                        .child(glyph_icon(glyph::CHECK, 12.))
-                        .child(if must_resync {
-                            "请先同步核对"
-                        } else {
-                            "保存"
-                        })
-                        .tooltip(|_, cx| make_tooltip("保存修改", Some("Ctrl+S"), cx))
-                        .on_click(cx.listener(|this, _, _, cx| this.save_editor(cx))),
-                    ),
+                    }),
             )
             .child(
                 div()
-                    .id("edit-scroll")
+                    .id(if previewing {
+                        "paste-scroll"
+                    } else {
+                        "edit-scroll"
+                    })
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(space::XL))
+                    .px(px(gutter))
+                    .py(px(28.))
                     .child(
                         div()
                             .w_full()
@@ -1392,7 +1570,83 @@ impl VaultPreview {
                             .child(self.render_editor(now, cx)),
                     ),
             )
+            .when(previewing, |pane| pane.child(self.paste_footer(gutter, cx)))
     }
+}
+
+fn detail_gutter(width: f32) -> f32 {
+    if width < 440. {
+        20.
+    } else if width < 600. {
+        28.
+    } else {
+        40.
+    }
+}
+
+fn field_group() -> Div {
+    surface_card()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .flex_shrink_0()
+}
+
+fn detail_tag(label: impl Into<gpui::SharedString>) -> Div {
+    let pal = theme::palette();
+    div()
+        .min_w_0()
+        .max_w_full()
+        .flex_shrink_0()
+        .truncate()
+        .line_height(px(20.))
+        .text_color(hex(pal.text_secondary))
+        .text_size(px(font::CAPTION))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .child(label.into())
+}
+
+/// Folder path inside the detail hero. The row never grows past the hero column;
+/// the label shrinks with an ellipsis while the folder glyph stays visible.
+fn detail_folder_path(label: impl Into<gpui::SharedString>) -> Div {
+    div()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .child(glyph_icon(glyph::FOLDER, 11.))
+        .child(div().min_w_0().truncate().child(label.into()))
+}
+
+/// Quiet inline state marker used instead of bordered pills in the hero and field footer.
+fn status_note(label: impl Into<gpui::SharedString>, color: u32) -> Div {
+    div()
+        .min_w_0()
+        .flex()
+        .items_start()
+        .gap(px(5.))
+        .text_size(px(font::CAPTION))
+        .line_height(px(16.))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(hex(color))
+        .child(
+            div()
+                .size(px(5.))
+                .flex_shrink_0()
+                .relative()
+                .top(px(5.5))
+                .rounded_full()
+                .bg(hex(color)),
+        )
+        .child(div().min_w_0().whitespace_normal().child(label.into()))
+}
+
+fn token_reminder(fields: &[Field], today: chrono::NaiveDate) -> Option<String> {
+    let public_fields = fields
+        .iter()
+        .filter(|f| f.custom && !f.sensitive)
+        .map(|f| (f.label.as_str(), f.value.as_str()));
+    token_expiry::reminder_days(public_fields, today).map(token_expiry_label)
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -1402,5 +1656,134 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", bytes as f64 / 1024.)
     } else {
         format!("{:.1} MB", bytes as f64 / (1024. * 1024.))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    fn detail_copy_checks_the_current_selection_and_preserves_explicit_custom_fields(
+        gpui: &mut gpui::TestAppContext,
+    ) {
+        use crate::workflow_tests::{detail, field, ready, window};
+        let (view, cx) = window(gpui);
+        view.update(cx, |view, cx| {
+            ready(view);
+            view.selected = Some(0);
+            view.selected_item_id = Some("alpha".into());
+            let mut d = detail();
+            d.revision_date = "synthetic-revision".into();
+            d.fields = vec![
+                field("密码", "native", true, false),
+                field("密码", "chosen custom value", true, true),
+            ];
+            view.client.detail = Some(d);
+            let target = view.detail_target();
+            let copy = |view: &mut VaultPreview, cx: &mut Context<VaultPreview>| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string("unchanged".into()));
+                view.copy_detail_field(target, 1, cx);
+                cx.read_from_clipboard().unwrap().text().unwrap()
+            };
+            assert_eq!(copy(view, cx), "chosen custom value");
+            view.client.overview.as_mut().unwrap().items[0].revision_date = "newer".into();
+            assert_eq!(copy(view, cx), "unchanged");
+            view.client.overview.as_mut().unwrap().items[0].revision_date =
+                "synthetic-revision".into();
+            view.selected_item_id = Some("beta".into());
+            assert_eq!(copy(view, cx), "unchanged");
+            view.selected_item_id = Some("alpha".into());
+            view.lock_queued = true;
+            assert_eq!(copy(view, cx), "unchanged");
+            view.lock_queued = false;
+            view.client.detail.as_mut().unwrap().password_hidden = true;
+            assert_eq!(copy(view, cx), "unchanged");
+            view.client.detail.as_mut().unwrap().password_hidden = false;
+            view.client.generation += 1;
+            assert_eq!(copy(view, cx), "unchanged");
+            let reopened = view.detail_target();
+            view.client.overview_generation += 1;
+            view.copy_detail_field(reopened, 1, cx);
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some("unchanged")
+            );
+            view.copy_detail_field(view.detail_target(), 1, cx);
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some("chosen custom value")
+            );
+        });
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    fn detail_copy_uses_the_same_verified_ssh_public_text_as_quick_copy(
+        gpui: &mut gpui::TestAppContext,
+    ) {
+        use crate::workflow_tests::{detail, field, ready, window};
+        const PUBLIC: &str =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g";
+        let (view, cx) = window(gpui);
+        view.update(cx, |view, cx| {
+            ready(view);
+            view.selected = Some(0);
+            view.selected_item_id = Some("alpha".into());
+            view.client.overview.as_mut().unwrap().items[0].item_type = 5;
+            let mut d = detail();
+            d.item_type = 5;
+            d.revision_date = "synthetic-revision".into();
+            d.fields = vec![
+                field("公钥", &format!("{PUBLIC} external-comment"), false, false),
+                field("公钥", "custom", true, true),
+            ];
+            view.client.detail = Some(d);
+            let target = view.detail_target();
+            view.copy_detail_field(target, 0, cx);
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some(PUBLIC)
+            );
+            view.copy_detail_field(target, 1, cx);
+            view.client
+                .detail
+                .as_mut()
+                .unwrap()
+                .fields
+                .push(field("指纹", "mismatch", false, false));
+            for index in [0, 2] {
+                view.copy_detail_field(target, index, cx);
+                assert_eq!(
+                    cx.read_from_clipboard().unwrap().text().as_deref(),
+                    Some("custom")
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn expiry_shows_the_earliest_public_date_in_any_order() {
+        let today = chrono::NaiveDate::from_ymd_opt(2028, 2, 29).unwrap();
+        let field = |days, sensitive| Field {
+            custom: true,
+            label: token_expiry::FIELD.into(),
+            value: (today + chrono::Duration::days(days)).to_string(),
+            sensitive,
+            launch_uri: None,
+        };
+        let mut fields = [field(-12, true), field(2, false), field(-3, false)];
+        for _ in 0..2 {
+            assert_eq!(
+                token_reminder(&fields, today).as_deref(),
+                Some("已过期 3 天，请轮换密钥")
+            );
+            fields.reverse();
+        }
+        for n in [-10, 0, 1, 30, 31] {
+            assert_eq!(token_reminder(&[field(n, false)], today).is_some(), n <= 30);
+            assert!(token_reminder(&[field(n, true)], today).is_none());
+        }
     }
 }

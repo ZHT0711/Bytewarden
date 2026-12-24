@@ -9,8 +9,8 @@ use zeroize::Zeroizing;
 pub(crate) struct TotpCode {
     pub(super) code: String,
     period: u32,
-    valid_from: i64,
-    valid_until: i64,
+    pub(super) valid_from: i64,
+    pub(super) valid_until: i64,
 }
 
 #[derive(Serialize)]

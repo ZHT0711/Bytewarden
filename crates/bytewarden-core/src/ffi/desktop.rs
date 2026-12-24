@@ -19,10 +19,13 @@ pub use super::desktop_transfer::{
     ExportFormat, ExportReport, SendDetail, SendDraft, SendSummary, Sends,
 };
 use super::{accounts, *};
+pub use crate::crypto::HistorySecret;
+pub use crate::vault::{developer_limits, token_expiry};
 pub use crate::vault::{
-    VaultFolder as Folder, VaultHealthFinding as HealthFinding, VaultHealthIssue as HealthIssue,
-    VaultHealthReport as HealthReport, VaultItem as Item, VaultMutationResult as Mutation,
-    VaultOverview as Overview,
+    is_variable_name, BrowserSite, DeveloperChoice, DeveloperFields, DeveloperKind, LoginField,
+    LoginValue, VaultFolder as Folder, VaultHealthFinding as HealthFinding,
+    VaultHealthIssue as HealthIssue, VaultHealthReport as HealthReport, VaultItem as Item,
+    VaultMutationResult as Mutation, VaultOverview as Overview,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -293,7 +296,7 @@ pub struct Login<'a> {
 
 /// A generation token reserved on the GUI thread before scheduling a worker.
 /// Cancellation is idempotent and cannot cancel a newer request.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Request(u64);
 
 impl Request {
@@ -528,6 +531,94 @@ impl Request {
         let id = argument(id)?;
         let password = argument(password)?;
         read(unsafe { bw_vault_editor(ptr(&id), ptr(&password), self.0) })
+    }
+
+    /// Return only the requested field of a single login in the expected active
+    /// account. A stale command must never be replayed against a different vault.
+    pub fn quick_login(
+        self,
+        account: &str,
+        id: &str,
+        password: &str,
+        field: LoginField,
+    ) -> Result<Option<LoginValue>, Error> {
+        self.quick_read(account, async |active| {
+            active
+                .vault
+                .quick_login(&active.client, id, password, field)
+                .await
+        })
+    }
+
+    /// Authorize one revision for a transient picker. The SSH private key and
+    /// note body are discarded before crossing the core boundary.
+    pub fn quick_developer(
+        self,
+        account: &str,
+        id: &str,
+        password: &str,
+        revision: &str,
+    ) -> Result<DeveloperFields, Error> {
+        self.quick_read(account, async |active| {
+            active
+                .vault
+                .quick_developer(&active.client, id, password, revision)
+                .await
+        })
+    }
+
+    fn quick_read<T>(
+        self,
+        account: &str,
+        read: impl std::ops::AsyncFnOnce(&AuthSession) -> Result<T, VaultError>,
+    ) -> Result<T, Error> {
+        let account = uuid::Uuid::parse_str(account).map_err(|_| Error::validation())?;
+        let runtime = runtime().ok_or_else(Error::internal)?;
+        let guard = auth_client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = guard
+            .active
+            .as_ref()
+            .filter(|_| session() == Session::Unlocked)
+            .ok_or_else(|| Error::from_code(vault_access_code()))?;
+        if active.account_id != account || !self.is_current() {
+            return Err(Error::from_code("cancelled"));
+        }
+        match runtime.block_on(auth_request::run(self.0, read(active))) {
+            Ok(Ok(value)) if self.is_current() => Ok(value),
+            Ok(Ok(_)) | Err(RequestError::Cancelled) => Err(Error::from_code("cancelled")),
+            Err(RequestError::TimedOut) => Err(Error::from_code("timedOut")),
+            Ok(Err(error)) => Err(Error::from_code(&error.to_string())),
+        }
+    }
+
+    pub fn browser_site(self, id: &str, page: &str) -> Result<BrowserSite, Error> {
+        let runtime = runtime().ok_or_else(Error::internal)?;
+        let guard = auth_client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let session = guard
+            .active
+            .as_ref()
+            .filter(|_| session() == Session::Unlocked)
+            .ok_or_else(|| Error::from_code(vault_access_code()))?;
+        match runtime.block_on(auth_request::run(
+            self.0,
+            session.vault.browser_site(&session.client, id, page),
+        )) {
+            Ok(Ok(site)) if self.is_current() => Ok(site),
+            Ok(Ok(_)) | Err(RequestError::Cancelled) => Err(Error::from_code("cancelled")),
+            Err(RequestError::TimedOut) => Err(Error::from_code("timedOut")),
+            Ok(Err(error)) => Err(Error::from_code(&error.to_string())),
+        }
+    }
+
+    /// Website hosts of an item's URIs, in no particular order. Carries no
+    /// field value and needs no master password.
+    pub fn item_hosts(self, id: &str) -> Result<Vec<String>, Error> {
+        let id = argument(id)?;
+        read(unsafe { bw_vault_item_hosts(ptr(&id), self.0) })
     }
 
     pub fn save_item(self, draft: &Draft, password: &str) -> Result<Mutation, Error> {
@@ -775,6 +866,8 @@ pub struct Field {
     pub value: String,
     pub sensitive: bool,
     pub launch_uri: Option<String>,
+    #[serde(default)]
+    pub custom: bool,
 }
 
 #[derive(Deserialize)]
@@ -821,6 +914,53 @@ impl Drop for PasswordHistory {
 }
 
 impl Detail {
+    /// Look up a single built-in value. Custom and linked fields have user-chosen
+    /// labels, so a matching label alone cannot identify a built-in field.
+    pub fn native_field(&self, label: &str) -> Option<&Field> {
+        let mut fields = self.fields.iter().filter(|f| !f.custom && f.label == label);
+        let field = fields.next()?;
+        (fields.next().is_none() && !field.value.is_empty()).then_some(field)
+    }
+
+    pub fn login_password(&self) -> Option<&str> {
+        if self.item_type != 1 || self.restricted || self.password_hidden {
+            return None;
+        }
+        self.native_field("密码")
+            .filter(|f| f.sensitive)
+            .map(|f| f.value.as_str())
+    }
+
+    /// Only the explicitly supported built-in fields are eligible for a row
+    /// shortcut. Copying an individual custom field is a separate detail action.
+    pub fn quick_copy_value(&self, label: &str) -> Option<Zeroizing<String>> {
+        if self.restricted {
+            return None;
+        }
+        let field = self.native_field(label)?;
+        match (self.item_type, label) {
+            (1 | 4, "用户名") | (2, "备注") | (4, "邮箱") if !field.sensitive => {}
+            (1, "密码") | (3, "卡号" | "安全码") if field.sensitive && !self.password_hidden =>
+                {}
+            (5, "公钥" | "指纹") if !self.password_hidden => {
+                let public = self.native_field("公钥").filter(|f| !f.sensitive)?;
+                let fingerprint = self.native_field("指纹");
+                if fingerprint.is_some_and(|f| f.sensitive) {
+                    return None;
+                }
+                let canonical = crate::vault::verified_ssh_public_key(
+                    &public.value,
+                    fingerprint.map_or("", |f| f.value.as_str()),
+                )?;
+                if label == "公钥" {
+                    return Some(canonical);
+                }
+            }
+            _ => return None,
+        }
+        Some(Zeroizing::new(field.value.clone()))
+    }
+
     pub fn attachment_lease(&self) -> Option<AttachmentLease> {
         self.attachment_request_id
             .map(|n| AttachmentLease(Request(n)))

@@ -1,5 +1,5 @@
-//! Application-wide Fluent 2 semantic palette and Windows 11 window chrome.
-//! GPUI renders this single-window application on its UI thread, including child
+//! Ink / Paper semantic palette and Windows 11 window chrome.
+//! GPUI renders the workspace and quick access on its UI thread, including child
 //! inputs and tooltips. Thread-local values keep shared controls independent of
 //! the vault entity, without locks, timers, or per-row allocations.
 
@@ -25,10 +25,10 @@ struct Accents {
 
 impl Accents {
     const FALLBACK: Self = Self {
-        light_text: 0x0067c0,
+        light_text: 0x303030,
         dark_text: ACCENT,
-        light_fill: 0x0067c0,
-        dark_fill: ACCENT,
+        light_fill: 0x303030,
+        dark_fill: 0xdcdcdc,
     };
 
     fn text(self, dark: bool) -> u32 {
@@ -48,12 +48,67 @@ impl Accents {
     }
 }
 
-/// Semantic Fluent 2 palette roles for both light and dark themes.
+/// The title bar, sidebar and footer share a neutral background.
+/// The same colors cover the account header, folder tree and compact drawer.
+#[derive(Clone, Copy, Debug)]
+pub struct RailPalette {
+    pub surface: u32,
+    pub text: u32,
+    pub text_secondary: u32,
+    pub text_muted: u32,
+    pub hover: u32,
+    pub selected: u32,
+    pub line: u32,
+    pub active_icon: u32,
+    pub status_offline: u32,
+    pub risk_bg: u32,
+    pub risk_text: u32,
+}
+
+pub fn rail() -> RailPalette {
+    if is_dark() {
+        RailPalette {
+            surface: 0x1b1b1b,
+            text: 0xf4f4f4,
+            text_secondary: 0xd4d4d4,
+            text_muted: 0xababab,
+            hover: 0x262626,
+            selected: 0x3a3a3a,
+            line: 0x343434,
+            active_icon: 0xf6f6f6,
+            status_offline: 0xe6bd91,
+            risk_bg: 0x472938,
+            risk_text: 0xebb1b5,
+        }
+    } else {
+        RailPalette {
+            surface: 0xf2f2f2,
+            text: 0x171717,
+            text_secondary: 0x383838,
+            text_muted: 0x5b5b5b,
+            hover: 0xeaeaea,
+            selected: 0xdddddd,
+            line: 0xdedede,
+            active_icon: 0x151515,
+            status_offline: 0x875322,
+            risk_bg: 0xf8e7e7,
+            risk_text: 0x95292e,
+        }
+    }
+}
+
+/// Opaque layers make the one-pixel dividers stable during animated resizes.
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub dark: bool,
     pub shell: u32,
     pub layer: u32,
+    pub list: u32,
+    pub row_hover: u32,
+    pub auxiliary: u32,
+    pub indicator: u32,
+    pub primary: u32,
+    pub primary_hover: u32,
     pub card: u32,
     pub card_elevated: u32,
     pub input: u32,
@@ -76,15 +131,25 @@ pub struct Palette {
 }
 
 impl Palette {
+    pub fn link(self) -> u32 {
+        if self.dark { 0x97bdeb } else { 0x275f9a }
+    }
+
     fn for_mode(dark: bool, accents: Accents) -> Self {
         let (shell, layer, card, selected) = if dark {
-            (SHELL, 0x252527, 0x2c2c2f, 0x3c3c42)
+            (SHELL, BG, PANEL, SELECTED)
         } else {
-            (0xf0f2f5, 0xf6f7f9, 0xffffff, 0xe3e7ed)
+            (0xffffff, 0xffffff, 0xffffff, 0xe7e7e7)
         };
         let backgrounds = [shell, layer, card, selected];
-        let accent_fill = soften_accent(accents.fill(dark), dark, true, &backgrounds);
-        let accent_text = soften_accent(accents.text(dark), dark, false, &backgrounds);
+        let (accent_fill, accent_text) = if accents == Accents::FALLBACK {
+            (accents.fill(dark), accents.text(dark))
+        } else {
+            (
+                soften_accent(accents.fill(dark), dark, true, &backgrounds),
+                soften_accent(accents.text(dark), dark, false, &backgrounds),
+            )
+        };
         let on_accent = if relative_luminance(accent_fill) > 0.32 {
             0x0c0c0c
         } else {
@@ -96,24 +161,30 @@ impl Palette {
                 shell,
                 layer,
                 card,
-                card_elevated: 0x323236,
-                input: 0x222225,
-                hover: 0x36363a,
                 selected,
-                border: 0x3e3e44,
-                border_subtle: 0x323237,
-                text: TEXT,
-                text_secondary: MUTED,
-                text_muted: 0xa8a8a8,
                 accent_text,
                 accent_fill,
                 on_accent,
-                success: 0x6ccb5f,
-                warning: 0xfce100,
-                danger: 0xff99a4,
-                info: 0x60cdff,
-                syntax_digit: 0x60cdff,
-                syntax_symbol: 0xffb366,
+                list: 0x202020,
+                row_hover: 0x2a2a2a,
+                auxiliary: 0x2b2b2b,
+                indicator: 0xdcdcdc,
+                primary: 0x395f8e,
+                primary_hover: 0x456c9c,
+                card_elevated: 0x2b2b2b,
+                input: 0x161616,
+                hover: 0x323232,
+                border: 0x393939,
+                border_subtle: 0x353535,
+                text: 0xf1f1f1,
+                text_secondary: 0xc8c8c8,
+                text_muted: 0xacacac,
+                success: 0xd6d6d6,
+                warning: 0xe7bd87,
+                danger: 0xe99999,
+                info: 0xdcdcdc,
+                syntax_digit: 0xdcdcdc,
+                syntax_symbol: 0xe7bd87,
             }
         } else {
             Self {
@@ -121,24 +192,30 @@ impl Palette {
                 shell,
                 layer,
                 card,
-                card_elevated: 0xffffff,
-                input: 0xfbfcfd,
-                hover: 0xeceff3,
                 selected,
-                border: 0xdcdde2,
-                border_subtle: 0xe8eaef,
-                text: 0x1a1a1a,
-                text_secondary: 0x575b63,
-                text_muted: 0x626770,
                 accent_text,
                 accent_fill,
                 on_accent,
-                success: 0x0c6b0c,
-                warning: 0x8a5000,
-                danger: 0xbc2618,
-                info: 0x005fb8,
-                syntax_digit: 0x005fb8,
-                syntax_symbol: 0xb24000,
+                list: 0xffffff,
+                row_hover: 0xf4f4f4,
+                auxiliary: 0xf6f6f6,
+                indicator: 0x305f96,
+                primary: 0x305f96,
+                primary_hover: 0x244f81,
+                card_elevated: 0xffffff,
+                input: 0xf3f3f3,
+                hover: 0xf3f3f3,
+                border: 0xe2e2e2,
+                border_subtle: 0xebebeb,
+                text: 0x1a1a1a,
+                text_secondary: 0x444444,
+                text_muted: 0x606060,
+                success: 0x414141,
+                warning: 0x855121,
+                danger: 0xa43935,
+                info: 0x303030,
+                syntax_digit: 0x303030,
+                syntax_symbol: 0x855121,
             }
         }
     }
@@ -183,7 +260,7 @@ impl Palette {
 
     /// Dimmed modal / drawer backdrop scrim scaled by animation alpha [0, 1].
     pub fn scrim(self, alpha: f32) -> Hsla {
-        let strength = if self.dark { 0.50 } else { 0.22 };
+        let strength = if self.dark { 0.58 } else { 0.32 };
         gpui::hsla(0., 0., 0., (alpha.clamp(0., 1.) * strength).clamp(0., 0.7))
     }
 }
@@ -192,14 +269,8 @@ impl Palette {
 /// and guaranteeing WCAG AA (>= 4.5:1) contrast on all theme surfaces.
 fn soften_accent(raw: u32, dark: bool, is_fill: bool, backgrounds: &[u32]) -> u32 {
     let (h, s, l) = rgb_to_hsl(raw);
-    let max_sat = if dark {
-        if is_fill { 0.50 } else { 0.56 }
-    } else if is_fill {
-        0.54
-    } else {
-        0.58
-    };
-    let s = s.min(max_sat);
+    // Keep the system hue for focus, links and toggles without neon highlights.
+    let s = s.min(if is_fill { 0.46 } else { 0.50 });
     let mut l = if dark {
         if is_fill {
             l.clamp(0.60, 0.74)
@@ -378,20 +449,42 @@ impl Theme {
 thread_local! {
     static DARK: Cell<bool> = const { Cell::new(true) };
     static ACCENTS: Cell<Accents> = const { Cell::new(Accents::FALLBACK) };
+    static PALETTE: Cell<Option<Palette>> = const { Cell::new(None) };
 }
 
-pub fn apply(theme: Theme, window: &Window) {
-    let dark = theme.dark(window.appearance());
-    DARK.set(dark);
-    #[cfg(windows)]
-    {
-        ACCENTS.set(windows::accents(window.appearance()));
-        update_window_chrome(window, dark);
+// GPUI asks for colors many times while building one frame. Recompute the
+// contrast-adjusted system colors only when the effective appearance changes.
+fn set_colors(dark: bool, accents: Accents) {
+    if DARK.get() != dark || ACCENTS.get() != accents {
+        DARK.set(dark);
+        ACCENTS.set(accents);
+        PALETTE.set(None);
     }
 }
 
+pub fn apply(theme: Theme, window: &Window) {
+    let appearance = window.appearance();
+    let dark = theme.dark(appearance);
+    #[cfg(windows)]
+    let accents = if theme == Theme::System {
+        windows::accents(appearance)
+    } else {
+        Accents::FALLBACK
+    };
+    #[cfg(not(windows))]
+    let accents = Accents::FALLBACK;
+    set_colors(dark, accents);
+    #[cfg(windows)]
+    update_window_chrome(window, dark);
+}
+
 pub fn palette() -> Palette {
-    Palette::for_mode(DARK.get(), ACCENTS.get())
+    if let Some(colors) = PALETTE.get() {
+        return colors;
+    }
+    let colors = Palette::for_mode(DARK.get(), ACCENTS.get());
+    PALETTE.set(Some(colors));
+    colors
 }
 
 pub fn is_dark() -> bool {
@@ -438,6 +531,10 @@ fn update_window_chrome(window: &Window, dark: bool) {
 }
 
 fn resolve(value: u32, dark: bool, accents: Accents) -> u32 {
+    // The input selection fill uses the same grayscale as the list.
+    if value == 0x495e70 {
+        return if dark { 0x505050 } else { 0xd7d7d7 };
+    }
     if value == ACCENT {
         return accents.text(dark);
     }
@@ -445,16 +542,13 @@ fn resolve(value: u32, dark: bool, accents: Accents) -> u32 {
         return value;
     }
     match value {
-        SHELL => 0xf3f3f3,
-        BG => 0xf8f8f8,
+        SHELL => 0xffffff,
         PANEL => 0xffffff,
-        SELECTED => 0xe6e6e6,
-        BORDER => 0xe0e0e0,
+        SELECTED => 0xe7e7e7,
+        BORDER => 0xe2e2e2,
         TEXT => 0x1a1a1a,
-        MUTED => 0x595959,
-        DISABLED => 0x757575,
-        // Selection fill in the native input painter.
-        0x495e70 => 0xcce4f7,
+        MUTED => 0x444444,
+        DISABLED => 0x636363,
         _ => value,
     }
 }
@@ -589,6 +683,7 @@ mod tests {
                     pal.text_secondary,
                     pal.text_muted,
                     pal.accent_text,
+                    pal.link(),
                     pal.success,
                     pal.warning,
                     pal.danger,
@@ -605,6 +700,93 @@ mod tests {
             }
             assert!(contrast(pal.accent_fill, pal.on_accent) >= 4.5);
         }
+    }
+
+    #[test]
+    fn palette_tracks_both_system_accent_and_appearance_changes() {
+        let initial = (DARK.get(), ACCENTS.get());
+        let vivid = Accents {
+            light_text: 0x0055cc,
+            dark_fill: 0x5566cc,
+            ..Accents::FALLBACK
+        };
+        for (dark, accent) in [
+            (false, Accents::FALLBACK),
+            (false, vivid),
+            (true, vivid),
+            (true, Accents::FALLBACK),
+        ] {
+            set_colors(dark, accent);
+            let expected = Palette::for_mode(dark, accent);
+            assert_eq!(palette().layer, expected.layer);
+            assert_eq!(palette().accent_text, expected.accent_text);
+            assert_eq!(palette().accent_fill, expected.accent_fill);
+        }
+        set_colors(initial.0, initial.1);
+    }
+
+    #[test]
+    fn rail_and_primary_actions_stay_readable_in_both_modes() {
+        let initial = (DARK.get(), ACCENTS.get());
+        for dark in [true, false] {
+            set_colors(dark, Accents::FALLBACK);
+            let rail = rail();
+            for background in [rail.surface, rail.selected, rail.hover] {
+                for foreground in [
+                    rail.text,
+                    rail.text_secondary,
+                    rail.text_muted,
+                    rail.active_icon,
+                ] {
+                    assert!(
+                        contrast(background, foreground) >= 4.5,
+                        "{foreground:x} on {background:x}"
+                    );
+                }
+            }
+            assert!(contrast(rail.risk_text, rail.risk_bg) >= 4.5);
+            assert!(contrast(rail.active_icon, rail.selected) >= 3.);
+            let pal = palette();
+            assert!(contrast(rail.text, rail.surface) >= 7.);
+            if !dark {
+                assert_eq!(rail.surface, 0xf2f2f2);
+                assert_eq!(pal.list, 0xffffff);
+                assert_eq!(pal.indicator, pal.primary);
+            }
+            for color in [
+                rail.surface,
+                rail.text,
+                rail.text_secondary,
+                rail.text_muted,
+                rail.selected,
+                rail.hover,
+                rail.active_icon,
+                rail.line,
+                pal.shell,
+                pal.layer,
+                pal.list,
+                pal.selected,
+                pal.card,
+            ] {
+                assert_eq!((color >> 16) & 255, (color >> 8) & 255);
+                assert_eq!(color & 255, (color >> 8) & 255);
+            }
+            assert_eq!(rail.selected, if dark { 0x3a3a3a } else { 0xdddddd });
+            assert_eq!(pal.shell, pal.layer);
+            assert_eq!(pal.layer, pal.list);
+            if dark {
+                assert_eq!(rail.surface, 0x1b1b1b);
+                assert_eq!(pal.list, 0x202020);
+            }
+            for bg in [pal.primary, pal.primary_hover] {
+                assert!(contrast(bg, 0xffffff) >= 4.5);
+            }
+            for bg in [pal.list, pal.row_hover, pal.selected] {
+                assert!(contrast(pal.text_muted, bg) >= 4.5);
+                assert!(contrast(pal.indicator, bg) >= 3.);
+            }
+        }
+        set_colors(initial.0, initial.1);
     }
 
     #[test]

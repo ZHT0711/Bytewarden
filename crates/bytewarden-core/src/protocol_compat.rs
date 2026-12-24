@@ -15,12 +15,21 @@ pub(crate) struct SyncCompatibility;
 impl reqwest_middleware::Middleware for SyncCompatibility {
     async fn handle(
         &self,
-        request: reqwest::Request,
+        mut request: reqwest::Request,
         extensions: &mut http::Extensions,
         next: reqwest_middleware::Next<'_>,
     ) -> reqwest_middleware::Result<reqwest::Response> {
         let is_sync =
             request.method() == reqwest::Method::GET && request.url().path().ends_with("/sync");
+        if is_sync {
+            // Vaultwarden filters type 5 from sync for pre-2024.12 clients. The
+            // desktop release number is independent of the supported wire schema.
+            // Keep the real Bytewarden user agent and all other requests intact.
+            request.headers_mut().insert(
+                "Bitwarden-Client-Version",
+                http::HeaderValue::from_static("2024.12.0"),
+            );
+        }
         let response = next.run(request, extensions).await?;
         if is_sync && response.status().is_success() {
             normalize(response, ResponseKind::Sync).await

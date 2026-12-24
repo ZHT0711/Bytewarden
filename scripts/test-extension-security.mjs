@@ -37,6 +37,7 @@ async function backgroundHarness() {
       connectNative: () => port, sendMessage: async () => {}, onMessage: event(), onInstalled: event() },
     tabs: { query: async () => [], onActivated: event(), onRemoved: event(), onUpdated: event(),
       sendMessage: async (tabId, message, options) => {
+        if (message.type === 'bw:prepare_fill') return { ok: true, ticket: 'test-ticket' };
         deliveries.push({ tabId, message, options });
         return { ok: true };
       } },
@@ -151,7 +152,8 @@ test('late vault lists, generated passwords and popup clipboard replies are scop
 test('late successful fill replies never copy TOTP after a session change', async () => {
   for (const type of ['bw:fill_item', 'bw:fill_profile']) {
     const h = await backgroundHarness();
-    h.browser.tabs.sendMessage = async () => {
+    h.browser.tabs.sendMessage = async (_, message) => {
+      if (message.type === 'bw:prepare_fill') return { ok: true, ticket: 'test-ticket' };
       h.context.applyBridgeState({ accountId: 'synthetic-two' });
       return { ok: true };
     };
@@ -177,16 +179,18 @@ test('right-click and keyboard autofill discard a list from the previous account
   }
 });
 
-test('generated passwords are copied only after a successful fill in the same scope', async () => {
+test('context menu generation never copies a password, including after success', async () => {
   for (const scenario of ['success', 'rejected', 'switched', 'non-web']) {
     const h = await backgroundHarness();
-    h.browser.tabs.sendMessage = async () => {
+    h.browser.tabs.sendMessage = async (_, message) => {
+      if (message.type === 'bw:prepare_fill') return { ok: true, ticket: 'test-ticket' };
       if (scenario === 'switched') h.context.applyBridgeState({ session: 'locked' });
       return { ok: scenario !== 'rejected' };
     };
     await h.browser.contextMenus.onClicked.listener({ menuItemId: 'bw-generate-fill' },
       { id: 7, url: scenario === 'non-web' ? 'file:///private' : h.sender.url });
-    assert.equal(h.nativeCalls.some(request => request.type === 'copy_clipboard'), scenario === 'success');
+    assert.equal(h.nativeCalls.some(request => request.type === 'copy_clipboard'), false);
+    if (scenario === 'success') assert.ok(h.nativeCalls.some(request => request.type === 'generate_password'));
     if (scenario === 'non-web') assert.equal(h.nativeCalls.length, 0);
   }
 });
@@ -213,12 +217,15 @@ function contentHarness({ protocol = 'https:', opaque = false, confirmed = false
   const onMessage = event();
   let confirmations = 0;
   const pageOrigin = `${protocol}//good.example`;
-  const frameWindow = {};
+  const frameWindow = { addEventListener() {} };
   frameWindow.top = frame === 'top' ? frameWindow : { location: { origin: pageOrigin } };
   if (frame === 'cross-origin') {
     Object.defineProperty(frameWindow.top, 'location', { get() { throw new Error('SecurityError'); } });
   }
+  frameWindow.parent = frameWindow.top;
+  let now = 0;
   const context = vm.createContext({
+    crypto: { randomUUID: () => crypto.randomUUID() }, performance: { now: () => now },
     origin: opaque ? 'null' : pageOrigin,
     confirm() { confirmations++; return confirmed; },
     window: frameWindow, document: { activeElement: field, addEventListener() {}, querySelectorAll() { return []; } },
@@ -227,11 +234,20 @@ function contentHarness({ protocol = 'https:', opaque = false, confirmed = false
     HTMLInputElement: Input, HTMLSelectElement: class {}, Event: class {}, InputEvent: class {},
   });
   vm.runInContext(content, context);
-  return { field, get confirmations() { return confirmations; }, send: msg => {
+  const send = msg => {
     let response;
     onMessage.listener(msg, { id: 'test-extension' }, value => { response = value; });
     return response;
-  } };
+  };
+  const prepare = () => send({ type: 'bw:prepare_fill', expectedOrigin: pageOrigin, expectedUrl: context.location.href });
+  return { field, context, prepare, raw: send, advance: ms => { now += ms; },
+    get confirmations() { return confirmations; }, send: msg => {
+      if (!msg.ticket && ['bw:perform_fill', 'bw:perform_profile_fill', 'bw:fill_generated_password'].includes(msg.type)) {
+        msg = { ...msg, ticket: prepare()?.ticket };
+      }
+      return send(msg);
+    } };
+
 }
 
 test('content script rejects stale or missing origins before accessing the form', () => {
@@ -255,21 +271,21 @@ test('opaque and inconsistent browser-reported origins cannot request vault RPC'
   assert.equal(h.nativeCalls[0].type, 'query_logins');
 });
 
-test('HTTP pages require consent before any login, card or generated-password fill', () => {
+test('HTTP pages refuse login, card and generated-password fills', () => {
   const h = contentHarness({ protocol: 'http:' });
   for (const type of ['bw:perform_fill', 'bw:perform_profile_fill', 'bw:fill_generated_password']) {
     assert.equal(h.send({ type, expectedOrigin: 'http://good.example', password: 'synthetic' }).error, 'unsafePage');
     assert.equal(h.field.value, '');
   }
-  assert.equal(h.confirmations, 3);
+  assert.equal(h.confirmations, 0);
 });
 
-test('explicit HTTP consent permits filling, while HTTPS never prompts', () => {
+test('HTTP cannot be overridden and HTTPS works without a prompt', () => {
   for (const protocol of ['http:', 'https:']) {
     const h = contentHarness({ protocol, confirmed: true });
-    assert.equal(h.send({ type: 'bw:fill_generated_password', expectedOrigin: `${protocol}//good.example`, password: 'synthetic' }).ok, true);
-    assert.equal(h.field.value, 'synthetic');
-    assert.equal(h.confirmations, protocol === 'http:' ? 1 : 0);
+    assert.equal(h.send({ type: 'bw:fill_generated_password', expectedOrigin: `${protocol}//good.example`, password: 'synthetic' }).ok, protocol === 'https:');
+    assert.equal(h.field.value, protocol === 'https:' ? 'synthetic' : '');
+    assert.equal(h.confirmations, 0);
   }
 });
 
@@ -295,21 +311,21 @@ test('unavailable and non-login inputs never report a successful credential fill
   assert.equal(h.send({ type: 'bw:perform_profile_fill', expectedOrigin: 'https://good.example', kind: 'card', fields: { number: 'synthetic' } }).ok, false);
 });
 
-test('cross-origin embedded frames require consent for every fill entry point', () => {
+test('cross-origin frames block every fill entry point', () => {
   for (const type of ['bw:perform_fill', 'bw:perform_profile_fill', 'bw:fill_generated_password']) {
     const h = contentHarness({ frame: 'cross-origin' });
     assert.equal(h.send({ type, expectedOrigin: 'https://good.example', password: 'synthetic' }).error, 'unsafePage');
     assert.equal(h.field.value, '');
-    assert.equal(h.confirmations, 1);
+    assert.equal(h.confirmations, 0);
   }
 });
 
-test('same-origin embedded frames fill normally and cross-origin consent permits filling', () => {
+test('only same-origin embedded frames can fill', () => {
   for (const frame of ['same-origin', 'cross-origin']) {
     const h = contentHarness({ frame, confirmed: true });
-    assert.equal(h.send({ type: 'bw:fill_generated_password', expectedOrigin: 'https://good.example', password: 'synthetic' }).ok, true);
-    assert.equal(h.field.value, 'synthetic');
-    assert.equal(h.confirmations, frame === 'cross-origin' ? 1 : 0);
+    assert.equal(h.send({ type: 'bw:fill_generated_password', expectedOrigin: 'https://good.example', password: 'synthetic' }).ok, frame === 'same-origin');
+    assert.equal(h.field.value, frame === 'same-origin' ? 'synthetic' : '');
+    assert.equal(h.confirmations, 0);
   }
 });
 
@@ -338,7 +354,7 @@ async function popupHarness({ url = 'https://good.example/login', rejectFill = f
     tabs: { query: async () => [{ id: 7, url }],
       sendMessage: async (tabId, message, options) => {
         deliveries.push({ tabId, message, options });
-        return rejectFill ? { ok: false, error: 'originChanged' } : page.send(message);
+        return rejectFill ? { ok: false, error: 'originChanged' } : page.raw(message);
       } },
     runtime: { onMessage, sendMessage: async message => {
       if (message.type === 'bw:native') nativeCalls.push(message);
@@ -362,15 +378,18 @@ async function popupHarness({ url = 'https://good.example/login', rejectFill = f
     fill: () => node('btn-gen-fill').handlers.click() };
 }
 
-test('popup generator fills the top frame with an origin and copies only after success', async () => {
+test('popup generator fills the top frame and copies only on explicit request', async () => {
   const h = await popupHarness();
   await h.fill();
   assert.equal(h.page.field.value, 'synthetic-generated');
   assert.equal(h.deliveries[0].message.expectedOrigin, 'https://good.example');
   assert.equal(h.deliveries[0].options.frameId, 0);
+  assert.match(h.node('toast').textContent, /已填入/);
+  assert.equal(h.nativeCalls.length, 0);
+  assert.equal(h.clipboardWrites.length, 0);
+  await h.node('btn-gen-copy').handlers.click();
   assert.equal(h.nativeCalls.length, 1);
   assert.equal(h.nativeCalls[0].command, 'copy_clipboard');
-  assert.match(h.node('toast').textContent, /已填入/);
 });
 
 test('popup generator never copies or reports success when a destination rejects filling', async () => {
@@ -473,4 +492,168 @@ test('a same-origin generated password still reaches the selected input', () => 
   const h = contentHarness();
   assert.equal(h.send({ type: 'bw:fill_generated_password', expectedOrigin: 'https://good.example', password: 'synthetic' }).ok, true);
   assert.equal(h.field.value, 'synthetic');
+});
+
+test('a password update names the page it came from and waits for the desktop dialog', async () => {
+  const h = await backgroundHarness();
+  h.port.responseFor = request => request.type === 'check_save_candidate'
+    ? { shouldPrompt: true, mode: 'update', existingId: 'synthetic-existing', suggestedName: 'synthetic' }
+    : {};
+  vm.runInContext('bridgeState.session = "unlocked";', h.context);
+  assert.equal((await h.send({ type: 'bw:form_submitted', url: h.sender.url, username: 'synthetic-user',
+    password: 'synthetic-new' })).ok, true);
+  h.nativeCalls.length = 0;
+  assert.equal((await h.send({ type: 'bw:confirm_save_banner' })).ok, true);
+  const update = h.nativeCalls.find(r => r.type === 'update_login_password');
+  // The desktop binds the change to the item's sites, so it has to know the page.
+  // The payload comes from another realm, so it is compared as data.
+  assert.deepEqual(JSON.parse(JSON.stringify(update.payload)),
+    { id: 'synthetic-existing', password: 'synthetic-new', tabUrl: h.sender.url });
+});
+
+test('only a password field the user typed in is reported as a submission', () => {
+  const listeners = {}, sent = [];
+  class Input {
+    value = 'value-the-page-chose'; type = 'password'; form = null;
+    focus() {} closest() { return null; } dispatchEvent() {} getAttribute() { return ''; }
+    getBoundingClientRect() { return { width: 100, height: 30 }; }
+  }
+  class Form {
+    querySelector() { return field; }
+    querySelectorAll() { return [field]; }
+  }
+  const field = new Input();
+  field.form = new Form();
+  const frameWindow = { addEventListener() {} };
+  frameWindow.top = frameWindow;
+  vm.runInContext(content, vm.createContext({
+    origin: 'https://good.example', confirm() { return true; }, window: frameWindow,
+    document: { activeElement: field, title: 'Synthetic', querySelectorAll: () => [],
+      addEventListener(type, handler) { (listeners[type] ||= []).push(handler); } },
+    browser: { runtime: { id: 'test-extension', onMessage: event(),
+      sendMessage: message => { sent.push(message); return Promise.resolve({ ok: true }); } } },
+    location: { origin: 'https://good.example', protocol: 'https:', hostname: 'good.example', href: 'https://good.example/login' },
+    HTMLInputElement: Input, HTMLFormElement: Form, HTMLSelectElement: class {}, Event: class {}, InputEvent: class {},
+  }));
+  // `form.requestSubmit()` and `dispatchEvent` produce events a page can make itself.
+  const fire = (type, target, isTrusted) => (listeners[type] || []).forEach(handler => handler({ target, isTrusted }));
+  const submit = () => fire('submit', field.form, false);
+
+  // A page that fills in a guess and submits it is never reported: the desktop
+  // would otherwise compare the guess with the saved password, and the page
+  // could watch for the banner.
+  submit();
+  assert.equal(sent.length, 0);
+  fire('input', field, false);
+  fire('input', { type: 'text' }, true);
+  fire('click', field, true);
+  submit();
+  assert.equal(sent.length, 0, 'page-made events, other fields and clicks do not count');
+
+  // The user's own typing is reported once per bout of it.
+  fire('input', field, true);
+  submit();
+  assert.deepEqual(sent.map(message => message.type), ['bw:form_submitted']);
+  assert.equal(sent[0].password, 'value-the-page-chose');
+  assert.equal(sent[0].url, 'https://good.example/login');
+  submit();
+  assert.equal(sent.length, 1, 'the same typing is not reported twice');
+
+  // Another password field that nobody typed in is not reported.
+  const second = new Input();
+  second.form = field.form;
+  field.form.querySelector = () => second;
+  submit();
+  assert.equal(sent.length, 1);
+  fire('input', second, true);
+  submit();
+  assert.equal(sent.length, 2, 'typing in another password field is reported');
+});
+
+test('document authorization is one-shot, expires and cannot survive navigation or lock', () => {
+  for (const scenario of ['missing', 'reload', 'url', 'timeout', 'lock', 'replaced', 'reuse', 'hidden']) {
+    let h = contentHarness();
+    const msg = { type: 'bw:fill_generated_password', expectedOrigin: 'https://good.example',
+      ticket: h.prepare().ticket, password: 'synthetic' };
+    assert.ok(msg.ticket);
+    if (scenario === 'missing') delete msg.ticket;
+    if (scenario === 'reload') h = contentHarness();
+    if (scenario === 'url') h.context.location.href += '?changed';
+    if (scenario === 'timeout') h.advance(60_000);
+    if (scenario === 'lock') h.raw({ type: 'bw:vault_locked' });
+    if (scenario === 'replaced') h.prepare();
+    if (scenario === 'hidden') h.context.document.hidden = true;
+    if (scenario === 'reuse') { assert.equal(h.raw(msg).ok, true); h.field.value = ''; }
+    assert.equal(h.raw(msg).ok, false, scenario);
+    assert.equal(h.field.value, '', scenario);
+  }
+});
+
+test('fill refuses invisible, detached and focus-hidden controls', () => {
+  for (const scenario of ['detached', 'hidden', 'focus']) {
+    const h = contentHarness();
+    if (scenario === 'detached') h.field.isConnected = false;
+    if (scenario === 'hidden') h.field.checkVisibility = () => false;
+    if (scenario === 'focus') h.field.focus = () => { h.field.checkVisibility = () => false; };
+    assert.equal(h.send({ type: 'bw:fill_generated_password', expectedOrigin: 'https://good.example', password: 'synthetic' }).ok, false);
+    assert.equal(h.field.value, '');
+  }
+});
+
+test('preflight failure avoids native disclosure, successful fill never auto-copies the OTP', async () => {
+  for (const type of ['bw:fill_item', 'bw:fill_profile']) {
+    const h = await backgroundHarness();
+    const ok = await h.send({ type, itemId: 'synthetic' });
+    assert.equal(ok.ok, true);
+    assert.equal(h.deliveries[0].message.ticket, 'test-ticket');
+    assert.equal(h.nativeCalls.some(r => r.type === 'copy_clipboard'), false);
+    h.nativeCalls.length = 0;
+    h.browser.tabs.sendMessage = async () => ({ ok: false });
+    assert.equal((await h.send({ type, itemId: 'synthetic' })).ok, false);
+    assert.equal(h.nativeCalls.length, 0);
+  }
+});
+
+test('quick fill asks for a selection when multiple logins match', async () => {
+  for (const keyboard of [true, false]) {
+    const h = await backgroundHarness();
+    const tab = { id: 7, url: h.sender.url };
+    h.browser.tabs.query = async () => [tab];
+    h.port.responseFor = () => ({ tabMatches: [{ id: 'one' }, { id: 'two' }] });
+    if (keyboard) await h.browser.commands.onCommand.listener('autofill-active');
+    else await h.browser.contextMenus.onClicked.listener({ menuItemId: 'bw-fill-best' }, tab);
+    assert.equal(h.nativeCalls.some(r => r.type === 'get_credentials'), false);
+    assert.equal(h.deliveries.find(d => d.message.type === 'bw:choose_login').message.ticket, 'test-ticket');
+  }
+});
+
+test('locked quick fill uses one scoped Hello result and refuses account changes', async () => {
+  for (const mode of ['reply', 'broadcast', 'switch', 'relock', 'cancel']) {
+    const h = await backgroundHarness();
+    const url = h.sender.url;
+    vm.runInContext('bridgeState.session = "locked"; bridgeState.helloEnabled = true', h.context);
+    h.browser.tabs.query = async q => q.active ? [{ id: 7, url }] : [];
+    const status = { session: 'unlocked', accountId: 'synthetic-one' };
+    h.port.responseFor = request => request.type === 'unlock_hello'
+      ? mode === 'cancel' ? {} : { ...status, fillItem: 'one', helloTicket: 'once' } : undefined;
+    h.port.beforeReply = request => {
+      if (request.type !== 'unlock_hello') return;
+      if (mode === 'switch') h.context.applyBridgeState({ ...status, accountId: 'synthetic-two' });
+      if (mode === 'broadcast' || mode === 'relock') h.context.applyBridgeState(status);
+      if (mode === 'relock') h.context.applyBridgeState({ session: 'locked' });
+    };
+    await h.browser.commands.onCommand.listener('autofill-active');
+    const unlocks = h.nativeCalls.filter(r => r.type === 'unlock_hello');
+    assert.equal(unlocks.length, 1);
+    assert.equal(unlocks[0].payload.fillUrl, url);
+    const secrets = h.nativeCalls.filter(r => r.type === 'get_credentials');
+    const allowed = ['reply', 'broadcast'].includes(mode);
+    assert.equal(secrets.length, Number(allowed), mode);
+    if (allowed) {
+      assert.equal(secrets[0].payload.helloTicket, 'once');
+      assert.equal(secrets[0].payload.id, 'one');
+      assert.equal(h.deliveries.filter(d => d.message.type === 'bw:perform_fill').length, 1);
+    }
+    assert.equal(vm.runInContext('bridgeState.helloTicket', h.context), undefined);
+  }
 });

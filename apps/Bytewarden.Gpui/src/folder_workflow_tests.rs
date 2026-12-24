@@ -32,6 +32,7 @@ fn sync_clears_the_global_guard_but_cannot_resubmit_an_uncertain_folder_form(
                     last_sync: "synthetic reconciliation".into(),
                     failures: 0,
                     read_only: false,
+                    personal_blob_encryption: false,
                 });
                 assert!(!view.client.write_guard);
                 assert!(view.client.overview_error.is_none());

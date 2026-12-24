@@ -14,10 +14,10 @@ pub mod space {
 
 #[allow(dead_code)]
 pub mod radius {
-    pub const SM: f32 = 4.;
+    pub const SM: f32 = 5.;
     pub const CONTROL: f32 = 6.;
-    pub const CARD: f32 = 10.;
-    pub const OVERLAY: f32 = 12.;
+    pub const CARD: f32 = 8.;
+    pub const OVERLAY: f32 = 8.;
     pub const PILL: f32 = 999.;
 }
 
@@ -25,31 +25,54 @@ pub mod radius {
 pub mod font {
     pub const MICRO: f32 = 11.;
     pub const CAPTION: f32 = 12.;
-    pub const BODY: f32 = 14.;
+    pub const BODY: f32 = 13.;
     pub const BODY_LG: f32 = 16.;
     pub const SUBTITLE: f32 = 20.;
     pub const TITLE: f32 = 26.;
-    pub const TOTP: f32 = 22.;
+    pub const TOTP: f32 = 18.;
 }
 
 #[allow(dead_code)]
 pub mod size {
-    pub const TITLEBAR: f32 = 44.;
+    pub const PANE_HEADER: f32 = 48.;
+    pub const SPLITTER: f32 = 1.;
+    pub const DETAIL_MIN: f32 = 320.;
+    pub const TITLEBAR: f32 = 32.;
     pub const CONTROL: f32 = 32.;
     pub const CONTROL_SM: f32 = 26.;
-    pub const ICON_BTN: f32 = 30.;
-    pub const ROW: f32 = 58.;
+    pub const ICON_BTN: f32 = 28.;
+    pub const ROW: f32 = 60.;
     pub const FAVICON: f32 = 32.;
     pub const HERO_ICON: f32 = 48.;
-    pub const LIST_DEFAULT: f32 = 340.;
-    pub const LIST_MIN: f32 = 260.;
-    pub const LIST_MAX: f32 = 520.;
-    pub const DETAIL_MAX: f32 = 760.;
+    pub const LIST_DEFAULT: f32 = 304.;
+    pub const LIST_MIN: f32 = 248.;
+    pub const LIST_MAX: f32 = 460.;
+    pub const DETAIL_MAX: f32 = 660.;
     pub const WINDOW_DEFAULT_W: f32 = 1260.;
     pub const WINDOW_DEFAULT_H: f32 = 780.;
 }
 
 pub mod family {
+    #[cfg(windows)]
+    pub const CJK: &str = "Microsoft YaHei UI";
+    #[cfg(not(windows))]
+    pub const CJK: &str = UI;
+
+    // Avoid asking DirectWrite to resolve a fallback face for every Chinese
+    // title and monogram. Keep the UI font for Latin and other writing systems.
+    pub fn for_text(text: &str) -> &'static str {
+        if cfg!(windows)
+            && text
+                .chars()
+                .take(32)
+                .any(|c| matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}'))
+        {
+            CJK
+        } else {
+            UI
+        }
+    }
+
     #[cfg(windows)]
     pub const UI: &str = "Segoe UI Variable Text";
     #[cfg(target_os = "macos")]
@@ -118,6 +141,9 @@ pub mod glyph {
     pub const HISTORY: &str = "\u{e81c}";
     pub const SPARKLE: &str = "\u{e734}";
     pub const CLOUD_OFF: &str = "\u{e753}";
+    pub const LETTER: &str = "\u{e8d2}";
+    pub const MAIL: &str = "\u{e715}";
+    pub const GRID: &str = "\u{f0e2}";
     pub const KEYBOARD: &str = "\u{e765}";
     pub const PALETTE: &str = "\u{e790}";
     pub const EXPORT: &str = "\u{e8b5}";
@@ -188,28 +214,11 @@ pub fn portable_icon(code: &str) -> &str {
         "\u{e825}" => "\u{f19c}",
         "\u{e804}" => "\u{f2c2}",
         "\u{e909}" => "\u{f5ab}",
+        "\u{e8d2}" => "\u{f031}",
+        "\u{e715}" => "\u{f0e0}",
+        "\u{f0e2}" => "\u{f00a}",
         _ => code,
     }
-}
-
-/// Deterministic vibrant hues for monogram avatars and item badges.
-const MONOGRAM_COLORS: &[u32] = &[
-    0x2b6cb0, // Cobalt blue
-    0x2c7a7b, // Deep teal
-    0x6b46c1, // Royal violet
-    0xb7791f, // Warm amber
-    0xc53030, // Crimson
-    0x2f855a, // Emerald
-    0xb83280, // Magenta rose
-    0x4c51bf, // Indigo
-];
-
-/// Pick a consistent, pleasant badge color from any non-empty label.
-pub fn monogram_color(seed: &str) -> u32 {
-    let hash = seed.bytes().fold(2166136261u32, |acc, byte| {
-        acc.wrapping_mul(16777619) ^ u32::from(byte)
-    });
-    MONOGRAM_COLORS[(hash as usize) % MONOGRAM_COLORS.len()]
 }
 
 /// Extract a clean 1-character uppercase monogram for avatars and items without favicons.

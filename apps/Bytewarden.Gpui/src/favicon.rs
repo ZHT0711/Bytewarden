@@ -225,15 +225,24 @@ impl FaviconCache {
     /// server endpoints, or a locked/signed-out interval.
     pub fn set_scope(&self, account: Option<(&str, u32, &str)>) {
         let mut state = lock(&self.state);
-        let scope = account.map(|(account_id, server_mode, server_url)| Scope {
+        // This is checked on each render. Compare borrowed values before
+        // allocating a new account or server string.
+        let previous = state.scope.as_ref().map(|scope| {
+            (
+                scope.account_id.as_str(),
+                scope.server_mode,
+                scope.server_url.as_str(),
+            )
+        });
+        if previous == account {
+            return;
+        }
+        state.clear_entries();
+        state.scope = account.map(|(account_id, server_mode, server_url)| Scope {
             account_id: account_id.to_owned(),
             server_mode,
             server_url: server_url.to_owned(),
         });
-        if state.scope != scope {
-            state.clear_entries();
-            state.scope = scope;
-        }
     }
 
     pub fn clear(&self) {

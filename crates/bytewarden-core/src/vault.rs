@@ -6,6 +6,7 @@ use std::{
 };
 
 pub(crate) mod attachments;
+pub mod developer_limits;
 pub(crate) mod export;
 mod folder_repository;
 pub(crate) mod import;
@@ -14,12 +15,18 @@ mod mutations;
 // Native passkey entry points are Windows-only; retain portable crypto tests on Unix.
 #[cfg(any(windows, test))]
 pub(crate) mod passkeys;
+mod quick_developer;
+mod quick_login;
 mod repository;
+pub mod token_expiry;
 mod totp;
 mod transfer_csv;
 use folder_repository::FolderRepository;
 pub(crate) use mutations::VaultEditorData;
-pub use mutations::VaultMutationResult;
+pub use mutations::{BrowserSite, VaultMutationResult};
+pub(crate) use quick_developer::verified_ssh_public_key;
+pub use quick_developer::{is_variable_name, DeveloperChoice, DeveloperFields, DeveloperKind};
+pub use quick_login::{LoginField, LoginValue};
 use repository::CipherRepository;
 pub(crate) use totp::{TotpCode, VaultTotp};
 
@@ -55,6 +62,8 @@ pub(crate) enum VaultError {
     WrongPassword,
     #[error("validation")]
     Validation,
+    #[error("developerFieldTooLong")]
+    DeveloperFieldTooLong,
     #[error("permissionDenied")]
     PermissionDenied,
     #[error("conflict")]
@@ -117,6 +126,10 @@ pub struct VaultItem {
     pub restricted: bool,
     pub revision_date: String,
     pub website_host: Option<String>,
+    /// In-process list indicator only. Keep the serialized overview contract
+    /// unchanged and never copy a credential into display metadata.
+    #[serde(skip)]
+    pub has_passkey: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -128,6 +141,7 @@ pub struct VaultFolder {
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum VaultHealthIssue {
+    TokenExpiry(i64),
     Compromised(u32),
     Weak,
     Reused(usize),
@@ -171,6 +185,9 @@ pub struct VaultOverview {
     pub last_sync: String,
     pub failures: usize,
     pub read_only: bool,
+    /// A projection hint for draft validation. Writes always check the SDK again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub personal_blob_encryption: bool,
 }
 
 #[derive(Default)]
@@ -217,6 +234,8 @@ pub(crate) struct DisplayField {
     sensitive: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     launch_uri: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    custom: bool,
 }
 
 #[derive(Serialize)]
@@ -647,6 +666,8 @@ impl VaultCache {
                 restricted: view.partial,
                 revision_date: view.revision_date.to_rfc3339(),
                 website_host,
+                has_passkey: !view.partial
+                    && matches!(&view.r#type, CipherListViewType::Login(login) if login.has_fido2),
             });
         }
         items.sort_by_cached_key(|item| item.name.to_lowercase());
@@ -690,17 +711,21 @@ impl VaultCache {
             failures: failures + decryption_failures.len(),
             last_sync,
             read_only: self.local_read_only,
+            personal_blob_encryption: bitwarden_vault::should_use_blob_encryption(
+                &client.internal.get_key_store().context(),
+                None,
+            ),
         });
         self.decryption_failures = decryption_failures;
         Ok(())
     }
 
-    pub(crate) async fn detail(
+    async fn authorized_view(
         &self,
         client: &Client,
         id: &str,
         password: &str,
-    ) -> Result<VaultDetail, VaultError> {
+    ) -> Result<CipherView, VaultError> {
         if self.write_uncertain {
             return Err(VaultError::NotSynced);
         }
@@ -723,12 +748,21 @@ impl VaultCache {
                 .await
                 .map_err(|_| VaultError::WrongPassword)?;
         }
-        let mut view = client
+        client
             .vault()
             .ciphers()
-            .decrypt(cipher.clone())
+            .decrypt(cipher)
             .await
-            .map_err(|_| VaultError::DecryptionFailed)?;
+            .map_err(|_| VaultError::DecryptionFailed)
+    }
+
+    pub(crate) async fn detail(
+        &self,
+        client: &Client,
+        id: &str,
+        password: &str,
+    ) -> Result<VaultDetail, VaultError> {
+        let mut view = self.authorized_view(client, id, password).await?;
         let totp = self.take_totp(&mut view);
         let password_strength = if view.view_password && !view.partial {
             if let Some(pw) = view
@@ -812,7 +846,7 @@ impl VaultCache {
         })
     }
 
-    /// Zero-retention single-pass security audit over cached Login ciphers.
+    /// Audit login risks and public token dates in readable secure notes.
     /// Avoids per-item FFI JSON round-trips and `DisplayField` / `PasswordHistory` allocations,
     /// batch-decrypts in bounded chunks, deduplicates `(password, username)` strength evaluations
     /// via ephemeral 128-bit CSPRNG SipHash tags, parallelizes `zxcvbn` across worker threads, and
@@ -838,14 +872,6 @@ impl VaultCache {
         let now_ts = Utc::now().timestamp();
         let risk_svc = client.vault().cipher_risk();
         let cipher_svc = client.vault().ciphers();
-
-        #[derive(Clone)]
-        struct CandidateMeta {
-            id: String,
-            name: String,
-            subtitle: String,
-            revision_date: String,
-        }
 
         struct EntryMeta {
             id: String,
@@ -889,39 +915,32 @@ impl VaultCache {
         let mut skipped_reprompt = 0usize;
         let mut breach_check_errors = 0usize;
         let mut candidates = Vec::new();
+        let mut findings = Vec::new();
+        let today = Utc::now().date_naive();
 
         for item in &overview.items {
-            if item.deleted || item.restricted || item.item_type != 1 {
+            if item.deleted || item.restricted || !matches!(item.item_type, 1 | 2) {
                 continue;
             }
-            total_logins += 1;
+            total_logins += usize::from(item.item_type == 1);
             if item.reprompt {
-                skipped_reprompt += 1;
+                skipped_reprompt += usize::from(item.item_type == 1);
                 continue;
             }
-            candidates.push(CandidateMeta {
-                id: item.id.clone(),
-                name: item.name.clone(),
-                subtitle: item.subtitle.clone(),
-                revision_date: item.revision_date.clone(),
-            });
+            if item.item_type == 2 && item.archived {
+                continue;
+            }
+            candidates.push(item);
         }
 
         if is_cancelled() {
             return Err(VaultError::Cancelled);
         }
 
-        let all_ciphers = self
-            .ciphers
-            .find_many(candidates.iter().map(|c| c.id.as_str()))
-            .map_err(|_| VaultError::Internal)?;
-        let mut meta_by_id: HashMap<String, CandidateMeta> =
-            candidates.into_iter().map(|m| (m.id.clone(), m)).collect();
-
         let mut tag_counts: HashMap<(u64, u64), usize> = HashMap::new();
         let mut tag_breaches: HashMap<(u64, u64), Option<u32>> = HashMap::new();
         let mut strength_cache: HashMap<(u64, u64), bool> = HashMap::new();
-        let mut entries = Vec::with_capacity(all_ciphers.len());
+        let mut entries = Vec::with_capacity(total_logins - skipped_reprompt);
         let mut next_job_seq = 1u128;
 
         let worker_cap = std::thread::available_parallelism()
@@ -929,12 +948,21 @@ impl VaultCache {
             .unwrap_or(4)
             .clamp(1, 8);
 
-        for cipher_chunk in all_ciphers.chunks(AUDIT_CHUNK_SIZE) {
+        for batch in candidates.chunks(AUDIT_CHUNK_SIZE) {
             if is_cancelled() {
                 return Err(VaultError::Cancelled);
             }
+            // Keep at most one owned batch, and release the repository lock before awaiting.
+            let cipher_chunk = self
+                .ciphers
+                .audit_batch(batch.iter().map(|m| m.id.as_str()))
+                .map_err(|_| VaultError::Internal)?;
+            if cipher_chunk.is_empty() {
+                continue;
+            }
+            let mut meta_by_id: HashMap<_, _> = batch.iter().map(|&m| (m.id.as_str(), m)).collect();
             let Ok(decrypted) = cipher_svc
-                .decrypt_list_full_with_failures(cipher_chunk.to_vec().into())
+                .decrypt_list_full_with_failures(cipher_chunk.into())
                 .await
             else {
                 continue;
@@ -948,11 +976,29 @@ impl VaultCache {
                 let Some(meta) = view
                     .id
                     .map(|id| id.to_string())
-                    .and_then(|id| meta_by_id.remove(&id))
+                    .and_then(|id| meta_by_id.remove(id.as_str()))
                 else {
                     scrub_cipher_view(&mut view);
                     continue;
                 };
+                if view.r#type as u8 == 2 {
+                    let reminder = if view.view_password && !view.partial {
+                        token_expiry::note_date(view.fields.as_deref().unwrap_or_default())
+                            .and_then(|date| token_expiry::days_until(date, today))
+                    } else {
+                        None
+                    };
+                    if let Some(days) = reminder {
+                        findings.push(VaultHealthFinding {
+                            item_id: meta.id.clone(),
+                            name: meta.name.clone(),
+                            subtitle: meta.subtitle.clone(),
+                            issues: vec![VaultHealthIssue::TokenExpiry(days)],
+                        });
+                    }
+                    scrub_cipher_view(&mut view);
+                    continue;
+                }
                 scanned_logins += 1;
 
                 let allow_secrets = view.view_password && !view.partial;
@@ -1041,9 +1087,9 @@ impl VaultCache {
                 };
 
                 entries.push(EntryMeta {
-                    id: meta.id,
-                    name: meta.name,
-                    subtitle: meta.subtitle,
+                    id: meta.id.clone(),
+                    name: meta.name.clone(),
+                    subtitle: meta.subtitle.clone(),
                     pw_tag,
                     strength_tag,
                     missing_2fa,
@@ -1157,7 +1203,6 @@ impl VaultCache {
         let mut missing_2fa_count = 0usize;
         let mut http_count = 0usize;
         let mut stale_count = 0usize;
-        let mut findings = Vec::new();
 
         for entry in entries {
             let mut issues = Vec::new();
@@ -1373,9 +1418,12 @@ fn launchable_uri(value: &str) -> Option<String> {
     if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
         return None;
     }
-    let has_http_scheme = trimmed.len() >= 7
-        && (trimmed[..7].eq_ignore_ascii_case("http://")
-            || (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://")));
+    let has_http_scheme = trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"));
     let url = if has_http_scheme {
         url::Url::parse(trimmed).ok()?
     } else if trimmed.contains("://") {
@@ -1431,9 +1479,15 @@ fn display_detail(view: CipherView) -> VaultDetail {
     // Explicit projections keep cipher keys, passkey private material and password history out of FFI
     // unless secrets are explicitly authorized and never in editor/overview projections.
     if let Some(login) = &view.login {
-        add_field(&mut fields, "用户名", login.username.as_deref(), false);
+        add_field(
+            &mut fields,
+            "用户名",
+            login.username.as_deref(),
+            false,
+            false,
+        );
         if view.view_password {
-            add_field(&mut fields, "密码", login.password.as_deref(), true);
+            add_field(&mut fields, "密码", login.password.as_deref(), true, false);
         }
         for uri in login.uris.iter().flatten() {
             if let Some(raw_uri) = uri.uri.as_deref().filter(|value| !value.is_empty()) {
@@ -1442,6 +1496,7 @@ fn display_detail(view: CipherView) -> VaultDetail {
                     value: raw_uri.to_owned(),
                     sensitive: false,
                     launch_uri: launchable_uri(raw_uri),
+                    custom: false,
                 });
             }
         }
@@ -1543,7 +1598,7 @@ fn display_detail(view: CipherView) -> VaultDetail {
             ("issuingAuthority", "签发机构", false),
         ],
     );
-    add_field(&mut fields, "备注", view.notes.as_deref(), false);
+    add_field(&mut fields, "备注", view.notes.as_deref(), false, false);
     for field in view.fields.iter().flatten() {
         let label = field.name.as_deref().unwrap_or("自定义字段");
         if field.r#type == FieldType::Linked {
@@ -1553,6 +1608,7 @@ fn display_detail(view: CipherView) -> VaultDetail {
                     label,
                     Some(&resolved.value),
                     resolved.sensitive,
+                    true,
                 );
             }
         } else {
@@ -1561,6 +1617,7 @@ fn display_detail(view: CipherView) -> VaultDetail {
                 label,
                 field.value.as_deref(),
                 field.r#type == FieldType::Hidden,
+                true,
             );
         }
     }
@@ -1592,13 +1649,20 @@ fn display_detail(view: CipherView) -> VaultDetail {
     }
 }
 
-fn add_field(fields: &mut Vec<DisplayField>, label: &str, value: Option<&str>, sensitive: bool) {
+fn add_field(
+    fields: &mut Vec<DisplayField>,
+    label: &str,
+    value: Option<&str>,
+    sensitive: bool,
+    custom: bool,
+) {
     if let Some(value) = value.filter(|value| !value.is_empty()) {
         fields.push(DisplayField {
             label: label.to_owned(),
             value: value.to_owned(),
             sensitive,
             launch_uri: None,
+            custom,
         });
     }
 }
@@ -1614,7 +1678,7 @@ fn append_object<T: Serialize>(
     {
         for (key, label, sensitive) in names {
             if let Some(Value::String(value)) = object.get(key) {
-                add_field(fields, label, Some(value), *sensitive);
+                add_field(fields, label, Some(value), *sensitive, false);
             }
         }
     }
@@ -1774,6 +1838,83 @@ mod tests {
             Err(VaultError::WrongPassword)
         ));
         assert!(cache.detail(&client, id, "asdfasdfasdf").await.is_ok());
+    }
+
+    #[test]
+    fn detail_preserves_native_wire_shape_and_marks_colliding_custom_and_linked_fields() {
+        let mut view = test_view();
+        view.fields = Some(
+            serde_json::from_value(json!([
+                {"name":"用户名", "type":0, "value":"alternate"},
+                {"name":"密码", "type":1, "value":"synthetic hidden"},
+                {"name":"备注", "type":2, "value":"false"},
+                {"name":"用户名", "type":3, "linkedId":100},
+                {"name":"密码", "type":3, "linkedId":101}
+            ]))
+            .unwrap(),
+        );
+        let wire = serde_json::to_value(display_detail(view)).unwrap();
+        assert_eq!(
+            wire["fields"],
+            json!([
+                {"label":"用户名", "value":"fixture-user", "sensitive":false},
+                {"label":"密码", "value":"synthetic-password-DO-NOT-USE", "sensitive":true},
+                {"label":"网站", "value":"https://example.invalid", "sensitive":false,
+                 "launchUri":"https://example.invalid/"},
+                {"label":"备注", "value":"Synthetic note", "sensitive":false},
+                {"label":"用户名", "value":"alternate", "sensitive":false, "custom":true},
+                {"label":"密码", "value":"synthetic hidden", "sensitive":true, "custom":true},
+                {"label":"备注", "value":"false", "sensitive":false, "custom":true},
+                {"label":"用户名", "value":"fixture-user", "sensitive":false, "custom":true},
+                {"label":"密码", "value":"synthetic-password-DO-NOT-USE", "sensitive":true, "custom":true}
+            ])
+        );
+        let mut detail: crate::desktop::Detail = serde_json::from_value(wire).unwrap();
+        assert!(detail.fields[..4].iter().all(|f| !f.custom));
+        assert!(detail.fields[4..].iter().all(|f| f.custom));
+        detail.fields.reverse();
+        assert!(detail.login_password() == Some("synthetic-password-DO-NOT-USE"));
+        detail.password_hidden = true;
+        assert!(detail.login_password().is_none());
+        detail.password_hidden = false;
+        detail.restricted = true;
+        assert!(detail.login_password().is_none());
+        detail.restricted = false;
+        detail.fields.retain(|f| f.custom);
+        assert!(detail.login_password().is_none());
+        assert!(detail.native_field("用户名").is_none());
+    }
+
+    #[test]
+    fn detail_distinguishes_ssh_custom_fields_even_when_a_native_value_is_absent() {
+        let mut view = mutations::new_view(5).unwrap();
+        let ssh = view.ssh_key.as_mut().unwrap();
+        ssh.public_key = "synthetic public".into();
+        ssh.private_key = "synthetic private".into();
+        view.fields = Some(
+            serde_json::from_value(json!([
+                {"name":"公钥", "type":0, "value":"synthetic public"},
+                {"name":"私钥", "type":1, "value":"synthetic private"},
+                {"name":"指纹", "type":0, "value":"custom only"}
+            ]))
+            .unwrap(),
+        );
+        let detail = display_detail(view);
+        let projected: Vec<_> = detail
+            .fields
+            .iter()
+            .map(|f| (f.label.as_str(), f.sensitive, f.custom))
+            .collect();
+        assert_eq!(
+            projected,
+            [
+                ("公钥", false, false),
+                ("私钥", true, false),
+                ("公钥", false, true),
+                ("私钥", true, true),
+                ("指纹", false, true),
+            ]
+        );
     }
 
     #[test]
@@ -1945,6 +2086,41 @@ mod tests {
         )
         .unwrap()]);
         response.ciphers.as_mut().unwrap().push(guarded_response);
+        if std::env::var("BYTEWARDEN_TEST_DEVELOPER_FIXTURE").as_deref() == Ok("1") {
+            let mut note = mutations::new_view(2).unwrap();
+            note.name = "Synthetic Developer".into();
+            note.reprompt = bitwarden_vault::CipherRepromptType::Password;
+            note.fields = Some(
+                serde_json::from_value(json!([
+                    {"name":"DB_HOST", "type":0, "value":"local.invalid"},
+                    {"name":"DB_PASSWORD", "type":1, "value":"synthetic-field-only"},
+                    {"name":"DB_PASSWORD_ALT", "type":1, "value":"synthetic-other"},
+                    {"name":"到期日 (UTC)", "type":0, "value":"2001-01-01"}
+                ]))
+                .unwrap(),
+            );
+
+            let mut ssh = mutations::new_view(5).unwrap();
+            ssh.name = "Synthetic SSH".into();
+            // Same synthetic public bytes (1..=32) and digest as quick_developer::tests.
+            let key = ssh.ssh_key.as_mut().unwrap();
+            key.private_key = "synthetic-never-offer-private".into();
+            key.public_key =
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g"
+                    .into();
+            key.fingerprint = "SHA256:mKqU+0K8OhKmA8bBQi9Rz0Q5l7/g160hIP+rJYSTNj4".into();
+
+            for view in [note, ssh] {
+                let mut cipher = client.vault().ciphers().encrypt(view).await.unwrap().cipher;
+                // The API model uses keyFingerprint where the vault model uses fingerprint.
+                let ssh_key = cipher.ssh_key.take().map(|key| Box::new(key.into()));
+                let mut row: CipherDetailsResponseModel =
+                    serde_json::from_value(serde_json::to_value(cipher).unwrap()).unwrap();
+                row.id = Some(Uuid::new_v4());
+                row.ssh_key = ssh_key;
+                response.ciphers.as_mut().unwrap().push(row);
+            }
+        }
         use base64::{engine::general_purpose::STANDARD, Engine};
         let mut fixture = serde_json::to_value(response).unwrap();
         fixture["attachmentBlobs"] = json!({attachment_id: STANDARD.encode(encrypted.contents)});
@@ -2058,6 +2234,41 @@ mod tests {
         assert!(restricted.password_history.is_empty());
         assert!(restricted.password_revision_date.is_none());
         assert!(restricted.password_strength.is_none());
+    }
+
+    #[tokio::test]
+    async fn developer_expiry_is_local_and_does_not_change_login_score() {
+        let client = Client::init_test_account(test_bitwarden_com_account()).await;
+        for (days, protected, expected) in
+            [(-1, false, 1), (30, false, 1), (31, false, 0), (1, true, 0)]
+        {
+            let mut note = mutations::new_view(2).unwrap();
+            note.id = test_view().id;
+            note.name = "Synthetic token".into();
+            if protected {
+                note.reprompt = bitwarden_vault::CipherRepromptType::Password;
+            }
+            note.fields=Some(serde_json::from_value(json!([
+                {"type":1,"name":"API_KEY","value":"synthetic-do-not-return"},
+                {"type":0,"name":"到期日 (UTC)","value":(Utc::now().date_naive()+chrono::Duration::days(days)).to_string()}
+            ])).unwrap());
+            let response = response_for(&client, note).await;
+            let cache = VaultCache::from_response(&client, response, &mut None)
+                .await
+                .unwrap();
+            let report = cache.audit_logins(&client, false, || false).await.unwrap();
+            assert_eq!(
+                (report.total_logins, report.scanned_logins, report.score),
+                (0, 0, 100)
+            );
+            assert_eq!(report.findings.len(), expected);
+            assert!(!serde_json::to_string(&report)
+                .unwrap()
+                .contains("synthetic-do-not-return"));
+            if expected > 0 {
+                assert!(report.findings[0].issues == [VaultHealthIssue::TokenExpiry(days)]);
+            }
+        }
     }
 
     #[tokio::test]

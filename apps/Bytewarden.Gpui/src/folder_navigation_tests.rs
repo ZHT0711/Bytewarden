@@ -14,6 +14,7 @@ fn overview(names: &[&str]) -> Overview {
         last_sync: String::new(),
         failures: 0,
         read_only: false,
+        personal_blob_encryption: false,
     }
 }
 
@@ -281,6 +282,7 @@ fn folder_open_filter_remains_exact_with_descendants_and_duplicate_names() {
             restricted: false,
             revision_date: String::new(),
             website_host: None,
+            has_passkey: false,
         })
         .collect::<Vec<_>>();
     let mut index = Index::new(&items);

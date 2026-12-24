@@ -454,19 +454,19 @@ impl VaultPreview {
 
     pub(crate) fn render_sends(
         &self,
-        narrow: bool,
+        layout: crate::motion::VaultLayout,
         now: Instant,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         use crate::theme::{self, hex};
         use crate::ui::{
             components::{
-                BtnVariant, badge, btn, card_group, empty_state, glyph_icon, info_bar,
-                surface_card, toggle_switch_animated,
+                BtnVariant, badge, btn, card_group, empty_state, glyph_icon, icon_btn, info_bar,
+                item_monogram, toggle_switch_animated,
             },
             spring::clamp_opacity,
             toast::ToastKind,
-            tokens::{font, glyph, radius, space},
+            tokens::{font, glyph, radius, size, space},
         };
 
         let pal = theme::palette();
@@ -479,64 +479,52 @@ impl VaultPreview {
                 .send_editor_spring
                 .sample_staggered(now, Duration::ZERO, self.animate);
 
+        let narrow = layout.single;
         let header = div()
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(space::M))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(px(font::SUBTITLE))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(hex(pal.text))
-                            .child("Send 加密分享"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(font::CAPTION))
-                            .text_color(hex(pal.text_secondary))
-                            .child("端到端加密分享限时文本或文件。"),
-                    ),
-            )
+            .gap(px(6.))
+            .px(px(14.))
+            .h(px(size::PANE_HEADER))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(hex(pal.border))
+            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("Send"))
             .when(
                 self.client.sync_available() && self.sends.editor.is_none(),
-                |el| {
-                    el.child(
+                |head| {
+                    head.child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(6.))
                             .child(
-                                btn("send-refresh", BtnVariant::Secondary)
-                                    .h(px(30.))
-                                    .text_size(px(font::CAPTION))
-                                    .child(glyph_icon(glyph::SYNC, 12.))
-                                    .child("刷新")
+                                icon_btn("send-refresh", glyph::SYNC, "刷新 Send 列表", None)
                                     .on_click(cx.listener(|this, _, _, cx| this.load_sends(cx))),
                             )
-                            .when(!self.sends.refresh_required, |tools| {
-                                tools
+                            .when(!self.sends.refresh_required, |actions| {
+                                actions
                                     .child(
                                         btn("send-text", BtnVariant::Primary)
+                                            .debug_selector(|| "send-text".into())
+                                            .px(px(9.))
                                             .h(px(30.))
                                             .text_size(px(font::CAPTION))
                                             .child(glyph_icon(glyph::ADD, 12.))
-                                            .child("文本 Send")
+                                            .child("文本")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.start_send_editor(false, false, cx)
                                             })),
                                     )
                                     .child(
-                                        btn("send-file", BtnVariant::Tinted)
+                                        btn("send-file", BtnVariant::Secondary)
+                                            .debug_selector(|| "send-file".into())
+                                            .px(px(9.))
                                             .h(px(30.))
                                             .text_size(px(font::CAPTION))
                                             .child(glyph_icon(glyph::UPLOAD, 12.))
-                                            .child("文件 Send")
+                                            .child("文件")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.start_send_editor(false, true, cx)
                                             })),
@@ -545,21 +533,18 @@ impl VaultPreview {
                     )
                 },
             );
-
         let mut page = div()
             .id("send-page")
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .flex()
-            .flex_col()
-            .gap(px(space::M))
-            .p(px(space::S))
-            .child(header);
+            .flex_col();
 
         if self.sends.refresh_required && self.sends.editor.is_none() {
             page = page.child(info_bar(
                 ToastKind::Warning,
-                "Send 写入结果需要核对。列表已禁写；请刷新列表并确认实际状态后再操作。",
+                "请刷新 Send 列表核对写入结果，确认后再操作。",
             ));
         }
 
@@ -567,145 +552,160 @@ impl VaultPreview {
             && self.client.busy.is_none()
             && self.sends.editor.is_none()
         {
-            return page.child(
-                surface_card()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(empty_state(
-                        glyph::SEND,
-                        "登录在线保险库后使用 Send",
-                        "离线快照不允许创建或管理 Send 分享。",
-                    )),
-            );
+            return page.child(div().flex_1().flex().items_center().justify_center().child(
+                empty_state(
+                    glyph::SEND,
+                    "登录在线保险库后使用 Send",
+                    "离线快照不允许创建或管理 Send 分享。",
+                ),
+            ));
         }
 
         // Responsive Master-Detail layout for Sends (list stays visible while editing on wide screens).
+        let left = div()
+            .debug_selector(|| "send-list".into())
+            .bg(hex(pal.list))
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .when(narrow, |el| el.flex_1())
+            .when(!narrow, |el| el.w(px(layout.list_width)).flex_shrink_0())
+            .child(header);
         let left_list = if let Some(list) = &self.sends.list {
-            surface_card()
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .min_h_0()
-                .overflow_hidden()
-                .when(narrow, |el| el.flex_1())
-                .when(!narrow, |el| el.w(px(320.)).flex_shrink_0())
-                .child(
-                    div()
-                        .px(px(space::M))
-                        .py(px(10.))
-                        .border_b_1()
-                        .border_color(hex(pal.border_subtle))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(font::CAPTION))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(hex(pal.text_secondary))
-                                .child("已创建的 Send"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(font::MICRO))
-                                .text_color(hex(pal.text_muted))
-                                .child(format!(
-                                    "{} 项{}",
-                                    list.items.len(),
-                                    if list.failures > 0 {
-                                        format!(" · {} 无法读取", list.failures)
-                                    } else {
-                                        String::new()
-                                    }
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("send-list-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .p(px(8.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .when(list.items.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .py(px(28.))
-                                    .text_center()
-                                    .text_size(px(font::CAPTION))
-                                    .text_color(hex(pal.text_muted))
-                                    .child("暂无 Send，点击上方按钮新建"),
-                            )
-                        })
-                        .children(list.items.iter().enumerate().map(|(i, item)| {
-                            let id = item.id.clone();
-                            let active = self
-                                .sends
-                                .detail
-                                .as_ref()
-                                .is_some_and(|d| d.summary.id == item.id);
-                            div()
-                                .id(("send-item", i))
-                                .cursor_pointer()
-                                .px(px(10.))
-                                .py(px(9.))
-                                .rounded(px(radius::CONTROL))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.))
-                                .when(active, |el| {
-                                    el.bg(pal.tint(pal.accent_fill))
-                                        .border_1()
-                                        .border_color(pal.tint_border(pal.accent_fill))
-                                })
-                                .when(!active, |el| el.hover(move |s| s.bg(hex(pal.hover))))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .truncate()
-                                        .text_size(px(font::BODY))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(hex(pal.text))
-                                        .child(item.name.clone()),
-                                )
-                                .child(if item.disabled {
-                                    badge("已停用", pal.warning)
-                                } else if item.kind == 1 {
-                                    badge("文件", pal.accent_text)
+            left.child(
+                div()
+                    .px(px(space::M))
+                    .py(px(10.))
+                    .border_b_1()
+                    .border_color(hex(pal.border_subtle))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(font::CAPTION))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(hex(pal.text_secondary))
+                            .child("已创建的分享"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(font::MICRO))
+                            .text_color(hex(pal.text_muted))
+                            .child(format!(
+                                "{} 项{}",
+                                list.items.len(),
+                                if list.failures > 0 {
+                                    format!(" · {} 无法读取", list.failures)
                                 } else {
-                                    badge("文本", pal.info)
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.select_send(id.clone(), cx)
-                                }))
-                        })),
-                )
+                                    String::new()
+                                }
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("send-list-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(8.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .when(list.items.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .py(px(28.))
+                                .text_center()
+                                .text_size(px(font::CAPTION))
+                                .text_color(hex(pal.text_muted))
+                                .child("暂无 Send，点击上方按钮新建"),
+                        )
+                    })
+                    .children(list.items.iter().enumerate().map(|(i, item)| {
+                        let id = item.id.clone();
+                        let active = self
+                            .sends
+                            .detail
+                            .as_ref()
+                            .is_some_and(|d| d.summary.id == item.id);
+                        div()
+                            .id(("send-item", i))
+                            .cursor_pointer()
+                            .h(px(size::ROW))
+                            .flex_shrink_0()
+                            .relative()
+                            .px(px(14.))
+                            .rounded(px(radius::CONTROL))
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .when(active, |el| {
+                                el.bg(hex(pal.selected))
+                                    .child(crate::ui::components::selection_mark())
+                            })
+                            .when(!active, |el| el.hover(move |s| s.bg(hex(pal.row_hover))))
+                            .child(item_monogram(
+                                &item.name,
+                                0,
+                                if item.kind == 1 {
+                                    glyph::ATTACH
+                                } else {
+                                    glyph::SEND
+                                },
+                                size::FAVICON,
+                                7.,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(font::BODY))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(item.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(font::CAPTION))
+                                            .text_color(hex(pal.text_muted))
+                                            .child(format!(
+                                                "{} · {} 删除",
+                                                if item.kind == 1 { "文件" } else { "文本" },
+                                                item.deletion_date
+                                                    .split('T')
+                                                    .next()
+                                                    .unwrap_or_default()
+                                            )),
+                                    ),
+                            )
+                            .when(item.disabled, |el| el.child(badge("已停用", pal.warning)))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.select_send(id.clone(), cx)),
+                            )
+                    })),
+            )
         } else {
-            surface_card()
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .min_h_0()
-                .when(narrow, |el| el.flex_1())
-                .when(!narrow, |el| el.w(px(320.)).flex_shrink_0())
-                .child(
-                    div()
-                        .p(px(space::L))
-                        .text_size(px(font::CAPTION))
-                        .text_color(hex(pal.text_muted))
-                        .child("点击「刷新」加载 Send 列表。"),
-                )
+            left.child(
+                div()
+                    .p(px(space::L))
+                    .text_size(px(font::CAPTION))
+                    .text_color(hex(pal.text_muted))
+                    .child("点击「刷新」加载 Send 列表。"),
+            )
         };
 
         let right_pane = if let Some(editor) = &self.sends.editor {
-            surface_card()
+            div()
                 .id("send-editor-scroll")
                 .flex_1()
                 .min_w_0()
@@ -718,7 +718,7 @@ impl VaultPreview {
                         .top(px(12. * (1. - editor_p)))
                         .opacity(clamp_opacity(editor_p))
                         .w_full()
-                        .max_w(px(680.))
+                        .max_w(px(size::DETAIL_MAX + space::XL * 2.))
                         .mx_auto()
                         .child(
                             card_group(
@@ -919,7 +919,7 @@ impl VaultPreview {
                     text.clone()
                 }
             });
-            surface_card()
+            div()
                 .id("send-detail-scroll")
                 .flex_1()
                 .min_w_0()
@@ -1100,7 +1100,7 @@ impl VaultPreview {
                         }),
                 )
         } else {
-            surface_card()
+            div()
                 .id("send-empty")
                 .flex_1()
                 .min_w_0()
@@ -1111,7 +1111,7 @@ impl VaultPreview {
                 .child(empty_state(
                     glyph::SEND,
                     "选择一个 Send 查看详情",
-                    "或点击右上角创建新的文本 / 文件 Send。",
+                    "也可以在列表上方创建文本或文件分享。",
                 ))
         };
 
@@ -1124,8 +1124,8 @@ impl VaultPreview {
                 .min_h_0()
                 .min_w_0()
                 .flex()
-                .gap(px(space::M))
                 .when(show_list, |el| el.child(left_list))
+                .when(!narrow, |el| el.child(self.pane_splitter(layout, cx)))
                 .when(show_right, |el| el.child(right_pane)),
         )
     }

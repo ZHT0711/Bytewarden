@@ -19,6 +19,43 @@ fn loopback_client(origin: &str, opt_in: bool) -> Client {
 }
 
 #[tokio::test]
+async fn self_hosted_sync_advertises_the_ssh_schema_only_for_get_sync() {
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .expect(3)
+        .mount(&server)
+        .await;
+    let origin = format!("{}/subpath", server.uri());
+    let client = build_auth_client(
+        &custom_auth_server(&origin).unwrap(),
+        Arc::new(DeviceLoginMiddleware::new("synthetic-device".into())),
+    );
+    let config = client.internal.get_api_configurations();
+    let http = &config.api_config.client;
+    for req in [
+        http.get(format!("{origin}/api/sync?excludeDomains=true")),
+        http.post(format!("{origin}/api/sync")),
+        http.get(format!("{origin}/api/ciphers")),
+    ] {
+        req.send().await.unwrap();
+    }
+    let requests = server.received_requests().await.unwrap();
+    for (index, req) in requests.iter().enumerate() {
+        let version = if index == 0 {
+            "2024.12.0"
+        } else {
+            env!("CARGO_PKG_VERSION")
+        };
+        assert_eq!(req.headers["bitwarden-client-version"], version);
+        assert!(req.headers["user-agent"]
+            .to_str()
+            .unwrap()
+            .starts_with("Bytewarden/"));
+    }
+}
+
+#[tokio::test]
 async fn opted_in_loopback_identity_and_api_keep_default_headers_and_reach_the_service() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))

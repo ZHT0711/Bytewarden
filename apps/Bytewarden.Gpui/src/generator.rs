@@ -39,14 +39,18 @@ struct UsernameFields {
     website: Entity<Input>,
 }
 
+const HISTORY_TTL: Duration = Duration::from_secs(10 * 60);
+
 struct HistoryEntry {
-    value: Zeroizing<String>,
+    value: desktop::HistorySecret,
+    id: uuid::Uuid,
+    expires: Instant,
     kind: &'static str,
     time: String,
 }
 
 #[derive(Default)]
-struct History(VecDeque<HistoryEntry>);
+struct History(VecDeque<HistoryEntry>, Option<Task<()>>);
 
 impl History {
     fn record(&mut self, value: &str, kind: &'static str) {
@@ -54,21 +58,38 @@ impl History {
             || self
                 .0
                 .front()
-                .is_some_and(|entry| entry.value.as_str() == value)
+                .filter(|entry| entry.expires > Instant::now())
+                .and_then(|entry| entry.value.open().ok())
+                .is_some_and(|last| last.as_str() == value)
         {
             return;
         }
+        let Ok(value) = desktop::HistorySecret::seal(value) else {
+            return;
+        };
         if self.0.len() == MAX_HISTORY {
-            self.0.pop_back(); // Zeroizing drops the evicted credential.
+            self.0.pop_back();
         }
         self.0.push_front(HistoryEntry {
-            value: Zeroizing::new(value.to_owned()),
+            value,
+            id: uuid::Uuid::new_v4(),
+            expires: Instant::now() + HISTORY_TTL,
             kind,
             time: chrono::Local::now().format("%H:%M:%S").to_string(),
         });
     }
 
+    fn recover(&self, id: uuid::Uuid, now: Instant) -> Option<Zeroizing<String>> {
+        self.0
+            .iter()
+            .find(|e| e.id == id && e.expires > now)?
+            .value
+            .open()
+            .ok()
+    }
+
     fn clear(&mut self) {
+        self.1 = None;
         self.0.clear();
     }
 }
@@ -669,6 +690,35 @@ impl Drop for Generator {
 }
 
 impl VaultPreview {
+    pub(super) fn remember_generated(
+        &mut self,
+        value: &str,
+        kind: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        self.generator.history.record(value, kind);
+        self.schedule_history_expiry(cx);
+        cx.notify();
+    }
+
+    fn schedule_history_expiry(&mut self, cx: &mut Context<Self>) {
+        let Some(last) = self.generator.history.0.back() else {
+            return;
+        };
+        let delay = last.expires.saturating_duration_since(Instant::now());
+        let clock = cx.background_executor().clone();
+        self.generator.history.1 = Some(cx.spawn(async move |view, app| {
+            clock.timer(delay).await;
+            let _ = view.update(app, |this, cx| {
+                let now = Instant::now();
+                this.generator.history.0.retain(|e| e.expires > now);
+                this.generator.rendered_secrets.clear();
+                this.schedule_history_expiry(cx);
+                cx.notify();
+            });
+        }));
+    }
+
     pub(super) fn flush_generator_preferences(&mut self, cx: &mut Context<Self>) {
         let value = {
             let field = self.generator.separator.read(cx);
@@ -831,7 +881,7 @@ impl VaultPreview {
                 }
                 match result {
                     Ok((value, strength)) => {
-                        this.generator.history.record(&value, kind);
+                        this.remember_generated(&value, kind, cx);
                         this.generator.result = Some(value);
                         this.generator.strength = strength;
                         this.generator.breach_state = Default::default();
@@ -1250,7 +1300,7 @@ impl VaultPreview {
             tokens::{font, glyph, space},
         };
         let pal = theme::palette();
-        card_group("生成历史记录（仅本次会话）", Some(glyph::HISTORY))
+        card_group("生成历史（保留 10 分钟，锁定即清空）", Some(glyph::HISTORY))
             .child(
                 div()
                     .px(px(space::L))
@@ -1294,7 +1344,8 @@ impl VaultPreview {
                             .iter()
                             .enumerate()
                             .map(|(i, entry)| {
-                                let tag = format!("gen-hist-{i}");
+                                let id = entry.id;
+                                let tag = format!("gen-hist-{id}");
                                 let copied = self.ui.is_recently_copied(&tag, now);
                                 let kind_label = entry.kind;
                                 let is_last = i + 1 == self.generator.history.0.len();
@@ -1322,7 +1373,11 @@ impl VaultPreview {
                                                     .overflow_x_scroll()
                                                     .child(password_colored(
                                                         &self.generator.rendered_secrets,
-                                                        &entry.value,
+                                                        &self
+                                                            .generator
+                                                            .history
+                                                            .recover(id, Instant::now())
+                                                            .unwrap_or_default(),
                                                         13.5,
                                                     )),
                                             )
@@ -1359,10 +1414,11 @@ impl VaultPreview {
                                         .child(if copied { "已复制" } else { "复制" })
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
-                                                if let Some(entry) = this.generator.history.0.get(i)
+                                                if let Some(value) = this
+                                                    .generator
+                                                    .history
+                                                    .recover(id, Instant::now())
                                                 {
-                                                    let value =
-                                                        Zeroizing::new(entry.value.to_string());
                                                     this.copy_protected_labeled(
                                                         value, &tag, kind_label, cx,
                                                     );
@@ -1375,13 +1431,84 @@ impl VaultPreview {
             )
     }
 
-    pub(super) fn generator(&self, now: Instant, cx: &Context<Self>) -> gpui::Div {
+    pub(super) fn close_generator(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        // Use the normal page transition so generated values and pending jobs
+        // are revoked in exactly the same way as sidebar navigation.
+        self.open_page(self.generator_return, cx);
+        self.focus.focus(window);
+    }
+
+    pub(super) fn generator_dialog(&self, now: Instant, cx: &Context<Self>) -> gpui::Div {
+        use crate::theme::{self, hex};
+        use crate::ui::{
+            components::{elevated_card, icon_btn},
+            tokens::{font, glyph, space},
+        };
+        let pal = theme::palette();
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(hex(pal.list))
+            .p(px(space::L))
+            .child(
+                elevated_card()
+                    .debug_selector(|| "generator-dialog".into())
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .max_w(px(512.))
+                    .max_h(gpui::relative(1.))
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_shrink_0()
+                            .px(px(space::L))
+                            .h(px(52.))
+                            .border_b_1()
+                            .border_color(hex(pal.border_subtle))
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_size(px(font::BODY_LG))
+                                    .child("密码生成器"),
+                            )
+                            .child(
+                                icon_btn(
+                                    "close-generator",
+                                    glyph::CLOSE,
+                                    "关闭生成器",
+                                    Some("Esc"),
+                                )
+                                .debug_selector(|| "close-generator".into())
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| this.close_generator(window, cx),
+                                )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("generator-scroll")
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(self.generator(now, cx)),
+                    ),
+            )
+    }
+
+    fn generator(&self, now: Instant, cx: &Context<Self>) -> gpui::Div {
         use crate::theme::{self, hex};
         use crate::ui::{
             components::{
-                BtnVariant, btn, card_group, glyph_icon, info_bar, password_colored,
-                rotating_refresh_icon, segmented_track, strength_meter, surface_card,
-                toggle_switch_animated,
+                BtnVariant, btn, glyph_icon, info_bar, password_colored, rotating_refresh_icon,
+                segmented_track, strength_meter, surface_card, toggle_switch_animated,
             },
             spring::clamp_opacity,
             toast::ToastKind,
@@ -1422,29 +1549,72 @@ impl VaultPreview {
         div()
             .flex()
             .flex_col()
-            .gap(px(space::L))
+            .gap(px(space::M))
             .w_full()
-            .max_w(px(760.))
-            .mx_auto()
-            .p(px(space::XL))
+            .p(px(space::L))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
+                segmented_track(3, mode_pos).children(
+                    [
+                        (false, false, "密码"),
+                        (true, false, "密码短语"),
+                        (false, true, "用户名"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (phrase, username, label))| {
+                        let selected = mode_index == i;
                         div()
-                            .text_size(px(font::SUBTITLE))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(hex(pal.text))
-                            .child("密码生成器"),
-                    )
-                    .child(
-                        div()
+                            .id(("generator-mode", i))
+                            .relative()
+                            .cursor_pointer()
+                            .flex_1()
+                            .h(px(30.))
+                            .rounded(px(radius::CONTROL))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .text_size(px(font::CAPTION))
-                            .text_color(hex(pal.text_secondary))
-                            .child("调用官方 Rust SDK 安全生成高强度密码、密码短语与用户名。"),
-                    ),
+                            .font_weight(if selected {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(hex(if selected {
+                                pal.accent_text
+                            } else {
+                                pal.text_secondary
+                            }))
+                            .when(!selected, |el| {
+                                el.hover(move |s| s.text_color(hex(pal.text)))
+                            })
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.generator.options.phrase != phrase
+                                    || this.generator.username != username
+                                {
+                                    let prev = if this.generator.username {
+                                        2
+                                    } else if this.generator.options.phrase {
+                                        1
+                                    } else {
+                                        0
+                                    };
+                                    this.generator.options.phrase = phrase;
+                                    this.generator.username = username;
+                                    this.ui.animate_segmented(
+                                        ElementId::Name("generator-mode-seg".into()),
+                                        prev,
+                                        i,
+                                        this.animate,
+                                    );
+                                    if username {
+                                        this.ensure_username_fields(cx);
+                                    }
+                                    this.schedule_generation(cx);
+                                }
+                            }))
+                    }),
+                ),
             )
             // Hero Output Card with syntax coloring and strength bar.
             .child(
@@ -1456,14 +1626,11 @@ impl VaultPreview {
                     .child(
                         div()
                             .id("generator-result")
+                            .debug_selector(|| "generator-result".into())
                             .overflow_x_scroll()
-                            .p(px(space::L))
+                            .py(px(4.))
                             .w_full()
                             .min_w_0()
-                            .rounded(px(radius::CONTROL))
-                            .bg(hex(pal.layer))
-                            .border_1()
-                            .border_color(hex(pal.border_subtle))
                             .child(
                                 div()
                                     .relative()
@@ -1478,7 +1645,7 @@ impl VaultPreview {
                                         None => div()
                                             .text_size(px(font::BODY))
                                             .text_color(hex(pal.text_muted))
-                                            .child(format!("点击下方「生成{kind}」")),
+                                            .child(format!("选择下方选项，生成{kind}")),
                                     }),
                             ),
                     )
@@ -1566,15 +1733,20 @@ impl VaultPreview {
                                     hex(if self.generator.result.is_some() {
                                         pal.text
                                     } else {
-                                        pal.on_accent
+                                        0xffffff
                                     })
                                     .into(),
                                 ))
-                                .child(format!("重新生成{kind}"))
+                                .child(if self.generator.result.is_some() {
+                                    "重新生成".into()
+                                } else {
+                                    format!("生成{kind}")
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| this.generate(cx))),
                             )
                             .child(
                                 btn("clear-generated", BtnVariant::Subtle)
+                                    .px(px(6.))
                                     .child("清空")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.generator.cancel_generation();
@@ -1590,6 +1762,7 @@ impl VaultPreview {
                                     );
                                     bar.child(
                                         btn("check-gen-breach", BtnVariant::Subtle)
+                                            .px(px(6.))
                                             .when(checking, |b| b.opacity(0.5))
                                             .child(glyph_icon(glyph::SHIELD, 13.))
                                             .child(if checking {
@@ -1605,238 +1778,152 @@ impl VaultPreview {
                             ),
                     ),
             )
-            // Options Card.
             .child(
-                card_group("生成选项", Some(glyph::KEY)).child(
-                    div()
-                        .p(px(space::L))
-                        .flex()
-                        .flex_col()
-                        .gap(px(space::M))
-                        .child(
-                            segmented_track(3, mode_pos).children(
-                                [
-                                    (false, false, "密码"),
-                                    (true, false, "密码短语"),
-                                    (false, true, "用户名"),
-                                ]
-                                .into_iter()
-                                .enumerate()
-                                .map(
-                                    |(i, (phrase, username, label))| {
-                                        let selected = mode_index == i;
-                                        div()
-                                            .id(("generator-mode", i))
-                                            .relative()
-                                            .cursor_pointer()
-                                            .flex_1()
-                                            .h(px(30.))
-                                            .rounded(px(radius::CONTROL))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(font::CAPTION))
-                                            .font_weight(if selected {
-                                                gpui::FontWeight::SEMIBOLD
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S))
+                    .when(!settings.phrase && !self.generator.username, |el| {
+                        el.child(self.generator_count(Count::Length, cx))
+                            .child(
+                                div().flex().flex_wrap().gap(px(6.)).children(
+                                    [
+                                        (UPPERCASE, "A-Z", "大写字母"),
+                                        (LOWERCASE, "a-z", "小写字母"),
+                                        (NUMBERS, "0-9", "数字"),
+                                        (SPECIAL, "!@#", "特殊字符"),
+                                        (
+                                            AVOID_AMBIGUOUS,
+                                            "排除易混淆字符",
+                                            "排除 0/O 和 1/l/I 等易混淆字符",
+                                        ),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(
+                                        |(i, (flag, label, tip))| {
+                                            let on = settings.flags & flag != 0;
+                                            let variant = if on {
+                                                BtnVariant::Tinted
                                             } else {
-                                                gpui::FontWeight::NORMAL
-                                            })
-                                            .text_color(hex(if selected {
-                                                pal.accent_text
-                                            } else {
-                                                pal.text_secondary
-                                            }))
-                                            .when(!selected, |el| {
-                                                el.hover(move |s| s.text_color(hex(pal.text)))
-                                            })
-                                            .child(label)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if this.generator.options.phrase != phrase
-                                                    || this.generator.username != username
-                                                {
-                                                    let prev = if this.generator.username {
-                                                        2
-                                                    } else if this.generator.options.phrase {
-                                                        1
-                                                    } else {
-                                                        0
-                                                    };
-                                                    this.generator.options.phrase = phrase;
-                                                    this.generator.username = username;
-                                                    this.ui.animate_segmented(
-                                                        ElementId::Name(
-                                                            "generator-mode-seg".into(),
-                                                        ),
-                                                        prev,
-                                                        i,
-                                                        this.animate,
-                                                    );
-                                                    if username {
-                                                        this.ensure_username_fields(cx);
-                                                    }
+                                                BtnVariant::Secondary
+                                            };
+                                            btn(("generator-flag", i), variant)
+                                                .px(px(9.))
+                                                .h(px(28.))
+                                                .text_size(px(font::CAPTION))
+                                                .when(on, |el| {
+                                                    el.child(glyph_icon(glyph::CHECK, 10.))
+                                                })
+                                                .child(label)
+                                                .tooltip(move |_, cx| {
+                                                    crate::ui::components::make_tooltip(
+                                                        tip, None, cx,
+                                                    )
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.generator
+                                                        .options
+                                                        .toggle_password_flag(flag);
                                                     this.schedule_generation(cx);
-                                                }
-                                            }))
-                                    },
+                                                }))
+                                        },
+                                    ),
                                 ),
-                            ),
-                        )
-                        .when(!settings.phrase && !self.generator.username, |el| {
-                            el.child(self.generator_count(Count::Length, cx))
-                                .child(
-                                    div().flex().flex_col().gap(px(6.)).children(
-                                        [
-                                            (UPPERCASE, "大写字母 (A-Z)"),
-                                            (LOWERCASE, "小写字母 (a-z)"),
-                                            (NUMBERS, "数字 (0-9)"),
-                                            (SPECIAL, "特殊字符 (!@#$%^&*)"),
-                                            (AVOID_AMBIGUOUS, "避免易混淆字符 (0/O, 1/l/I)"),
-                                        ]
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(
-                                            |(i, (flag, label))| {
-                                                let on = settings.flags & flag != 0;
-                                                let prog = self.ui.toggle_progress(
-                                                    &("generator-flag", i).into(),
-                                                    on,
-                                                    now,
-                                                    self.animate,
+                            )
+                            .child(self.generator_count(Count::Numbers, cx))
+                            .child(self.generator_count(Count::Special, cx))
+                    })
+                    .when(settings.phrase && !self.generator.username, |el| {
+                        let cap_p = self.ui.toggle_progress(
+                            &ElementId::Name("generator-capitalize".into()),
+                            settings.capitalize,
+                            now,
+                            self.animate,
+                        );
+                        let num_p = self.ui.toggle_progress(
+                            &ElementId::Name("generator-number".into()),
+                            settings.include_number,
+                            now,
+                            self.animate,
+                        );
+                        el.child(self.generator_count(Count::Words, cx))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .text_size(px(font::CAPTION))
+                                            .text_color(hex(pal.text_secondary))
+                                            .child("单词分隔符（最多 16 个字符）"),
+                                    )
+                                    .child(self.generator.separator.clone()),
+                            )
+                            .child(
+                                div()
+                                    .py(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child("每个单词首字母大写")
+                                    .child(
+                                        toggle_switch_animated(
+                                            "generator-capitalize",
+                                            settings.capitalize,
+                                            cap_p,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.generator.options.capitalize =
+                                                    !this.generator.options.capitalize;
+                                                let next = this.generator.options.capitalize;
+                                                this.ui.animate_toggle(
+                                                    "generator-capitalize",
+                                                    next,
+                                                    this.animate,
                                                 );
-                                                div()
-                                                    .py(px(4.))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(font::BODY))
-                                                            .text_color(hex(pal.text))
-                                                            .child(label),
-                                                    )
-                                                    .child(
-                                                        toggle_switch_animated(
-                                                            ("generator-flag", i),
-                                                            on,
-                                                            prog,
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.generator
-                                                                    .options
-                                                                    .toggle_password_flag(flag);
-                                                                let next =
-                                                                    this.generator.options.flags
-                                                                        & flag
-                                                                        != 0;
-                                                                this.ui.animate_toggle(
-                                                                    ("generator-flag", i),
-                                                                    next,
-                                                                    this.animate,
-                                                                );
-                                                                this.schedule_generation(cx);
-                                                            },
-                                                        )),
-                                                    )
-                                            },
+                                                this.schedule_generation(cx);
+                                            }),
                                         ),
                                     ),
-                                )
-                                .child(self.generator_count(Count::Numbers, cx))
-                                .child(self.generator_count(Count::Special, cx))
-                        })
-                        .when(settings.phrase && !self.generator.username, |el| {
-                            let cap_p = self.ui.toggle_progress(
-                                &ElementId::Name("generator-capitalize".into()),
-                                settings.capitalize,
-                                now,
-                                self.animate,
-                            );
-                            let num_p = self.ui.toggle_progress(
-                                &ElementId::Name("generator-number".into()),
-                                settings.include_number,
-                                now,
-                                self.animate,
-                            );
-                            el.child(self.generator_count(Count::Words, cx))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(5.))
-                                        .child(
-                                            div()
-                                                .text_size(px(font::CAPTION))
-                                                .text_color(hex(pal.text_secondary))
-                                                .child("单词分隔符（最多 16 个字符）"),
+                            )
+                            .child(
+                                div()
+                                    .py(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child("包含一个数字")
+                                    .child(
+                                        toggle_switch_animated(
+                                            "generator-number",
+                                            settings.include_number,
+                                            num_p,
                                         )
-                                        .child(self.generator.separator.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .py(px(4.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child("每个单词首字母大写")
-                                        .child(
-                                            toggle_switch_animated(
-                                                "generator-capitalize",
-                                                settings.capitalize,
-                                                cap_p,
-                                            )
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.generator.options.capitalize =
-                                                        !this.generator.options.capitalize;
-                                                    let next = this.generator.options.capitalize;
-                                                    this.ui.animate_toggle(
-                                                        "generator-capitalize",
-                                                        next,
-                                                        this.animate,
-                                                    );
-                                                    this.schedule_generation(cx);
-                                                }),
-                                            ),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.generator.options.include_number =
+                                                    !this.generator.options.include_number;
+                                                let next = this.generator.options.include_number;
+                                                this.ui.animate_toggle(
+                                                    "generator-number",
+                                                    next,
+                                                    this.animate,
+                                                );
+                                                this.schedule_generation(cx);
+                                            }),
                                         ),
-                                )
-                                .child(
-                                    div()
-                                        .py(px(4.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child("包含一个数字")
-                                        .child(
-                                            toggle_switch_animated(
-                                                "generator-number",
-                                                settings.include_number,
-                                                num_p,
-                                            )
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.generator.options.include_number =
-                                                        !this.generator.options.include_number;
-                                                    let next =
-                                                        this.generator.options.include_number;
-                                                    this.ui.animate_toggle(
-                                                        "generator-number",
-                                                        next,
-                                                        this.animate,
-                                                    );
-                                                    this.schedule_generation(cx);
-                                                }),
-                                            ),
-                                        ),
-                                )
-                        })
-                        .when(self.generator.username, |el| {
-                            el.child(self.username_options(now, cx))
-                        })
-                        .when_some(self.generator.error, |el, message| {
-                            el.child(info_bar(ToastKind::Warning, message))
-                        }),
-                ),
+                                    ),
+                            )
+                    })
+                    .when(self.generator.username, |el| {
+                        el.child(self.username_options(now, cx))
+                    })
+                    .when_some(self.generator.error, |el, message| {
+                        el.child(info_bar(ToastKind::Warning, message))
+                    }),
             )
             .when(!self.generator.history.0.is_empty(), |el| {
                 el.child(self.generator_history(now, cx))
@@ -1861,11 +1948,19 @@ mod tests {
             history.record(&format!("synthetic-{index}"), "密码");
         }
         assert_eq!(history.0.len(), MAX_HISTORY);
-        assert_eq!(history.0.front().unwrap().value.as_str(), "synthetic-61");
-        assert_eq!(history.0.back().unwrap().value.as_str(), "synthetic-12");
+        let newest = history.0.front().unwrap();
+        assert_eq!(newest.value.open().unwrap().as_str(), "synthetic-61");
+        assert!(history.recover(newest.id, newest.expires).is_none());
+        assert_eq!(
+            history.0.back().unwrap().value.open().unwrap().as_str(),
+            "synthetic-12"
+        );
         history.record("synthetic-61", "密码");
         assert_eq!(history.0.len(), MAX_HISTORY);
-        assert_eq!(history.0.back().unwrap().value.as_str(), "synthetic-12");
+        assert_eq!(
+            history.0.back().unwrap().value.open().unwrap().as_str(),
+            "synthetic-12"
+        );
         history.clear();
         assert!(history.0.is_empty());
     }

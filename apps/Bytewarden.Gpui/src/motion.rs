@@ -1,36 +1,68 @@
 use std::time::{Duration, Instant};
 
-pub const RAIL: f32 = 48.;
-pub const PANEL: f32 = 216.;
-pub const VAULT_COMPACT_WIDTH: f32 = 720.;
-pub const NAV_MINIMAL_MAX_WIDTH: f32 = 640.;
-pub const NAV_COMPACT_MAX_WIDTH: f32 = 1008.;
-pub const SIDEBAR_OPEN_TIME: Duration = Duration::from_millis(350);
-pub const SIDEBAR_CLOSE_TIME: Duration = Duration::from_millis(120);
+use crate::ui::tokens::size;
+
+pub const PANEL: f32 = 228.;
+pub const SIDEBAR_OPEN_TIME: Duration = Duration::from_millis(230);
+pub const SIDEBAR_CLOSE_TIME: Duration = Duration::from_millis(180);
 pub const CONTENT_TIME: Duration = Duration::from_millis(167);
 
-/// Match NavigationView Auto's minimal / compact / expanded width breakpoints.
+/// Choose panes from the window, never the animated rail width. Opening the
+/// drawer must not hide the item being viewed, even right at a breakpoint.
 pub fn nav_compact(viewport_width: gpui::Pixels) -> bool {
-    viewport_width < gpui::px(NAV_COMPACT_MAX_WIDTH)
+    viewport_width < gpui::px(860.)
 }
 
-pub fn nav_minimal(viewport_width: gpui::Pixels) -> bool {
-    viewport_width <= gpui::px(NAV_MINIMAL_MAX_WIDTH)
+pub fn vault_compact(viewport_width: gpui::Pixels) -> bool {
+    viewport_width < gpui::px(640.)
 }
 
-/// HomePage switches to its single-column VisualState when its outer Grid is
-/// below 720 DIP; the viewport width must also exclude the reserved nav pane.
-pub fn vault_compact(viewport_width: gpui::Pixels, sidebar_width: f32) -> bool {
-    viewport_width - gpui::px(sidebar_width) < gpui::px(VAULT_COMPACT_WIDTH)
+#[derive(Clone, Copy, Debug)]
+pub struct VaultLayout {
+    pub single: bool,
+    pub list_width: f32,
+    pub detail_width: f32,
+    pub show_menu: bool,
 }
 
-/// The pane can overlay the page while reserving only its compact rail. Keep
-/// this separate from the animated width so opening never changes page layout.
+impl VaultLayout {
+    pub fn new(viewport: gpui::Pixels, reserved: f32, preferred: f32) -> Self {
+        let width = f32::from(viewport);
+        let single = vault_compact(viewport);
+        let available = width - reserved;
+        let list_width = if single {
+            width
+        } else {
+            Self::constrain(viewport, reserved, preferred)
+        };
+        Self {
+            single,
+            list_width,
+            detail_width: if single {
+                width
+            } else {
+                available - list_width - size::SPLITTER
+            },
+            show_menu: reserved < 1.,
+        }
+    }
+
+    /// A temporary squeeze must not overwrite the width saved by a real drag.
+    pub fn constrain(viewport: gpui::Pixels, reserved: f32, preferred: f32) -> f32 {
+        let min = if nav_compact(viewport) {
+            size::LIST_MIN
+        } else {
+            264.
+        };
+        let max = (f32::from(viewport) - reserved - size::DETAIL_MIN - size::SPLITTER)
+            .clamp(min, size::LIST_MAX);
+        preferred.clamp(min, max)
+    }
+}
+
 pub struct NavigationFrame {
     pub width: f32,
     pub reserved_width: f32,
-    /// Minimal-mode items slide from offscreen; the compact rail stays fixed.
-    pub content_offset: f32,
     pub overlay: bool,
     pub animating: bool,
 }
@@ -40,6 +72,7 @@ pub struct Sidebar {
     wide_collapsed: bool,
     compact_expanded: bool,
     current: Option<Tween>,
+    was_compact: Option<bool>,
 }
 
 impl Sidebar {
@@ -51,39 +84,24 @@ impl Sidebar {
         }
     }
 
-    pub fn frame(
-        &mut self,
-        compact: bool,
-        minimal: bool,
-        now: Instant,
-        animate: bool,
-    ) -> NavigationFrame {
-        let (width, animating) = self.width(compact, minimal, now, animate);
-        let closed_width = if minimal { 0. } else { RAIL };
+    pub fn frame(&mut self, compact: bool, now: Instant, animate: bool) -> NavigationFrame {
+        // Snap at a mode change: a closing drawer cannot briefly reserve 228 DIP
+        // or obscure the content after resizing across the breakpoint.
+        if self.was_compact.replace(compact) != Some(compact) {
+            self.current = None;
+            self.compact_expanded = false;
+        }
+        let (width, animating) = self.width(compact, now, animate);
         NavigationFrame {
             width,
-            reserved_width: if compact { closed_width } else { width },
-            content_offset: if minimal { width - PANEL } else { 0. },
-            overlay: compact && width > closed_width + 0.1,
+            reserved_width: if compact { 0. } else { width },
+            overlay: compact && width > 0.1,
             animating,
         }
     }
 
-    pub fn width(
-        &mut self,
-        compact: bool,
-        minimal: bool,
-        now: Instant,
-        animate: bool,
-    ) -> (f32, bool) {
-        let expanded = self.expanded(compact);
-        let target = if expanded {
-            PANEL
-        } else if minimal {
-            0.
-        } else {
-            RAIL
-        };
+    fn width(&mut self, compact: bool, now: Instant, animate: bool) -> (f32, bool) {
+        let target = if self.expanded(compact) { PANEL } else { 0. };
         let Some(previous) = self.current else {
             self.current = Some(Tween::settled(target, now));
             return (target, false);
@@ -221,131 +239,97 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vault_layout_matches_the_winui_outer_grid_breakpoint() {
-        // HomePage measures the outer Grid: 720 DIP plus the active NavigationView pane.
-        assert!(vault_compact(gpui::px(935.), PANEL));
-        assert!(!vault_compact(gpui::px(936.), PANEL));
-        assert!(vault_compact(gpui::px(767.), RAIL));
-        assert!(!vault_compact(gpui::px(768.), RAIL));
-        // 800 DIP with the compact rail leaves 752 DIP for HomePage: keep both panes.
-        assert!(!vault_compact(gpui::px(800.), RAIL));
-    }
-
-    #[test]
-    fn winui_navigationview_auto_breakpoints_are_preserved() {
-        assert!(nav_minimal(gpui::px(640.)));
-        assert!(!nav_minimal(gpui::px(641.)));
-        assert!(nav_compact(gpui::px(1007.)));
-        assert!(!nav_compact(gpui::px(1008.)));
+    fn pane_breakpoints_and_resize_preserve_the_detail_column() {
+        for width in [420, 639, 640, 641, 800, 859, 860, 861, 1120, 1600] {
+            let viewport = gpui::px(width as f32);
+            assert_eq!(nav_compact(viewport), width < 860);
+            assert_eq!(vault_compact(viewport), width < 640);
+            for reserved in [0., if width >= 860 { PANEL } else { 0. }] {
+                for preferred in [120., 248., 304., 460., 520.] {
+                    let layout = VaultLayout::new(viewport, reserved, preferred);
+                    if width < 640 {
+                        assert_eq!(layout.list_width, width as f32);
+                        assert_eq!(layout.detail_width, width as f32);
+                    } else {
+                        assert!(layout.detail_width >= size::DETAIL_MIN);
+                        assert!((size::LIST_MIN..=size::LIST_MAX).contains(&layout.list_width));
+                        assert_eq!(
+                            reserved + layout.list_width + size::SPLITTER + layout.detail_width,
+                            width as f32
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            VaultLayout::new(gpui::px(860.), PANEL, 304.).list_width,
+            304.
+        );
+        assert_eq!(
+            VaultLayout::new(gpui::px(860.), PANEL, 460.).list_width,
+            311.
+        );
     }
 
     #[test]
     fn sidebar_animates_and_reverses_from_its_current_position() {
         let mut bar = Sidebar::default();
         let now = Instant::now();
-        assert_eq!(bar.width(false, false, now, true), (PANEL, false));
+        let open = bar.frame(false, now, true);
+        assert_eq!((open.width, open.reserved_width), (PANEL, PANEL));
         bar.toggle(false);
-        assert_eq!(bar.width(false, false, now, true), (PANEL, true));
+        assert!(bar.frame(false, now, true).animating);
         let middle = now + SIDEBAR_CLOSE_TIME / 2;
-        let (width, active) = bar.width(false, false, middle, true);
-        assert!(active && (RAIL..PANEL).contains(&width));
-        assert!((width - (PANEL + (RAIL - PANEL) * navigation_curve(0.5))).abs() < 0.001);
+        let closing = bar.frame(false, middle, true);
+        assert!(closing.animating && (0.0..PANEL).contains(&closing.width));
+        assert_eq!(closing.width, closing.reserved_width);
+        assert!((closing.width - PANEL * (1. - navigation_curve(0.5))).abs() < 0.001);
         bar.toggle(false);
-        assert_eq!(bar.width(false, false, middle, true), (width, true));
+        assert_eq!(bar.frame(false, middle, true).width, closing.width);
         assert_eq!(
-            bar.width(false, false, middle + SIDEBAR_OPEN_TIME, true),
-            (PANEL, false)
+            bar.frame(false, middle + SIDEBAR_OPEN_TIME, true).width,
+            PANEL
         );
     }
 
     #[test]
-    fn compact_wide_and_minimal_pane_preferences_remain_independent() {
-        let mut bar = Sidebar::default();
-        let now = Instant::now();
-        assert_eq!(bar.width(false, false, now, false), (PANEL, false));
-        assert_eq!(bar.width(true, false, now, false), (RAIL, false));
-        assert_eq!(bar.width(true, true, now, false), (0., false));
-        bar.toggle(true);
-        assert_eq!(bar.width(true, false, now, false), (PANEL, false));
-        assert_eq!(bar.width(true, true, now, false), (PANEL, false));
-        bar.toggle(false);
-        assert_eq!(bar.width(false, false, now, false), (RAIL, false));
-        assert_eq!(bar.width(true, true, now, false), (PANEL, false));
-        bar.toggle(true);
-        assert_eq!(bar.width(true, true, now, false), (0., false));
-    }
-
-    #[test]
-    fn compact_overlay_keeps_page_width_through_open_close_and_reversal() {
+    fn drawer_never_moves_content_and_dismissal_can_reverse_in_flight() {
         let now = Instant::now();
         let mut bar = Sidebar::default();
-        let closed = bar.frame(true, false, now, true);
-        assert_eq!((closed.width, closed.reserved_width), (48., 48.));
+        let closed = bar.frame(true, now, true);
+        assert_eq!((closed.width, closed.reserved_width), (0., 0.));
         assert!(!closed.overlay && !closed.animating);
         bar.toggle(true);
-        bar.frame(true, false, now, true);
+        bar.frame(true, now, true);
         let middle = now + SIDEBAR_OPEN_TIME / 2;
-        let open = bar.frame(true, false, middle, true);
-        assert!(open.overlay && open.animating);
-        assert_eq!(open.reserved_width, 48.);
-        assert!(!vault_compact(gpui::px(800.), open.reserved_width));
-        assert!((48.0..216.0).contains(&open.width));
+        let open = bar.frame(true, middle, true);
+        assert!(open.overlay && open.animating && (0.0..PANEL).contains(&open.width));
+        assert_eq!(open.reserved_width, 0.);
         assert!(bar.dismiss());
-        assert!(!bar.dismiss()); // Repeated dismissal cannot reopen an exiting pane.
-        let reversed = bar.frame(true, false, middle, true);
-        assert_eq!(reversed.width, open.width);
-        let closed = bar.frame(true, false, middle + SIDEBAR_CLOSE_TIME, true);
-        assert_eq!((closed.width, closed.reserved_width), (48., 48.));
-        assert!(!closed.overlay && !closed.animating);
-        bar.toggle(true);
-        let no_motion = bar.frame(true, false, middle, false);
-        assert_eq!((no_motion.width, no_motion.reserved_width), (216., 48.));
-        assert!(no_motion.overlay && !no_motion.animating);
-    }
-
-    #[test]
-    fn minimal_overlay_reserves_no_page_width_and_settles_without_frames() {
-        let now = Instant::now();
-        let mut bar = Sidebar::default();
-        assert_eq!(bar.frame(true, true, now, false).reserved_width, 0.);
-        bar.toggle(true);
-        let open = bar.frame(true, true, now, false);
-        assert_eq!((open.width, open.reserved_width), (216., 0.));
-        assert!(open.overlay && !open.animating);
-        bar.dismiss();
-        let closed = bar.frame(true, true, now, false);
+        assert!(!bar.dismiss());
+        assert_eq!(bar.frame(true, middle, true).width, open.width);
+        let closed = bar.frame(true, middle + SIDEBAR_CLOSE_TIME, true);
         assert_eq!((closed.width, closed.reserved_width), (0., 0.));
         assert!(!closed.overlay && !closed.animating);
     }
 
     #[test]
-    fn minimal_items_slide_while_compact_items_keep_their_position() {
+    fn crossing_drawer_breakpoint_restores_wide_preference_without_ghost_rail() {
         let now = Instant::now();
-        let mut minimal = Sidebar::default();
-        let closed = minimal.frame(true, true, now, true);
-        assert_eq!(closed.content_offset, -PANEL);
-        minimal.toggle(true);
-        minimal.frame(true, true, now, true);
-        let middle = now + Duration::from_millis(40);
-        let entering = minimal.frame(true, true, middle, true);
-        assert!(entering.content_offset > -PANEL && entering.content_offset < 0.);
-        // The translated right edge and the clip boundary move together.
-        assert_eq!(entering.content_offset + PANEL, entering.width);
-        assert_eq!(entering.reserved_width, 0.);
-        minimal.dismiss();
-        let reversal = minimal.frame(true, true, middle, true);
-        assert_eq!(reversal.content_offset, entering.content_offset);
-        let closed = minimal.frame(true, true, middle + SIDEBAR_CLOSE_TIME, true);
-        assert_eq!(closed.content_offset, -PANEL);
-        assert!(!closed.animating && !closed.overlay);
-
-        let mut compact = Sidebar::default();
-        compact.frame(true, false, now, true);
-        compact.toggle(true);
-        compact.frame(true, false, now, true);
-        assert_eq!(compact.frame(true, false, middle, true).content_offset, 0.);
-        minimal.toggle(true);
-        assert_eq!(minimal.frame(true, true, middle, false).content_offset, 0.);
+        let mut bar = Sidebar::default();
+        bar.frame(false, now, false);
+        bar.toggle(false);
+        assert_eq!(bar.frame(false, now, false).reserved_width, 0.);
+        assert_eq!(bar.frame(true, now, true).width, 0.);
+        bar.toggle(true);
+        let drawer = bar.frame(true, now, false);
+        assert_eq!((drawer.width, drawer.reserved_width), (PANEL, 0.));
+        assert!(!drawer.animating && drawer.overlay);
+        assert_eq!(bar.frame(false, now, true).width, 0.);
+        assert_eq!(bar.frame(true, now, true).width, 0.);
+        bar.frame(false, now, false);
+        bar.toggle(false);
+        assert_eq!(bar.frame(false, now, false).width, PANEL);
     }
 
     #[test]
@@ -358,15 +342,15 @@ mod tests {
             assert!((navigation_curve(x) - y).abs() < 0.000002, "s={s}");
         }
         let now = Instant::now();
-        let opening = Tween::navigation(RAIL, PANEL, now);
-        let closing = Tween::navigation(PANEL, RAIL, now);
+        let opening = Tween::navigation(0., PANEL, now);
+        let closing = Tween::navigation(PANEL, 0., now);
         assert!(
             opening
                 .sample(now + SIDEBAR_OPEN_TIME - Duration::from_nanos(1))
                 .1
         );
         assert_eq!(opening.sample(now + SIDEBAR_OPEN_TIME), (PANEL, false));
-        assert_eq!(closing.sample(now + SIDEBAR_CLOSE_TIME), (RAIL, false));
+        assert_eq!(closing.sample(now + SIDEBAR_CLOSE_TIME), (0., false));
     }
 
     #[test]

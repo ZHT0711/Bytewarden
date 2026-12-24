@@ -19,7 +19,9 @@ pub struct Settings {
     pub browser_biometric_gate: bool,
     pub sort: Sort,
     pub website_icons: bool,
+    pub item_icons: crate::ui::site_icon::Choices,
     pub keep_in_tray: bool,
+    pub quick_access_hotkey: bool,
     pub start_hidden: bool,
     pub start_at_login: bool,
     pub minimize_after_copy: bool,
@@ -36,14 +38,18 @@ impl Default for Settings {
         Self {
             theme: Theme::System,
             animations: true,
-            clipboard_seconds: 30,
+            clipboard_seconds: 15,
             auto_prompt_hello: cfg!(all(windows, not(test))),
-            prevent_screenshots: false,
+            // The protective choice is the default. A profile that saved a
+            // different value keeps it, because every key is written on save.
+            prevent_screenshots: true,
             browser_integration: cfg!(windows),
-            browser_biometric_gate: false,
+            browser_biometric_gate: true,
             sort: Sort::default(),
-            website_icons: true,
+            website_icons: false,
+            item_icons: Default::default(),
             keep_in_tray: cfg!(windows),
+            quick_access_hotkey: false,
             start_hidden: true,
             start_at_login: false,
             minimize_after_copy: false,
@@ -80,11 +86,13 @@ impl Settings {
                 "animations" => settings.animations = value != "false",
                 "sort" => settings.sort = Sort::parse(value),
                 "auto_prompt_hello" => settings.auto_prompt_hello = value == "true",
-                "prevent_screenshots" => settings.prevent_screenshots = value == "true",
-                "browser_integration" => settings.browser_integration = value != "false",
-                "browser_biometric_gate" => settings.browser_biometric_gate = value == "true",
-                "website_icons" => settings.website_icons = value != "false",
+                "prevent_screenshots" => settings.prevent_screenshots = value != "false",
+                "browser_integration" => settings.browser_integration = value == "true",
+                "browser_biometric_gate" => settings.browser_biometric_gate = value != "false",
+                "item_icon" => settings.item_icons.parse_entry(value),
+                "website_icons" => settings.website_icons = value == "true",
                 "keep_in_tray" => settings.keep_in_tray = value != "false",
+                "quick_access_hotkey" => settings.quick_access_hotkey = value == "true",
                 "start_hidden" => settings.start_hidden = value != "false",
                 "minimize_after_copy" => settings.minimize_after_copy = value == "true",
                 "window_maximized" => settings.window_maximized = value == "true",
@@ -119,7 +127,7 @@ impl Settings {
                     }
                 }
                 "clipboard_seconds" => {
-                    if let Ok(seconds @ (10 | 30 | 60 | 120)) = value.parse() {
+                    if let Ok(seconds @ (10 | 15 | 30 | 60 | 120)) = value.parse() {
                         settings.clipboard_seconds = seconds;
                     }
                 }
@@ -214,7 +222,7 @@ impl Settings {
 
     fn serialized(&self) -> String {
         let mut out = format!(
-            "theme={}\nanimations={}\nclipboard_seconds={}\nauto_prompt_hello={}\nprevent_screenshots={}\nbrowser_integration={}\nbrowser_biometric_gate={}\nsort={}\nwebsite_icons={}\nkeep_in_tray={}\nstart_hidden={}\nminimize_after_copy={}\nlist_width={:.0}\nwindow_maximized={}\n",
+            "theme={}\nanimations={}\nclipboard_seconds={}\nauto_prompt_hello={}\nprevent_screenshots={}\nbrowser_integration={}\nbrowser_biometric_gate={}\nsort={}\nwebsite_icons={}\nkeep_in_tray={}\nquick_access_hotkey={}\nstart_hidden={}\nminimize_after_copy={}\nlist_width={:.0}\nwindow_maximized={}\n",
             self.theme.key(),
             self.animations,
             self.clipboard_seconds,
@@ -225,6 +233,7 @@ impl Settings {
             self.sort.key(),
             self.website_icons,
             self.keep_in_tray,
+            self.quick_access_hotkey,
             self.start_hidden,
             self.minimize_after_copy,
             self.list_width,
@@ -242,6 +251,7 @@ impl Settings {
         if let Some(h) = self.window_h {
             out.push_str(&format!("window_h={h:.0}\n"));
         }
+        self.item_icons.write_to(&mut out);
         out
     }
 }
@@ -256,34 +266,77 @@ impl VaultPreview {
         cx.refresh_windows();
     }
 
+    pub(crate) fn connect_tray(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let weak = cx.weak_entity();
+        let app = cx.to_async();
+        let executor = app.foreground_executor().clone();
+        self.tray = crate::tray::Tray::for_window(window, move |action| {
+            let weak = weak.clone();
+            let app = app.clone();
+            executor
+                .spawn(async move {
+                    let _ = app.update(|cx| {
+                        let _ = weak.update(cx, |this, cx| this.handle_tray_action(action, cx));
+                    });
+                })
+                .detach();
+        });
+        if let Some(tray) = &self.tray {
+            if self.settings.quick_access_hotkey && !tray.set_quick_hotkey(true) {
+                self.report_hotkey_issue(cx);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn report_hotkey_issue(&mut self, cx: &mut Context<Self>) {
+        let message = "无法注册 Ctrl+Alt+K，请检查快捷键占用情况。仍可从托盘打开快速访问。";
+        self.client.notice = message.into();
+        self.ui.toast.show(
+            crate::ui::toast::ToastKind::Error,
+            message,
+            std::time::Instant::now(),
+            self.animate,
+        );
+        cx.notify();
+    }
+
     fn toggle_keep_in_tray(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.settings.keep_in_tray {
             self.tray.take();
             self.settings.keep_in_tray = false;
+            self.settings.quick_access_hotkey = false;
+        } else if self.connect_tray(window, cx) {
+            self.settings.keep_in_tray = true;
         } else {
-            let weak = cx.weak_entity();
-            let app = cx.to_async();
-            let executor = app.foreground_executor().clone();
-            let tray = crate::tray::Tray::for_window(window, move |action| {
-                let weak = weak.clone();
-                let app = app.clone();
-                executor
-                    .spawn(async move {
-                        let _ = app.update(|cx| {
-                            let _ = weak.update(cx, |this, cx| this.handle_tray_action(action, cx));
-                        });
-                    })
-                    .detach();
-            });
-            if let Some(tray) = tray {
-                self.tray = Some(tray);
-                self.settings.keep_in_tray = true;
-            } else {
-                self.client.notice = "无法创建系统托盘图标；设置未更改。".into();
-                cx.notify();
-                return;
-            }
+            self.client.notice = "无法创建系统托盘图标，设置未更改。".into();
+            cx.notify();
+            return;
         }
+        self.save_settings(cx);
+    }
+
+    fn toggle_quick_hotkey(&mut self, cx: &mut Context<Self>) {
+        let Some(tray) = self.tray.as_ref().filter(|tray| tray.is_registered()) else {
+            self.ui.toast.show(
+                crate::ui::toast::ToastKind::Info,
+                "请先启用系统托盘",
+                std::time::Instant::now(),
+                self.animate,
+            );
+            cx.notify();
+            return;
+        };
+        let enabled = !tray.quick_hotkey_enabled();
+        if !tray.set_quick_hotkey(enabled) {
+            self.report_hotkey_issue(cx);
+            return;
+        }
+        self.settings.quick_access_hotkey = enabled;
+        self.ui
+            .animate_toggle("quick-access-hotkey", enabled, self.animate);
         self.save_settings(cx);
     }
 
@@ -326,7 +379,12 @@ impl VaultPreview {
         self.save_settings(cx);
     }
 
-    pub fn render_settings(&self, now: std::time::Instant, cx: &Context<Self>) -> impl IntoElement {
+    pub fn render_settings(
+        &self,
+        pane_width: f32,
+        now: std::time::Instant,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         use crate::theme::hex;
         use crate::ui::{
             SettingsTab,
@@ -340,6 +398,7 @@ impl VaultPreview {
 
         let pal = theme::palette();
         let active_tab = self.ui.settings_tab;
+        let security = active_tab == SettingsTab::Security;
         let tab_pos = self.ui.segmented_position(
             &gpui::ElementId::Name("settings-tabs".into()),
             active_tab.index(),
@@ -360,6 +419,7 @@ impl VaultPreview {
                         el.border_b_1().border_color(hex(pal.border_subtle))
                     })
                     .flex()
+                    .when(security, |row| row.flex_wrap())
                     .items_center()
                     .justify_between()
                     .gap(px(space::M))
@@ -367,12 +427,16 @@ impl VaultPreview {
                         div()
                             .min_w_0()
                             .flex_1()
+                            // Let an action group move below the text before it
+                            // squeezes a Chinese description into a few glyphs.
+                            .when(security, |text| text.flex_basis(px(232.)))
                             .flex()
                             .flex_col()
                             .gap(px(2.))
                             .child(
                                 div()
                                     .text_size(px(font::BODY))
+                                    .line_height(px(20.))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(hex(pal.text))
                                     .child(title),
@@ -380,7 +444,9 @@ impl VaultPreview {
                             .child(
                                 div()
                                     .text_size(px(font::CAPTION))
+                                    .line_height(px(18.))
                                     .text_color(hex(pal.text_secondary))
+                                    .debug_selector(|| format!("settings-description-{title}"))
                                     .child(subtitle),
                             ),
                     )
@@ -390,16 +456,38 @@ impl VaultPreview {
         let tabs = SettingsTab::ALL
             .into_iter()
             .filter(|(tab, _, _)| cfg!(windows) || *tab != SettingsTab::Windows);
-        let tab_bar = segmented_track(tabs.clone().count(), tab_pos).children(
-            tabs.enumerate().map(|(i, (tab, label, code))| {
+        let tab_count = tabs.clone().count();
+        let inset = if pane_width < 560. {
+            space::S
+        } else {
+            space::XL
+        };
+        // Give wrapped labels and percentage-sized controls the same definite
+        // width during measurement and paint, including at the wide layout cap.
+        let content_width = (pane_width - 2. * (space::M + inset)).clamp(0., 760.);
+        let tab_width = (content_width - 8.) / tab_count as f32;
+        let tab_bar = segmented_track(tab_count, tab_pos).children(tabs.enumerate().map(
+            |(i, (tab, label, code))| {
                 let selected = active_tab == tab;
+                let label = if tab_width < 84. {
+                    match tab {
+                        SettingsTab::Appearance => "外观",
+                        SettingsTab::Security => "安全",
+                        SettingsTab::Windows => "托盘",
+                        SettingsTab::Data => "导入导出",
+                        SettingsTab::About => "关于",
+                    }
+                } else {
+                    label
+                };
                 div()
                     .id(("settings-tab", i))
                     .relative()
                     .cursor_pointer()
                     .flex_1()
+                    .min_w_0()
                     .h(px(32.))
-                    .px(px(8.))
+                    .px(px(4.))
                     .rounded(px(radius::CONTROL))
                     .flex()
                     .items_center()
@@ -419,10 +507,13 @@ impl VaultPreview {
                     .when(!selected, |el| {
                         el.hover(move |s| s.text_color(hex(pal.text)))
                     })
-                    .child(glyph_icon(code, 13.))
+                    .when(tab_width >= 108., |el| el.child(glyph_icon(code, 13.)))
                     .child(div().truncate().child(label))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.ui.settings_tab != tab {
+                            if this.ui.settings_tab == SettingsTab::Data {
+                                this.backup.clear(cx);
+                            }
                             let prev = this.ui.settings_tab.index();
                             this.ui.settings_tab = tab;
                             this.ui.animate_segmented(
@@ -435,8 +526,8 @@ impl VaultPreview {
                             cx.notify();
                         }
                     }))
-            }),
-        );
+            },
+        ));
 
         let tab_body = match active_tab {
             SettingsTab::Appearance => div()
@@ -564,8 +655,8 @@ impl VaultPreview {
                 .child(
                     card_group("界面动效与图标", Some(glyph::SPARKLE))
                         .child(setting_row(
-                            "灵动界面动画",
-                            "启用弹簧过渡、导航指示条滑动与弹窗动效（同时遵循 Windows 动画效果设置）。",
+                            "界面动画",
+                            "切换页面和打开弹窗时使用过渡动画，遵循 Windows 动画设置。",
                             toggle_switch_animated(
                                 "animation-effects",
                                 self.settings.animations,
@@ -591,8 +682,8 @@ impl VaultPreview {
                             false,
                         ))
                         .child(setting_row(
-                            "显示网站图标",
-                            "仅将网站主机名发送到图标服务；不会发送网址路径、查询参数或条目内容。",
+                            "联网获取网站图标",
+                            "只向图标服务发送主机名。关闭后使用本机图标或首字，点登录条目的图标可自行选择。",
                             toggle_switch_animated(
                                 "website-icons",
                                 self.settings.website_icons,
@@ -617,6 +708,7 @@ impl VaultPreview {
                 )
                 .into_any_element(),
             SettingsTab::Security => div()
+                .when(cfg!(windows), |el| el.font_family(crate::ui::tokens::family::CJK))
                 .flex()
                 .flex_col()
                 .gap(px(space::M))
@@ -627,6 +719,7 @@ impl VaultPreview {
                     let (pk_badge, pk_desc) = self.passkeys.state_label();
                     view.child(
                         card_group("Windows Hello", Some(glyph::LOCK))
+                            .debug_selector(|| "settings-hello-card".into())
                             .child(setting_row(
                                 "本机解锁",
                                 if enabled {
@@ -686,6 +779,8 @@ impl VaultPreview {
                                 pk_desc,
                                 div()
                                     .flex()
+                                    .flex_shrink_0()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap(px(6.))
                                     .child(crate::ui::components::badge(
@@ -729,7 +824,7 @@ impl VaultPreview {
                             ))
                             .child(setting_row(
                                 "同步通行密钥元数据",
-                                "将当前已解锁保险库中的通行密钥索引同步给 Windows 系统选择器，以便浏览网页时直接显示。",
+                                "将通行密钥索引同步到 Windows 选择器。",
                                 btn("passkey-sync-meta", BtnVariant::Secondary)
                                     .h(px(30.))
                                     .px(px(10.))
@@ -752,10 +847,10 @@ impl VaultPreview {
                             )),
                     )
                     .child(
-                        card_group("浏览器扩展联动（Firefox / Chrome / Edge）", Some(glyph::GLOBE))
+                        card_group("浏览器扩展", Some(glyph::GLOBE))
                             .child(setting_row(
-                                "启用浏览器原生通信联动",
-                                "桌面端解锁或锁定时实时同步到 Firefox / Chrome / Edge / Brave 轻量扩展，浏览器端零密码库常驻、零重复加密核心。",
+                                "连接浏览器扩展",
+                                "将保险库的锁定状态同步到浏览器扩展。",
                                 div()
                                     .flex()
                                     .items_center()
@@ -808,9 +903,32 @@ impl VaultPreview {
                                     .into_any_element(),
                                 false,
                             ))
+                            .when_some(self.rejected_bridge_peers(), |group, (count, reason)| {
+                                group.child(setting_row(
+                                    "已拒绝未经认证的桥接连接",
+                                    "只接受本程序的原生通信宿主、且由受支持浏览器发起的连接。",
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .items_end()
+                                        .gap(px(2.))
+                                        .child(crate::ui::components::badge(
+                                            format!("已拒绝 {count} 个"),
+                                            pal.warning,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(font::CAPTION))
+                                                .text_color(hex(pal.text_secondary))
+                                                .child(reason),
+                                        )
+                                        .into_any_element(),
+                                    false,
+                                ))
+                            })
                             .child(setting_row(
                                 "填充前要求生物识别或手动授权",
-                                "开启后，浏览器请求自动填充或复制密码前需通过生物识别验证（或在桌面端确认）。",
+                                "浏览器自动填充或复制密码前，需通过生物识别或在桌面端确认。",
                                 toggle_switch_animated(
                                     "browser-biometric-gate",
                                     self.settings.browser_biometric_gate,
@@ -836,10 +954,11 @@ impl VaultPreview {
                                 false,
                             ))
                             .child(setting_row(
-                                "多浏览器原生通信清单与自签名扩展包",
-                                "一键写入 Firefox、Chrome、Edge、Chromium、Brave 原生通信清单，并同步生成带固定密钥的本地扩展包。",
+                                "注册浏览器",
+                                "为 Firefox、Chrome、Edge、Chromium 和 Brave 配置本机通信并生成扩展包。",
                                 div()
                                     .flex()
+                                    .flex_shrink_0()
                                     .items_center()
                                     .gap(px(6.))
                                     .child(
@@ -882,14 +1001,24 @@ impl VaultPreview {
                                             .text_size(px(font::CAPTION))
                                             .child("扩展目录")
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                let dir = crate::browser_bridge::locate_extension_directory();
-                                                crate::browser_bridge::open_directory_in_file_manager(&dir);
-                                                this.ui.toast.show(
-                                                    ToastKind::Info,
-                                                    "已打开自签名浏览器扩展包目录",
-                                                    std::time::Instant::now(),
-                                                    this.animate,
-                                                );
+                                                match crate::browser_bridge::open_staged_extension_directory() {
+                                                    Ok(()) => {
+                                                        this.ui.toast.show(
+                                                            ToastKind::Info,
+                                                            "已打开本地 Chromium 扩展目录，加载已解压的扩展程序时选择它",
+                                                            std::time::Instant::now(),
+                                                            this.animate,
+                                                        );
+                                                    }
+                                                    Err(err) => {
+                                                        this.ui.toast.show(
+                                                            ToastKind::Error,
+                                                            err,
+                                                            std::time::Instant::now(),
+                                                            this.animate,
+                                                        );
+                                                    }
+                                                }
                                                 cx.notify();
                                             })),
                                     )
@@ -1097,8 +1226,15 @@ impl VaultPreview {
                                 div()
                                     .text_size(px(font::CAPTION))
                                     .text_color(hex(pal.text_secondary))
-                                    .child("离开应用后计算指定分钟；系统空闲按 Windows 最近输入计算。锁定只清除解密密钥，退出登录同时撤销本机缓存。"),
+                                    .child("自动模式在锁屏、会话断开、休眠或保险库闲置达到指定分钟时触发。键盘、点击和滚动可延长当前账户的使用时间，移动鼠标不会。系统空闲按 Windows 最近输入计算。退出登录会同时撤销本机缓存。"),
                             )
+                            .when(cfg!(windows), |el| {
+                                el.child(info_bar(ToastKind::Info, if caps.hotkey {
+                                    "全局紧急锁定已启用。按 Ctrl + Alt + Shift + L 锁定全部账户。"
+                                } else {
+                                    "全局紧急锁定快捷键注册失败。请在桌面端手动锁定。"
+                                }))
+                            })
                             .when(!timeout_enabled, |el| {
                                 el.child(info_bar(
                                     ToastKind::Info,
@@ -1150,13 +1286,26 @@ impl VaultPreview {
                                         ),
                                     ),
                                 )
-                                .when(timeout.mode == crate::timeout::Mode::Inactivity, |el| {
+                                .when(
+                                    matches!(
+                                        timeout.mode,
+                                        crate::timeout::Mode::Inactivity
+                                            | crate::timeout::Mode::Automatic
+                                    ),
+                                    |el| {
                                     el.child(
                                         div()
                                             .flex()
                                             .items_center()
                                             .gap(px(8.))
-                                            .children(self.timeouts.minutes_input.clone())
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .max_w(px(220.))
+                                                    .debug_selector(|| "settings-timeout-minutes".into())
+                                                    .children(self.timeouts.minutes_input.clone()),
+                                            )
                                             .child(
                                                 btn("save-timeout-minutes", BtnVariant::Primary)
                                                     .h(px(32.))
@@ -1300,7 +1449,7 @@ impl VaultPreview {
                             .gap(px(10.))
                             .child(
                                 div().flex().flex_wrap().gap(px(6.)).children(
-                                    [10, 30, 60, 120].into_iter().enumerate().map(|(i, seconds)| {
+                                    [10, 15, 30, 60, 120].into_iter().enumerate().map(|(i, seconds)| {
                                         pill_chip(
                                             ("clipboard-delay", i),
                                             format!("{seconds} 秒"),
@@ -1308,11 +1457,7 @@ impl VaultPreview {
                                             self.settings.clipboard_seconds == seconds,
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.settings.clipboard_seconds = seconds;
-                                            this.schedule_clipboard_clear(
-                                                std::time::Duration::from_secs(seconds),
-                                                cx,
-                                            );
+                                            this.set_clipboard_delay(seconds, cx);
                                             this.save_settings(cx);
                                         }))
                                     }),
@@ -1322,7 +1467,7 @@ impl VaultPreview {
                                 div()
                                     .text_size(px(font::CAPTION))
                                     .text_color(hex(pal.text_muted))
-                                    .child("仅清除本应用仍拥有的内容。锁定、切换账户和退出时仍会尝试清除。"),
+                                    .child("仅清除本应用仍拥有的内容。缩短时限从复制时算起，延长从下次复制生效。锁定、切换账户和退出时仍会尝试清除。"),
                             ),
                     ),
                 )
@@ -1352,6 +1497,28 @@ impl VaultPreview {
                     .into_any_element(),
                     false,
                 ))
+                .when(cfg!(windows), |card| {
+                    let enabled = self.tray.as_ref().is_some_and(crate::tray::Tray::quick_hotkey_enabled);
+                    card.child(setting_row(
+                        "全局快速访问 · Ctrl+Alt+K",
+                        if self.settings.quick_access_hotkey && !enabled {
+                            "快捷键尚未注册。检查占用情况后可在此重试。"
+                        } else {
+                            "需要启用托盘。搜索登录项并直接复制，复制后浮窗自动关闭。"
+                        },
+                        toggle_switch_animated(
+                            "quick-access-hotkey",
+                            enabled,
+                            self.ui.toggle_progress(
+                                &gpui::ElementId::Name("quick-access-hotkey".into()),
+                                enabled, now, self.animate,
+                            ),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_quick_hotkey(cx)))
+                        .into_any_element(),
+                        false,
+                    ))
+                })
                 .child(setting_row(
                     "启动时静默隐藏到托盘",
                     "需先启用系统托盘并确保托盘图标已成功注册。",
@@ -1435,11 +1602,12 @@ impl VaultPreview {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p(px(space::XL))
+            .py(px(space::XL))
+            .px(px(inset))
             .child(
                 div()
-                    .w_full()
-                    .max_w(px(760.))
+                    .w(px(content_width))
+                    .max_w_full()
                     .mx_auto()
                     .flex()
                     .flex_col()
@@ -1607,23 +1775,128 @@ impl VaultPreview {
 mod tests {
     use super::Settings;
 
+    #[cfg(all(windows, feature = "test-support"))]
+    #[gpui::test]
+    fn security_settings_keep_descriptions_and_minutes_visible_after_resize(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::{
+            Page,
+            input::Input,
+            ui::SettingsTab,
+            workflow_tests::{ready, window},
+        };
+        use gpui::{AppContext, px, size};
+        let (view, cx) = window(cx);
+        view.update(cx, |v, cx| {
+            ready(v);
+            v.page = Page::Settings;
+            v.ui.settings_tab = SettingsTab::Security;
+            v.timeouts.minutes_input = Some(cx.new(|cx| {
+                let mut input = Input::new("分钟", false, cx);
+                input.set("15", cx);
+                input
+            }));
+            cx.notify();
+        });
+        for width in [1260., 390., 760., 880., 1060., 1580., 1260.] {
+            cx.simulate_resize(size(px(width), px(2600.)));
+            cx.run_until_parked();
+            let card = cx.debug_bounds("settings-hello-card").unwrap();
+            let desc = cx
+                .debug_bounds("settings-description-自动提示 Windows Hello")
+                .unwrap();
+            let minutes = cx.debug_bounds("settings-timeout-minutes").unwrap();
+            assert!(
+                desc.bottom() <= card.bottom() - px(8.),
+                "{width}: {desc:?} outside {card:?}"
+            );
+            assert!(desc.right() <= card.right());
+            assert!(minutes.size.width >= px(140.), "{width}: {minutes:?}");
+            assert!(minutes.left() >= card.left() && minutes.right() <= card.right());
+            if width >= 1060. {
+                assert_eq!(card.size.width, px(760.));
+                assert!(desc.size.width >= px(600.), "{width}: {desc:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn item_icon_overrides_are_device_only_and_optional() {
+        use crate::ui::site_icon::{Choice, Choices};
+        let mut prefs = Settings::default();
+        let original = prefs.serialized();
+        let key = Choices::key("scope-a", "item-one");
+        prefs.item_icons.set(key, Choice::Shield);
+        let mut restored = Settings::parse(&prefs.serialized());
+        assert_eq!(
+            restored.item_icons.get(Some("scope-a"), "item-one"),
+            Choice::Shield
+        );
+        assert_eq!(
+            restored.item_icons.get(Some("scope-b"), "item-one"),
+            Choice::Auto
+        );
+        assert!(!restored.website_icons);
+        restored.item_icons.set(key, Choice::Auto);
+        assert_eq!(original, restored.serialized());
+    }
+
+    #[test]
+    fn clipboard_defaults_to_fifteen_seconds_and_preserves_explicit_choices() {
+        for text in ["", "clipboard_seconds=0", "clipboard_seconds=bad"] {
+            assert_eq!(Settings::parse(text).clipboard_seconds, 15);
+        }
+        for value in [10, 15, 30, 60, 120] {
+            assert_eq!(
+                Settings::parse(&format!("clipboard_seconds={value}")).clipboard_seconds,
+                value
+            );
+        }
+    }
     #[test]
     fn application_preferences_default_and_roundtrip() {
         let defaults = Settings::default();
-        assert!(defaults.website_icons);
+        // Privacy is the default for a profile that never saved a choice.
+        assert!(!defaults.website_icons, "icons disclose hostnames");
+        assert!(defaults.prevent_screenshots);
+        assert!(defaults.browser_biometric_gate, "fills are confirmed");
         assert_eq!(defaults.keep_in_tray, cfg!(windows));
+        assert!(!defaults.quick_access_hotkey);
+        let quick = Settings::parse("keep_in_tray=true\nquick_access_hotkey=true\n");
+        assert!(Settings::parse(&quick.serialized()).quick_access_hotkey);
+        assert!(!Settings::parse("quick_access_hotkey=invalid\n").quick_access_hotkey);
         assert!(defaults.start_hidden);
         assert!(!defaults.minimize_after_copy);
         let parsed = Settings::parse(
-            "theme=system\nwebsite_icons=false\nkeep_in_tray=false\nstart_hidden=false\nminimize_after_copy=true\n",
+            "theme=system\nwebsite_icons=true\nprevent_screenshots=false\nbrowser_biometric_gate=false\nkeep_in_tray=false\nstart_hidden=false\nminimize_after_copy=true\n",
         );
-        assert!(!parsed.website_icons);
+        assert!(parsed.website_icons);
+        assert!(!parsed.prevent_screenshots);
+        assert!(!parsed.browser_biometric_gate);
         assert!(!parsed.keep_in_tray);
         assert!(!parsed.start_hidden);
         let roundtrip = Settings::parse(&parsed.serialized());
-        assert!(!roundtrip.website_icons);
+        assert!(roundtrip.website_icons);
+        assert!(!roundtrip.prevent_screenshots);
+        assert!(!roundtrip.browser_biometric_gate);
         assert!(!roundtrip.keep_in_tray);
         assert!(!roundtrip.start_hidden);
         assert!(roundtrip.minimize_after_copy);
+    }
+
+    #[test]
+    fn a_profile_written_before_a_setting_existed_gets_its_default() {
+        let older = Settings::parse("theme=dark\nkeep_in_tray=true\n");
+        assert!(older.prevent_screenshots);
+        assert!(older.browser_biometric_gate);
+        assert!(!older.website_icons);
+        assert!(older.keep_in_tray);
+        // A value that is not a clear "true" is not treated as consent.
+        let unreadable = Settings::parse("browser_biometric_gate=yes\nprevent_screenshots=1\n");
+        assert!(unreadable.browser_biometric_gate);
+        assert!(unreadable.prevent_screenshots);
+        let invalid = Settings::parse("website_icons=yes\nbrowser_integration=1");
+        assert!(!invalid.website_icons && !invalid.browser_integration);
     }
 }

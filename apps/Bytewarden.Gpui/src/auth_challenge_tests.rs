@@ -46,7 +46,17 @@ fn online_and_offline_login_use_the_gpui_form(gpui: &mut gpui::TestAppContext) {
     let before = counters();
 
     let initial = snapshot().unwrap();
-    let restored = initial.accounts.iter().any(|account| account.active);
+    let active = initial.accounts.iter().find(|account| account.active);
+    let restored = active.is_some();
+    let offline = active.is_some_and(|account| account.needs_sign_in);
+    if let Ok(expected) = std::env::var("BYTEWARDEN_TEST_AUTH_PHASE") {
+        let phase = match (restored, offline) {
+            (false, _) => "login",
+            (true, false) => "resume",
+            (true, true) => "offline",
+        };
+        assert_eq!(phase, expected);
+    }
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
             view.settings.auto_prompt_hello = false;
@@ -77,10 +87,25 @@ fn online_and_offline_login_use_the_gpui_form(gpui: &mut gpui::TestAppContext) {
         });
     });
     cx.run_until_parked();
-    if restored {
+    if restored && !offline {
+        // A protected session was restored. Local unlock must sync once without
+        // submitting the master password to the identity endpoint again.
+        let after = counters();
+        assert_eq!(after["passwordRequests"], before["passwordRequests"]);
+        assert_eq!(
+            after["syncRequests"].as_u64().unwrap(),
+            before["syncRequests"].as_u64().unwrap() + 1
+        );
+    } else if offline {
         assert_eq!(counters()["passwordRequests"], before["passwordRequests"]);
         assert_eq!(counters()["syncRequests"], before["syncRequests"]);
         cx.update(|_, cx| assert!(view.read(cx).client.overview.as_ref().unwrap().read_only));
+
+        if std::env::var("BYTEWARDEN_TEST_DEVELOPER_FIXTURE").as_deref() == Ok("1") {
+            let offline_counts = counters();
+            crate::workflow_tests::exercise_offline_developer_picker(&view, cx, password);
+            assert_eq!(counters(), offline_counts);
+        }
 
         fixture("POST", "/control/fail-next-sync");
         cx.update(|window, cx| {
@@ -124,6 +149,39 @@ fn online_and_offline_login_use_the_gpui_form(gpui: &mut gpui::TestAppContext) {
         assert!(!view.client.overview.as_ref().unwrap().read_only);
         assert!(view.client.overview.as_ref().unwrap().items.len() >= 2);
     });
+    if std::env::var("BYTEWARDEN_TEST_AUTH_PHASE").as_deref() == Ok("offline") {
+        // The fixture contains an attachment that a portable backup cannot carry.
+        // Even a valid input must not reach the import endpoint after that omission.
+        let dir = Path::new(&root).join("transfer");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("input.json"), r#"{"encrypted":false,"folders":[],"items":[{"type":2,"name":"Synthetic note","secureNote":{"type":0}}]}"#).unwrap();
+        let imports = counters()["importRequests"].clone();
+        cx.update(|_, cx| view.update(cx, |view, cx| view.test_import_with_backup(&dir, cx)));
+        cx.run_until_parked();
+        let file = std::fs::read_to_string(dir.join("before.json")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&file).unwrap()["encrypted"],
+            true
+        );
+        assert!(!file.contains("fixture-user"));
+        assert_eq!(counters()["importRequests"], imports);
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                assert!(
+                    view.client.notice.contains("备份存在遗漏"),
+                    "{}",
+                    view.client.notice
+                );
+                view.on_timeout_event(crate::timeout::Event::Emergency, cx);
+                assert!(view.client.overview.is_none());
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(desktop::session(), Session::Locked);
+        cx.update(|_, cx| assert_eq!(view.read(cx).client.state(), Session::Locked));
+    } else if std::env::var("BYTEWARDEN_TEST_DEVELOPER_FIXTURE").as_deref() == Ok("1") {
+        crate::workflow_tests::exercise_developer_picker(&view, cx, password, restored);
+    }
     desktop::shutdown();
 }
 

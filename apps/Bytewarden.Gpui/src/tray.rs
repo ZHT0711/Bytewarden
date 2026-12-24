@@ -17,6 +17,7 @@ pub(crate) enum TrayAction {
     Lock,
     Sync,
     QuickGeneratePassword,
+    QuickAccess,
 }
 
 pub(crate) fn close_decision(
@@ -94,6 +95,9 @@ mod windows {
     const LOCK_COMMAND: usize = 3;
     const SYNC_COMMAND: usize = 4;
     const QUICK_GEN_COMMAND: usize = 5;
+    const QUICK_ACCESS_COMMAND: usize = 6;
+    const QUICK_ACCESS_HOTKEY: i32 = 0x4257;
+    const WM_HOTKEY: u32 = 0x0312;
     const MF_SEPARATOR: u32 = 0x0800;
     const NIM_ADD: u32 = 0;
     const NIM_DELETE: u32 = 2;
@@ -187,6 +191,7 @@ mod windows {
         icon: Hicon,
         owns_icon: bool,
         registered: Cell<bool>,
+        quick_hotkey: Cell<bool>,
         hidden: Cell<bool>,
         exit_requested: AtomicBool,
         taskbar_created: u32,
@@ -297,12 +302,20 @@ mod windows {
                 return;
             }
             let restore_label: Vec<u16> = "打开 Bytewarden\0".encode_utf16().collect();
+            let quick_label: Vec<u16> = if self.quick_hotkey.get() {
+                "快速访问\tCtrl+Alt+K\0"
+            } else {
+                "快速访问\0"
+            }
+            .encode_utf16()
+            .collect();
             let gen_label: Vec<u16> = "快速生成并复制强密码\0".encode_utf16().collect();
             let sync_label: Vec<u16> = "立即同步保险库\0".encode_utf16().collect();
             let lock_label: Vec<u16> = "锁定当前账户\0".encode_utf16().collect();
             let exit_label: Vec<u16> = "退出 Bytewarden\0".encode_utf16().collect();
             let appended = unsafe {
                 AppendMenuW(menu, 0, RESTORE_COMMAND, restore_label.as_ptr()) != 0
+                    && AppendMenuW(menu, 0, QUICK_ACCESS_COMMAND, quick_label.as_ptr()) != 0
                     && AppendMenuW(menu, 0, QUICK_GEN_COMMAND, gen_label.as_ptr()) != 0
                     && AppendMenuW(menu, MF_SEPARATOR, 0, null()) != 0
                     && AppendMenuW(menu, 0, SYNC_COMMAND, sync_label.as_ptr()) != 0
@@ -331,6 +344,7 @@ mod windows {
             unsafe { DestroyMenu(menu) };
             match selected as usize {
                 RESTORE_COMMAND => self.restore(),
+                QUICK_ACCESS_COMMAND => (self.on_action)(TrayAction::QuickAccess),
                 QUICK_GEN_COMMAND => (self.on_action)(TrayAction::QuickGeneratePassword),
                 SYNC_COMMAND => (self.on_action)(TrayAction::Sync),
                 LOCK_COMMAND => (self.on_action)(TrayAction::Lock),
@@ -374,6 +388,7 @@ mod windows {
                     icon,
                     owns_icon,
                     registered: Cell::new(false),
+                    quick_hotkey: Cell::new(false),
                     hidden: Cell::new(false),
                     exit_requested: AtomicBool::new(false),
                     taskbar_created: unsafe {
@@ -397,6 +412,32 @@ mod windows {
             self.state.registered.get()
         }
 
+        pub(crate) fn quick_hotkey_enabled(&self) -> bool {
+            self.state.quick_hotkey.get()
+        }
+
+        pub(crate) fn set_quick_hotkey(&self, enabled: bool) -> bool {
+            if enabled == self.quick_hotkey_enabled() {
+                return true;
+            }
+            let hwnd = self.state.message_window;
+            if hwnd.is_null() || (enabled && !self.is_registered()) {
+                return false;
+            }
+            // Ctrl + Alt + K. Suppress key repeat, never replace another app's binding.
+            let changed = unsafe {
+                if enabled {
+                    RegisterHotKey(hwnd, QUICK_ACCESS_HOTKEY, 0x4003, b'K' as u32)
+                } else {
+                    UnregisterHotKey(hwnd, QUICK_ACCESS_HOTKEY)
+                }
+            } != 0;
+            if changed {
+                self.state.quick_hotkey.set(enabled);
+            }
+            changed
+        }
+
         pub(crate) fn hide(&self) {
             unsafe { ShowWindow(self.state.app_window, SW_HIDE) };
             self.state.hidden.set(true);
@@ -409,6 +450,7 @@ mod windows {
 
     impl Drop for Tray {
         fn drop(&mut self) {
+            self.set_quick_hotkey(false);
             if self.state.message_window.is_null() {
                 self.state.unregister();
             } else {
@@ -769,6 +811,12 @@ mod windows {
         let state = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) as *mut TrayState };
         if !state.is_null() {
             let state = unsafe { &*state };
+            if message == WM_HOTKEY && wparam == QUICK_ACCESS_HOTKEY as usize {
+                if state.quick_hotkey.get() && state.registered.get() {
+                    (state.on_action)(TrayAction::QuickAccess);
+                }
+                return 0;
+            }
             if message == CALLBACK_MESSAGE {
                 let packed = lparam as u32;
                 let id = packed >> 16;
@@ -894,6 +942,8 @@ mod windows {
         fn FindWindowW(class_name: *const u16, window_name: *const u16) -> Hwnd;
         fn GetWindowThreadProcessId(window: Hwnd, pid: *mut u32) -> u32;
         fn AllowSetForegroundWindow(pid: u32) -> i32;
+        fn RegisterHotKey(window: Hwnd, id: i32, modifiers: u32, key: u32) -> i32;
+        fn UnregisterHotKey(window: Hwnd, id: i32) -> i32;
         fn RegisterWindowMessageW(name: *const u16) -> u32;
         fn LoadIconW(instance: Hinstance, name: *const u16) -> Hicon;
         fn DestroyIcon(icon: Hicon) -> i32;
@@ -1056,6 +1106,7 @@ mod windows {
                         icon: null_mut(),
                         owns_icon: false,
                         registered: Cell::new(false),
+                        quick_hotkey: Cell::new(false),
                         hidden: Cell::new(true),
                         exit_requested: AtomicBool::new(false),
                         taskbar_created: RegisterWindowMessageW(taskbar.as_ptr()),
@@ -1263,6 +1314,14 @@ impl Tray {
     }
 
     pub(crate) fn is_registered(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn quick_hotkey_enabled(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn set_quick_hotkey(&self, _: bool) -> bool {
         false
     }
 

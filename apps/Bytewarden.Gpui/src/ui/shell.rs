@@ -1,11 +1,7 @@
-//! Reorganized Fluent 2 Sidebar (with sliding spring indicator pill & collapsible Folder Tree),
+//! Theme-aware navigation and folder tree,
 //! floating Account Switcher Popover, Keyboard Shortcuts Modal, and Modal Shell.
 
-use std::{
-    cell::Cell,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use gpui::{
     Bounds, Context, Corners, Div, ElementId, MouseButton, Stateful, canvas, div, fill, point,
@@ -15,7 +11,7 @@ use gpui::{
 use crate::{
     Page, VaultPreview,
     theme::{self, hex},
-    vault_list::Filter,
+    vault_list::{FILTERS, Filter},
 };
 
 use super::{
@@ -28,255 +24,395 @@ use super::{
     tokens::{family, font, glyph, radius, space},
 };
 
-/// Render one sidebar nav row with icon slot aligned across rail/expanded/drawer modes.
+const RAIL_ROW_HEIGHT: f32 = 32.;
+const RAIL_GAP: f32 = 2.;
+const SECTION_GAP: f32 = 12.;
+const SECTION_TITLE: f32 = RAIL_ROW_HEIGHT + RAIL_GAP - SECTION_GAP;
+pub(super) const RAIL_HEADER: f32 = 48.;
+pub(crate) const RAIL_INSET: f32 = 1.;
+const RAIL_FOOTER: f32 = 86.;
+const SCROLL_PADDING: f32 = 6.;
+
+// Section headings and navigation items occupy the same vertical rhythm.
+// Leave any spare height before the pinned tools, not through a line of text.
+fn rail_scroll_height(viewport: f32) -> f32 {
+    let available = viewport - super::tokens::size::TITLEBAR - RAIL_HEADER - RAIL_FOOTER;
+    let pitch = RAIL_ROW_HEIGHT + RAIL_GAP;
+    let edges = 2. * SCROLL_PADDING - RAIL_GAP;
+    ((available - edges) / pitch).floor().max(1.) * pitch + edges
+}
+
 fn sidebar_item(
-    id: impl Into<gpui::ElementId>,
+    id: impl Into<ElementId>,
     active: bool,
     label: &'static str,
     code: &'static str,
-    alpha: f32,
     count: Option<usize>,
 ) -> Stateful<Div> {
-    let pal = theme::palette();
+    let pal = theme::rail();
     div()
         .id(id)
         .cursor_pointer()
         .relative()
-        .h(px(36.))
+        .h(px(RAIL_ROW_HEIGHT))
+        .flex_shrink_0()
         .rounded(px(radius::CONTROL))
         .flex()
         .items_center()
-        .gap(px(4.))
+        .pl(px(10.))
+        .pr(px(10.))
+        .gap(px(8.))
         .when(active, |el| el.bg(hex(pal.selected)))
         .when(!active, |el| el.hover(move |s| s.bg(hex(pal.hover))))
         .active(|s| s.top(px(0.5)))
         .child(
-            div()
-                .size(px(38.))
-                .flex_shrink_0()
+            glyph_icon(code, 15.)
+                .size(px(16.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_color(hex(if active {
-                    pal.accent_text
+                    pal.active_icon
+                } else {
+                    pal.text_muted
+                })),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(font::BODY))
+                .line_height(px(18.))
+                .font_weight(if active {
+                    gpui::FontWeight::MEDIUM
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .text_color(hex(if active {
+                    pal.active_icon
                 } else {
                     pal.text_secondary
                 }))
-                .child(glyph_icon(code, 15.)),
+                .child(label),
         )
-        .when(alpha > 0.02, |el| {
+        .when_some(count.filter(|&total| total > 0), |el, n| {
             el.child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .whitespace_nowrap()
-                    .opacity(alpha)
-                    .text_size(px(13.5))
-                    .font_weight(if active {
-                        gpui::FontWeight::SEMIBOLD
+                    .text_size(px(font::CAPTION))
+                    .text_color(hex(if active {
+                        pal.text_secondary
                     } else {
-                        gpui::FontWeight::NORMAL
-                    })
-                    .text_color(hex(if active { pal.text } else { pal.text_secondary }))
-                    .child(label),
+                        pal.text_muted
+                    }))
+                    .child(n.to_string()),
             )
-            .when_some(count.filter(|c| *c > 0), |el, n| {
-                el.child(
-                    div()
-                        .pr(px(10.))
-                        .opacity(alpha)
-                        .text_size(px(font::MICRO))
-                        .text_color(hex(pal.text_muted))
-                        .child(n.to_string()),
-                )
-            })
         })
-        .tooltip(move |_, cx| make_tooltip(label, None, cx))
 }
 
-type NavAnchorSlot = Rc<Cell<Option<(f32, f32, bool)>>>;
-type ScrollVpSlot = Rc<Cell<Option<(f32, f32)>>>;
+/// Compact fixed-footer tool (Send / Generator) with icon and label side by side.
+fn rail_tool_button(
+    id: impl Into<ElementId>,
+    active: bool,
+    label: &'static str,
+    code: &'static str,
+    tooltip: &'static str,
+) -> Stateful<Div> {
+    let pal = theme::rail();
+    div()
+        .id(id)
+        .cursor_pointer()
+        .relative()
+        .h(px(RAIL_ROW_HEIGHT))
+        .flex_1()
+        .min_w_0()
+        .rounded(px(radius::CONTROL))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .when(active, |el| el.bg(hex(pal.selected)))
+        .when(!active, |el| el.hover(move |s| s.bg(hex(pal.hover))))
+        .active(|s| s.top(px(0.5)))
+        .child(
+            glyph_icon(code, 14.)
+                .size(px(14.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(hex(if active {
+                    pal.active_icon
+                } else {
+                    pal.text_muted
+                })),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(font::BODY))
+                .line_height(px(18.))
+                .font_weight(if active {
+                    gpui::FontWeight::MEDIUM
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .text_color(hex(if active {
+                    pal.active_icon
+                } else {
+                    pal.text_secondary
+                }))
+                .child(label),
+        )
+        .tooltip(move |_, cx| make_tooltip(tooltip, None, cx))
+}
 
-/// Invisible zero-hit layout probe attached to whichever sidebar item is active.
-/// Records its exact window-space `(top, height, in_scroll_area)` during `prepaint`
-/// so the single unified accent pill glides seamlessly across every sidebar section.
-fn nav_pill_anchor(slot: NavAnchorSlot, in_scroll: bool) -> impl IntoElement {
-    canvas(
-        move |bounds, _, _| {
-            slot.set(Some((
-                f32::from(bounds.origin.y),
-                f32::from(bounds.size.height),
-                in_scroll,
-            )));
-        },
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .inset_0()
+fn nav_group() -> Div {
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .gap(px(RAIL_GAP))
 }
 
 pub struct SidebarRender {
-    pub width: f32,
-    pub alpha: f32,
-    pub expanded: bool,
-    pub content_offset: f32,
     pub is_overlay: bool,
+    pub viewport_height: f32,
     pub now: Instant,
 }
 
 impl VaultPreview {
-    /// Stable identifier of the currently active sidebar item across all sections
-    /// (Vault, Folders at any depth, Tools, and Bottom pinned items).
-    fn active_nav_key(&self) -> String {
-        match self.page {
-            Page::Vault => {
-                if let Some(folder_id) = &self.client.selected_folder {
-                    format!("folder:{folder_id}")
-                } else {
-                    match self.filter {
-                        Filter::All | Filter::Kind(_) => "all".into(),
-                        Filter::Favorites => "favorites".into(),
-                        Filter::Archived => "archived".into(),
-                        Filter::Trash => "trash".into(),
-                    }
-                }
-            }
-            Page::Sends => "sends".into(),
-            Page::Folders => "folders-page".into(),
-            Page::Generator => "generator".into(),
-            Page::Health => "health".into(),
-            Page::Backup => "data".into(),
-            Page::Settings => {
-                if self.ui.settings_tab == SettingsTab::Data {
-                    "data".into()
-                } else {
-                    "settings".into()
-                }
-            }
-            Page::About => "settings".into(),
-        }
-    }
-
     pub fn render_sidebar(&self, frame: SidebarRender, cx: &mut Context<Self>) -> Stateful<Div> {
         let SidebarRender {
-            width,
-            alpha,
-            expanded,
-            content_offset,
             is_overlay,
             now,
+            viewport_height,
         } = frame;
-        let pal = theme::palette();
-        let (total_active, total_fav, total_archived, total_trash) = self.ui.sidebar_counts(
-            self.client.overview_generation,
-            self.client.overview.as_ref(),
-        );
-
-        let anchor_slot: NavAnchorSlot = Rc::new(Cell::new(None));
-        let scroll_vp_slot: ScrollVpSlot = Rc::new(Cell::new(None));
-
-        let is_all = self.page == Page::Vault
-            && self.client.selected_folder.is_none()
-            && matches!(self.filter, Filter::All | Filter::Kind(_));
-        let is_fav = self.page == Page::Vault
-            && self.client.selected_folder.is_none()
-            && self.filter == Filter::Favorites;
-        let is_sends = self.page == Page::Sends;
-        let is_generator = self.page == Page::Generator;
-        let is_health = self.page == Page::Health;
-        let is_archived = self.page == Page::Vault
-            && self.client.selected_folder.is_none()
-            && self.filter == Filter::Archived;
-        let is_trash = self.page == Page::Vault
-            && self.client.selected_folder.is_none()
-            && self.filter == Filter::Trash;
-        let is_data_nav = self.page == Page::Backup
-            || (self.page == Page::Settings && self.ui.settings_tab == SettingsTab::Data);
-        let is_settings_nav = (self.page == Page::Settings
-            && self.ui.settings_tab != SettingsTab::Data)
-            || self.page == Page::About;
-
-        let folder_tree = self.render_sidebar_folders(alpha, now, anchor_slot.clone(), cx);
-        let active_key = self.active_nav_key();
-        let tracker = if is_overlay {
-            self.ui.nav_pill_overlay.clone()
+        let rail_height = rail_scroll_height(if is_overlay {
+            viewport_height
         } else {
-            self.ui.nav_pill_main.clone()
-        };
-        let animate = self.animate;
-        let accent_fill = pal.accent_fill;
-        let anchor_for_pill = anchor_slot.clone();
-        let vp_for_pill = scroll_vp_slot.clone();
-        let vp_for_probe = scroll_vp_slot.clone();
+            viewport_height - 2. * RAIL_INSET
+        });
+        let scroll = self.ui.rail_scroll.clone();
+        let pal = theme::rail();
+        let overview = self.client.overview.as_ref();
+        let generation = self.client.overview_generation;
+        let (total, favorites, archived, trash) = self.ui.sidebar_counts(generation, overview);
 
+        let vault_item = |key: &'static str, label, icon, filter, count| {
+            let active = self.page == Page::Vault
+                && self.client.selected_folder.is_none()
+                && self.filter == filter;
+            sidebar_item(key, active, label, icon, Some(count)).on_click(
+                cx.listener(move |this, _, _, cx| this.select_vault_view(filter, None, cx)),
+            )
+        };
+        let page_item = |key: &'static str, label, icon, page| {
+            let active = self.page == page;
+            sidebar_item(key, active, label, icon, None)
+                .on_click(cx.listener(move |this, _, _, cx| this.open_page(page, cx)))
+        };
+        let risk_count = if self.health.scanned_generation == Some(generation) && overview.is_some()
+        {
+            self.health.rows.len()
+        } else {
+            0
+        };
+        let main = nav_group()
+            .child(vault_item(
+                "nav-all",
+                "全部条目",
+                glyph::HOME,
+                Filter::All,
+                total,
+            ))
+            .child(vault_item(
+                "nav-favorites",
+                "收藏",
+                glyph::STAR,
+                Filter::Favorites,
+                favorites,
+            ))
+            .child(
+                page_item("nav-health", "安全体检", glyph::SHIELD, Page::Health).when(
+                    risk_count > 0,
+                    |row| {
+                        row.child(
+                            div()
+                                .px(px(6.))
+                                .rounded(px(radius::PILL))
+                                .bg(hex(pal.risk_bg))
+                                .text_color(hex(pal.risk_text))
+                                .text_size(px(font::CAPTION))
+                                .child(risk_count.to_string()),
+                        )
+                    },
+                ),
+            );
+        let active_kind = self.page == Page::Vault
+            && self.client.selected_folder.is_none()
+            && matches!(self.filter, Filter::Kind(_) | Filter::Passkeys);
+        let expanded = self.ui.types_expanded.unwrap_or(active_kind);
+        let categories = main
+            .child(
+                sidebar_item(
+                    "type-toggle",
+                    active_kind && !expanded,
+                    "条目类型",
+                    glyph::GRID,
+                    None,
+                )
+                .child(
+                    glyph_icon(
+                        if expanded {
+                            glyph::CHEVRON_DOWN
+                        } else {
+                            glyph::CHEVRON_RIGHT
+                        },
+                        11.,
+                    )
+                    .text_color(hex(pal.text_muted)),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.ui.types_expanded = Some(!expanded);
+                    cx.notify();
+                })),
+            )
+            .when(expanded, |section| {
+                let counts = self.ui.vault_type_counts(generation, overview, None);
+                section.children(FILTERS.iter().enumerate().filter_map(
+                    |(index, &(filter, label, icon))| {
+                        let count = match filter {
+                            Filter::Kind(n) => {
+                                let count = counts[usize::from(n)];
+                                // Keep less common document types accessible without displacing
+                                // the folder tree when this vault does not contain any.
+                                if n > 5 && count == 0 && self.filter != filter {
+                                    return None;
+                                }
+                                count
+                            }
+                            Filter::Passkeys => {
+                                overview.map_or(0, |o| self.ui.passkey_count(generation, o))
+                            }
+                            _ => return None,
+                        };
+                        let active = self.page == Page::Vault
+                            && self.client.selected_folder.is_none()
+                            && self.filter == filter;
+                        Some(
+                            sidebar_item(("nav-kind", index), active, label, icon, Some(count))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_vault_view(filter, None, cx)
+                                })),
+                        )
+                    },
+                ))
+            });
+        let archive = nav_group()
+            .child(vault_item(
+                "nav-archived",
+                "归档",
+                glyph::ARCHIVE,
+                Filter::Archived,
+                archived,
+            ))
+            .child(vault_item(
+                "nav-trash",
+                "回收站",
+                glyph::DELETE,
+                Filter::Trash,
+                trash,
+            ));
+        let settings_active =
+            self.page == Page::Settings || self.page == Page::About || self.page == Page::Backup;
+        let sends_active = self.page == Page::Sends;
+        let generator_active = self.page == Page::Generator;
+        let settings_item = sidebar_item(
+            "nav-settings",
+            settings_active,
+            "设置",
+            glyph::SETTINGS,
+            None,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            if this.ui.settings_tab == SettingsTab::Data {
+                this.backup.clear(cx);
+                let prev = this.ui.settings_tab.index();
+                this.ui.settings_tab = SettingsTab::Appearance;
+                this.ui.animate_segmented(
+                    ElementId::Name("settings-tabs".into()),
+                    prev,
+                    SettingsTab::Appearance.index(),
+                    this.animate,
+                );
+            }
+            this.open_page(Page::Settings, cx);
+        }));
+        let footer = div()
+            .h(px(RAIL_FOOTER))
+            .flex_shrink_0()
+            .px(px(8.))
+            .pt(px(8.))
+            .pb(px(9.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        rail_tool_button(
+                            "nav-sends",
+                            sends_active,
+                            "Send",
+                            glyph::SEND,
+                            "Bitwarden Send",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.open_page(Page::Sends, cx))),
+                    )
+                    .child(
+                        rail_tool_button(
+                            "nav-generator",
+                            generator_active,
+                            "生成器",
+                            glyph::KEY,
+                            "密码生成器",
+                        )
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.open_page(Page::Generator, cx)),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(div().flex_1().min_w_0().child(settings_item))
+                    .child(self.rail_session_actions(now, cx)),
+            );
         div()
             .id("navigation")
+            .debug_selector(|| "navigation".into())
             .relative()
             .flex()
             .flex_col()
             .flex_shrink_0()
             .min_h_0()
             .h_full()
-            .w(px(width))
-            .px(px(5.))
-            .py(px(space::S))
-            .gap(px(6.))
+            .when(is_overlay, |nav| {
+                nav.w(px(crate::motion::PANEL)).border_r_1()
+            })
+            .when(!is_overlay, |nav| nav.w(px(crate::motion::PANEL - 1.)))
+            .text_color(hex(pal.text))
+            .border_color(hex(pal.line))
             .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .id("toggle-sidebar")
-                            .cursor_pointer()
-                            .size(px(38.))
-                            .rounded(px(radius::CONTROL))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .text_color(hex(pal.text_secondary))
-                            .hover(move |s| s.bg(hex(pal.hover)).text_color(hex(pal.text)))
-                            .active(move |s| s.bg(hex(pal.selected)))
-                            .child(glyph_icon(glyph::MENU, 15.))
-                            .tooltip(move |_, cx| {
-                                make_tooltip(
-                                    if expanded {
-                                        "收起侧栏"
-                                    } else {
-                                        "展开侧栏"
-                                    },
-                                    Some("Ctrl+B"),
-                                    cx,
-                                )
-                            })
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)),
-                            ),
-                    )
-                    .when(
-                        alpha > 0.3 && self.write_chrome_visible(now) && !self.selection.active,
-                        |el| {
-                            el.child(
-                                btn("sidebar-new-item", BtnVariant::Tinted)
-                                    .h(px(28.))
-                                    .px(px(10.))
-                                    .opacity(alpha)
-                                    .text_size(px(font::CAPTION))
-                                    .child(glyph_icon(glyph::ADD, 12.))
-                                    .child("新增")
-                                    .tooltip(|_, cx| make_tooltip("新增条目", Some("Ctrl+N"), cx))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_page(Page::Vault, cx);
-                                        this.new_item(window, cx);
-                                    })),
-                            )
-                        },
-                    ),
-            )
+            .child(self.rail_header(now, cx))
             .child(
                 div()
                     .relative()
@@ -287,356 +423,61 @@ impl VaultPreview {
                     .child(
                         div()
                             .id("navigation-items")
+                            .track_scroll(&self.ui.rail_scroll)
+                            .max_h(px(rail_height))
                             .relative()
-                            .left(px(content_offset))
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
                             .overflow_x_hidden()
                             .flex()
                             .flex_col()
-                            .gap(px(4.))
-                            // Section 1: Vault core.
-                            .when(alpha > 0.25, |el| {
-                                el.child(
-                                    div()
-                                        .px(px(10.))
-                                        .pt(px(4.))
-                                        .pb(px(2.))
-                                        .opacity(alpha)
-                                        .text_size(px(font::MICRO))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(hex(pal.text_muted))
-                                        .child("保险库"),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .relative()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(
-                                        sidebar_item(
-                                            "nav-all",
-                                            is_all,
-                                            "全部条目",
-                                            glyph::HOME,
-                                            alpha,
-                                            Some(total_active),
-                                        )
-                                        .when(is_all, |el| {
-                                            el.child(nav_pill_anchor(anchor_slot.clone(), true))
-                                        })
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.select_vault_view(Filter::All, None, cx);
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        sidebar_item(
-                                            "nav-favorites",
-                                            is_fav,
-                                            "收藏夹",
-                                            glyph::STAR,
-                                            alpha,
-                                            Some(total_fav),
-                                        )
-                                        .when(is_fav, |el| {
-                                            el.child(nav_pill_anchor(anchor_slot.clone(), true))
-                                        })
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.select_vault_view(Filter::Favorites, None, cx);
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        sidebar_item(
-                                            "nav-sends",
-                                            is_sends,
-                                            "Send",
-                                            glyph::SEND,
-                                            alpha,
-                                            None,
-                                        )
-                                        .when(is_sends, |el| {
-                                            el.child(nav_pill_anchor(anchor_slot.clone(), true))
-                                        })
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.open_page(Page::Sends, cx);
-                                            }),
-                                        ),
-                                    ),
-                            )
-                            // Section 2: Folders (inline collapsible tree when expanded, icon button when rail).
-                            .child(folder_tree)
-                            // Section 3: Tools.
-                            .when(alpha > 0.25, |el| {
-                                el.child(
-                                    div()
-                                        .px(px(10.))
-                                        .pt(px(8.))
-                                        .pb(px(2.))
-                                        .opacity(alpha)
-                                        .text_size(px(font::MICRO))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(hex(pal.text_muted))
-                                        .child("工具"),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .relative()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(
-                                        sidebar_item(
-                                            "nav-generator",
-                                            is_generator,
-                                            "密码生成器",
-                                            glyph::KEY,
-                                            alpha,
-                                            None,
-                                        )
-                                        .when(is_generator, |el| {
-                                            el.child(nav_pill_anchor(anchor_slot.clone(), true))
-                                        })
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.open_page(Page::Generator, cx);
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        sidebar_item(
-                                            "nav-health",
-                                            is_health,
-                                            "安全体检",
-                                            glyph::SHIELD,
-                                            alpha,
-                                            None,
-                                        )
-                                        .when(is_health, |el| {
-                                            el.child(nav_pill_anchor(anchor_slot.clone(), true))
-                                        })
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.open_page(Page::Health, cx);
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        sidebar_item(
-                                            "nav-backup",
-                                            is_data_nav,
-                                            "导入与导出",
-                                            glyph::EXPORT,
-                                            alpha,
-                                            None,
-                                        )
-                                        .when(is_data_nav, |el| {
-                                            el.child(nav_pill_anchor(anchor_slot.clone(), true))
-                                        })
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                let prev_tab = this.ui.settings_tab.index();
-                                                this.ui.animate_segmented(
-                                                    ElementId::Name("settings-tabs".into()),
-                                                    prev_tab,
-                                                    SettingsTab::Data.index(),
-                                                    this.animate,
-                                                );
-                                                this.ui.settings_tab = SettingsTab::Data;
-                                                this.open_page(Page::Settings, cx);
-                                            }),
-                                        ),
-                                    ),
-                            ),
+                            .px(px(8.))
+                            .py(px(SCROLL_PADDING))
+                            .gap(px(SECTION_GAP))
+                            .child(categories)
+                            .child(self.render_sidebar_folders(now, cx))
+                            .child(archive),
                     )
                     .child(
                         canvas(
-                            move |bounds, _, _| {
-                                let top = f32::from(bounds.origin.y);
-                                let bottom = top + f32::from(bounds.size.height);
-                                vp_for_probe.set(Some((top, bottom)));
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                let extent = f32::from(scroll.max_offset().height);
+                                if extent > 0.5 {
+                                    let height = rail_height.min(f32::from(bounds.size.height));
+                                    let thumb = (height * height / (height + extent)).max(24.);
+                                    let fraction =
+                                        (-f32::from(scroll.offset().y) / extent).clamp(0., 1.);
+                                    let mut quad = fill(
+                                        Bounds::new(
+                                            point(
+                                                bounds.right() - px(5.),
+                                                bounds.top() + px((height - thumb) * fraction),
+                                            ),
+                                            size(px(3.), px(thumb)),
+                                        ),
+                                        hex(pal.line),
+                                    );
+                                    quad.corner_radii = Corners::all(px(1.5));
+                                    window.paint_quad(quad);
+                                }
                             },
-                            |_, _, _, _| {},
                         )
                         .absolute()
                         .inset_0(),
                     ),
             )
-            // Bottom pinned section: Archive, Trash, Settings.
-            .child(
-                div()
-                    .relative()
-                    .left(px(content_offset))
-                    .flex_shrink_0()
-                    .pt(px(4.))
-                    .border_t_1()
-                    .border_color(hex(pal.border_subtle))
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                sidebar_item(
-                                    "nav-archived",
-                                    is_archived,
-                                    "归档",
-                                    glyph::ARCHIVE,
-                                    alpha,
-                                    Some(total_archived),
-                                )
-                                .when(is_archived, |el| {
-                                    el.child(nav_pill_anchor(anchor_slot.clone(), false))
-                                })
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.select_vault_view(Filter::Archived, None, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                sidebar_item(
-                                    "nav-trash",
-                                    is_trash,
-                                    "回收站",
-                                    glyph::DELETE,
-                                    alpha,
-                                    Some(total_trash),
-                                )
-                                .when(is_trash, |el| {
-                                    el.child(nav_pill_anchor(anchor_slot.clone(), false))
-                                })
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.select_vault_view(Filter::Trash, None, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                sidebar_item(
-                                    "nav-settings",
-                                    is_settings_nav,
-                                    "设置",
-                                    glyph::SETTINGS,
-                                    alpha,
-                                    None,
-                                )
-                                .when(is_settings_nav, |el| {
-                                    el.child(nav_pill_anchor(anchor_slot, false))
-                                })
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        if this.ui.settings_tab == SettingsTab::Data {
-                                            let prev = this.ui.settings_tab.index();
-                                            this.ui.settings_tab = SettingsTab::Appearance;
-                                            this.ui.animate_segmented(
-                                                ElementId::Name("settings-tabs".into()),
-                                                prev,
-                                                SettingsTab::Appearance.index(),
-                                                this.animate,
-                                            );
-                                        }
-                                        this.open_page(Page::Settings, cx);
-                                    },
-                                )),
-                            ),
-                    ),
-            )
-            // Unified cross-section elastic gliding accent pill overlay (prepainted last
-            // so all child anchors have already recorded their exact frame coordinates).
-            .child(
-                canvas(
-                    move |sidebar_bounds, window, _| -> Option<(f32, f32)> {
-                        let (item_top, item_h, in_scroll) = anchor_for_pill.get()?;
-                        let sidebar_top = f32::from(sidebar_bounds.origin.y);
-                        let target_y = (item_top - sidebar_top) + (item_h - 18.) * 0.5;
-                        let mut state = tracker.borrow_mut();
-                        if !state.initialized {
-                            state.initialized = true;
-                            state.active_key = active_key.clone();
-                            state.spring.snap(target_y, now);
-                        } else if state.active_key != active_key {
-                            state.active_key = active_key.clone();
-                            state.spring.retarget(target_y, now, animate);
-                        } else if (state.spring.target() - target_y).abs() > 0.25 {
-                            if state.spring.is_settled() {
-                                state.spring.snap(target_y, now);
-                            } else {
-                                state.spring.retarget(target_y, now, animate);
-                            }
-                        }
-                        let (cur_y, cur_vel, moving) =
-                            state.spring.sample_with_velocity(now, animate);
-                        if moving {
-                            window.request_animation_frame();
-                        }
-                        if in_scroll && !moving {
-                            let pill_center = sidebar_top + cur_y + 9.;
-                            if let Some((vp_top, vp_bot)) = vp_for_pill.get()
-                                && (pill_center < vp_top + 2. || pill_center > vp_bot - 2.)
-                            {
-                                return None;
-                            }
-                        }
-                        let stretch = if animate {
-                            (cur_vel.abs() * 0.014).min(18.)
-                        } else {
-                            0.
-                        };
-                        Some((cur_y, stretch))
-                    },
-                    move |sidebar_bounds, geom, window, _| {
-                        let Some((cur_y, stretch)) = geom else {
-                            return;
-                        };
-                        let pill_h = 18. + stretch;
-                        let x = sidebar_bounds.origin.x + px(5. + content_offset + 3.);
-                        let y = sidebar_bounds.origin.y + px(cur_y - stretch * 0.5);
-                        let mut quad = fill(
-                            Bounds::new(point(x, y), size(px(3.), px(pill_h))),
-                            hex(accent_fill),
-                        );
-                        quad.corner_radii = Corners::all(px(1.5));
-                        window.paint_quad(quad);
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            )
+            .child(footer)
     }
 
-    fn render_sidebar_folders(
-        &self,
-        alpha: f32,
-        now: Instant,
-        anchor_slot: NavAnchorSlot,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let pal = theme::palette();
-        // When collapsed to rail, show a single clean Folders icon button.
-        if alpha <= 0.25 {
-            let active = self.page == Page::Folders || self.client.selected_folder.is_some();
-            return div().child(
-                sidebar_item("folders-page", active, "文件夹", glyph::FOLDER, alpha, None)
-                    .when(active, |el| el.child(nav_pill_anchor(anchor_slot, true)))
-                    .on_click(cx.listener(|this, _, _, cx| this.open_page(Page::Folders, cx))),
-            );
-        }
-
-        let mut section = div().flex().flex_col().gap(px(2.)).pt(px(6.)).child(
+    fn render_sidebar_folders(&self, now: Instant, cx: &mut Context<Self>) -> Div {
+        let pal = theme::rail();
+        let mut section = nav_group().child(
             div()
-                .px(px(10.))
-                .py(px(2.))
-                .opacity(alpha)
+                .h(px(SECTION_TITLE))
+                .pl(px(10.))
+                .pr(px(8.))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -644,8 +485,9 @@ impl VaultPreview {
                     div()
                         .id("folders-header-manage")
                         .cursor_pointer()
-                        .text_size(px(font::MICRO))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_size(px(font::CAPTION))
+                        .line_height(px(16.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(hex(pal.text_muted))
                         .hover(move |s| s.text_color(hex(pal.text)))
                         .child("文件夹")
@@ -656,7 +498,7 @@ impl VaultPreview {
                     div()
                         .id("folders-manage-btn")
                         .cursor_pointer()
-                        .size(px(22.))
+                        .size(px(20.))
                         .rounded(px(radius::SM))
                         .flex()
                         .items_center()
@@ -672,36 +514,11 @@ impl VaultPreview {
         let Some(overview) = self.client.overview.as_ref() else {
             let active = self.page == Page::Folders;
             return section.child(
-                sidebar_item(
-                    "folders-page",
-                    active,
-                    "我的文件夹",
-                    glyph::FOLDER,
-                    alpha,
-                    None,
-                )
-                .when(active, |el| el.child(nav_pill_anchor(anchor_slot, true)))
-                .on_click(cx.listener(|this, _, _, cx| this.open_page(Page::Folders, cx))),
+                sidebar_item("folders-page", active, "我的文件夹", glyph::FOLDER, None)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_page(Page::Folders, cx))),
             );
         };
-
         let roots = self.folders.root_indices();
-        if roots.is_empty() {
-            let active = self.page == Page::Folders;
-            return section.child(
-                sidebar_item(
-                    "folders-page",
-                    active,
-                    "我的文件夹",
-                    glyph::FOLDER,
-                    alpha,
-                    None,
-                )
-                .when(active, |el| el.child(nav_pill_anchor(anchor_slot, true)))
-                .on_click(cx.listener(|this, _, _, cx| this.open_page(Page::Folders, cx))),
-            );
-        }
-
         // Flatten up to 24 visible tree nodes for snappy rendering (for 1000+ folders, link to Folders page).
         let mut visible_nodes: Vec<(usize, usize)> = Vec::new();
         self.collect_folder_tree_nodes(roots, 0, &mut visible_nodes, 24);
@@ -710,15 +527,8 @@ impl VaultPreview {
             let Some((folder_id, label)) = self.folders.sidebar_row(row_index, overview) else {
                 continue;
             };
-            let folder_id_str = folder_id.to_owned();
-            let toggle_id = folder_id_str.clone();
-            let select_id = folder_id_str.clone();
+            let select_id = folder_id.to_owned();
             let has_children = !self.folders.child_indices(row_index).is_empty();
-            let is_expanded = self.ui.expanded_folders.contains(&folder_id_str);
-            let chevron_key = ElementId::Name(format!("folder-tree-{folder_id_str}").into());
-            let chevron_p =
-                self.ui
-                    .collapsible_progress(&chevron_key, is_expanded, now, self.animate);
             let is_active = self.page == Page::Vault
                 && self.client.selected_folder.as_deref() == Some(folder_id);
             let indent = (depth.min(3) as f32) * 14.;
@@ -731,31 +541,52 @@ impl VaultPreview {
                     .id(("sidebar-folder", i))
                     .cursor_pointer()
                     .relative()
-                    .h(px(32.))
-                    .pl(px(8. + indent))
-                    .pr(px(8.))
+                    .h(px(RAIL_ROW_HEIGHT))
+                    .flex_shrink_0()
+                    .pl(px(10. + indent))
+                    .pr(px(10.))
                     .rounded(px(radius::CONTROL))
                     .flex()
                     .items_center()
-                    .gap(px(4.))
-                    .opacity(alpha)
-                    .when(is_active, |el| {
-                        el.bg(hex(pal.selected))
-                            .child(nav_pill_anchor(anchor_slot.clone(), true))
-                    })
+                    .gap(px(8.))
+                    .when(is_active, |el| el.bg(hex(pal.selected)))
                     .when(!is_active, |el| el.hover(move |s| s.bg(hex(pal.hover))))
                     .child(if has_children {
+                        let toggle_id = folder_id.to_owned();
+                        let is_expanded = self.ui.expanded_folders.contains(folder_id);
+                        let chevron_key =
+                            ElementId::Name(format!("folder-tree-{folder_id}").into());
+                        let chevron_p = self.ui.collapsible_progress(
+                            &chevron_key,
+                            is_expanded,
+                            now,
+                            self.animate,
+                        );
                         div()
                             .id(("sidebar-folder-toggle", i))
                             .cursor_pointer()
-                            .size(px(18.))
+                            .size(px(16.))
+                            .flex_shrink_0()
                             .rounded(px(radius::SM))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(hex(pal.text_muted))
+                            .text_color(hex(if is_active {
+                                pal.active_icon
+                            } else {
+                                pal.text_muted
+                            }))
                             .hover(move |s| s.bg(hex(pal.selected)).text_color(hex(pal.text)))
-                            .child(rotating_chevron(chevron_p, 12., hex(pal.text_muted).into()))
+                            .child(rotating_chevron(
+                                chevron_p,
+                                12.,
+                                hex(if is_active {
+                                    pal.active_icon
+                                } else {
+                                    pal.text_muted
+                                })
+                                .into(),
+                            ))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 let next_open = !this.ui.expanded_folders.remove(&toggle_id);
@@ -763,7 +594,7 @@ impl VaultPreview {
                                     this.ui.expanded_folders.insert(toggle_id.clone());
                                 }
                                 this.ui.animate_collapsible(
-                                    ElementId::Name(format!("folder-tree-{toggle_id}").into()),
+                                    chevron_key.clone(),
                                     next_open,
                                     this.animate,
                                 );
@@ -771,32 +602,34 @@ impl VaultPreview {
                             }))
                             .into_any_element()
                     } else {
-                        div().w(px(18.)).flex_shrink_0().into_any_element()
-                    })
-                    .child(
-                        div()
-                            .text_color(hex(if is_active {
-                                pal.accent_text
+                        glyph_icon(
+                            if is_active {
+                                glyph::FOLDER_OPEN
                             } else {
-                                pal.text_secondary
-                            }))
-                            .child(glyph_icon(
-                                if is_active || is_expanded {
-                                    glyph::FOLDER_OPEN
-                                } else {
-                                    glyph::FOLDER
-                                },
-                                13.,
-                            )),
-                    )
+                                glyph::FOLDER
+                            },
+                            14.,
+                        )
+                        .size(px(16.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(hex(if is_active {
+                            pal.active_icon
+                        } else {
+                            pal.text_muted
+                        }))
+                        .into_any_element()
+                    })
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(13.))
+                            .text_size(px(font::BODY))
+                            .line_height(px(18.))
                             .font_weight(if is_active {
-                                gpui::FontWeight::SEMIBOLD
+                                gpui::FontWeight::MEDIUM
                             } else {
                                 gpui::FontWeight::NORMAL
                             })
@@ -810,8 +643,13 @@ impl VaultPreview {
                     .when(count > 0, |el| {
                         el.child(
                             div()
-                                .text_size(px(font::MICRO))
-                                .text_color(hex(pal.text_muted))
+                                .text_size(px(font::CAPTION))
+                                .line_height(px(16.))
+                                .text_color(hex(if is_active {
+                                    pal.text_secondary
+                                } else {
+                                    pal.text_muted
+                                }))
                                 .child(count.to_string()),
                         )
                     })
@@ -821,6 +659,24 @@ impl VaultPreview {
             );
         }
 
+        let unfiled =
+            self.page == Page::Vault && self.client.selected_folder.as_deref() == Some("");
+        let count = self
+            .ui
+            .folder_item_count(self.client.overview_generation, overview, "");
+        section = section.child(
+            sidebar_item(
+                "nav-unfiled",
+                unfiled,
+                "无文件夹",
+                glyph::FOLDER,
+                Some(count),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.select_vault_view(Filter::All, Some(String::new()), cx)
+            })),
+        );
+
         if self.folders.total_count() > 24 || self.page == Page::Folders {
             let active = self.page == Page::Folders;
             section = section.child(
@@ -828,25 +684,24 @@ impl VaultPreview {
                     .id("folders-page")
                     .cursor_pointer()
                     .relative()
-                    .h(px(30.))
+                    .h(px(RAIL_ROW_HEIGHT))
                     .px(px(12.))
                     .rounded(px(radius::CONTROL))
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .opacity(alpha)
                     .text_size(px(font::CAPTION))
+                    .line_height(px(16.))
                     .font_weight(if active {
-                        gpui::FontWeight::SEMIBOLD
+                        gpui::FontWeight::MEDIUM
                     } else {
                         gpui::FontWeight::NORMAL
                     })
-                    .text_color(hex(pal.accent_text))
-                    .when(active, |el| {
-                        el.bg(hex(pal.selected))
-                            .child(nav_pill_anchor(anchor_slot, true))
+                    .text_color(hex(pal.active_icon))
+                    .when(active, |el| el.bg(hex(pal.selected)))
+                    .when(!active, |el| {
+                        el.hover(move |s| s.bg(hex(pal.hover)).text_color(hex(pal.text)))
                     })
-                    .when(!active, |el| el.hover(move |s| s.bg(hex(pal.hover))))
                     .child(format!("管理全部文件夹（{}）", self.folders.total_count()))
                     .on_click(cx.listener(|this, _, _, cx| this.open_page(Page::Folders, cx))),
             );
@@ -909,17 +764,11 @@ impl VaultPreview {
         cx.notify();
     }
 
-    /// Floating spring-animated Account Switcher Popover anchored below the titlebar Avatar.
-    pub fn render_account_popover(
-        &self,
-        progress: f32,
-        compact_chrome: bool,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    /// Floating account switcher below the rail header.
+    pub fn render_account_popover(&self, progress: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let pal = theme::palette();
         let opacity = clamp_opacity(progress);
         let y_offset = 12. * (1. - progress);
-        let anchor_right = if compact_chrome { 12. } else { 142. };
 
         div()
             .id("account-popover-backdrop")
@@ -939,10 +788,10 @@ impl VaultPreview {
             .child(
                 elevated_card()
                     .absolute()
-                    .top(px(6. - y_offset))
-                    .right(px(anchor_right))
+                    .top(px(super::tokens::size::PANE_HEADER - 2. - y_offset))
+                    .left(px(10.))
                     .w(px(320.))
-                    .max_h(px(380.))
+                    .max_h(gpui::relative(0.8))
                     .opacity(opacity)
                     .overflow_hidden()
                     .flex()
@@ -960,7 +809,7 @@ impl VaultPreview {
                             .child(
                                 div()
                                     .text_size(px(font::CAPTION))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(hex(pal.text_secondary))
                                     .child(format!(
                                         "已连接账户（{}/5）",
@@ -1214,7 +1063,7 @@ impl VaultPreview {
                                     .child(
                                         div()
                                             .text_size(px(font::BODY_LG))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(hex(pal.text))
                                             .child("键盘快捷键"),
                                     ),
@@ -1242,7 +1091,7 @@ impl VaultPreview {
                                     .child(
                                         div()
                                             .text_size(px(font::CAPTION))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(hex(pal.text_secondary))
                                             .child(section),
                                     )
@@ -1372,7 +1221,7 @@ impl VaultPreview {
                             .child(
                                 div()
                                     .text_size(px(font::BODY_LG))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(hex(pal.text))
                                     .child(snapshot.title.clone()),
                             )
@@ -1404,7 +1253,7 @@ impl VaultPreview {
                             .items_center()
                             .justify_center()
                             .text_size(px(font::BODY))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(hex(if snapshot.danger {
                                 pal.danger
                             } else {
@@ -1453,7 +1302,7 @@ impl VaultPreview {
                 super::components::info_bar(super::toast::ToastKind::Info, label).child(
                     btn("cancel-operation", BtnVariant::Secondary)
                         .h(px(26.))
-                        .px(px(10.))
+                        .px(px(8.))
                         .text_size(px(font::CAPTION))
                         .child("取消请求")
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_pending(cx))),
@@ -1483,7 +1332,7 @@ impl VaultPreview {
                             el.child(
                                 btn("banner-sync-now", BtnVariant::Primary)
                                     .h(px(26.))
-                                    .px(px(10.))
+                                    .px(px(8.))
                                     .text_size(px(font::CAPTION))
                                     .child(if self.client.reconnect_available() {
                                         "重新连接"
@@ -1527,7 +1376,7 @@ impl VaultPreview {
                         el.child(
                             btn("offline-sync-now", BtnVariant::Primary)
                                 .h(px(26.))
-                                .px(px(10.))
+                                .px(px(8.))
                                 .text_size(px(font::CAPTION))
                                 .child(if self.client.reconnect_available() {
                                     "重新连接"

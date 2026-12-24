@@ -1563,6 +1563,7 @@ mod tests {
             last_sync: String::new(),
             failures: 0,
             read_only: false,
+            personal_blob_encryption: false,
         };
         folders.refresh(1, Some(&overview(&["old", "keep"])));
         assert!(folders.selected_ids.contains("old"));

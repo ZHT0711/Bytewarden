@@ -32,14 +32,20 @@ impl CipherRepository {
             .cloned())
     }
 
-    pub(super) fn find_many<'a>(
+    pub(super) fn audit_batch<'a>(
         &self,
         ids: impl IntoIterator<Item = &'a str>,
     ) -> Result<Vec<Cipher>, RepositoryError> {
         let guard = self.ciphers.read().map_err(|_| unavailable())?;
         Ok(ids
             .into_iter()
-            .filter_map(|id| guard.get(id).cloned())
+            .filter_map(|id| guard.get(id))
+            .filter(|c| match c.r#type as u8 {
+                1 => true,
+                2 => c.fields.as_ref().is_some_and(|fields| !fields.is_empty()),
+                _ => false,
+            })
+            .cloned()
             .collect())
     }
 

@@ -8,6 +8,7 @@ pub enum Filter {
     All,
     Favorites,
     Kind(u8),
+    Passkeys,
     Archived,
     Trash,
 }
@@ -23,6 +24,7 @@ pub const FILTERS: &[(Filter, &str, &str)] = &[
     (Filter::Kind(6), "银行账户", "\u{e825}"),
     (Filter::Kind(7), "驾驶执照", "\u{e804}"),
     (Filter::Kind(8), "护照", "\u{e909}"),
+    (Filter::Passkeys, "通行密钥", "\u{e928}"),
     (Filter::Archived, "归档", "\u{e7b8}"),
     (Filter::Trash, "回收站", "\u{e74d}"),
 ];
@@ -79,7 +81,7 @@ impl Sort {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Span {
     name_start: u32,
     sub_start: u32,
@@ -87,14 +89,47 @@ struct Span {
     end: u32,
 }
 
-/// Contiguous-arena normalized display metadata and one lazily selected order per snapshot.
-/// Packs all lowercased `name`, `subtitle`, and `website_host` slices into a single `String`
-/// buffer (2 heap allocations for 10,000 items instead of 30,000), zeroized on drop.
+impl Span {
+    // Rows past the last case conversion have no data in the arena.
+    #[inline]
+    fn at(spans: &[Self], index: usize) -> Self {
+        spans.get(index).copied().unwrap_or_default()
+    }
+
+    #[inline]
+    fn name<'a>(self, arena: &'a str, item: &'a Item) -> &'a str {
+        if self.name_start == self.sub_start {
+            &item.name
+        } else {
+            &arena[self.name_start as usize..self.sub_start as usize]
+        }
+    }
+    #[inline]
+    fn subtitle<'a>(self, arena: &'a str, item: &'a Item) -> &'a str {
+        if self.sub_start == self.host_start {
+            &item.subtitle
+        } else {
+            &arena[self.sub_start as usize..self.host_start as usize]
+        }
+    }
+    #[inline]
+    fn host<'a>(self, arena: &'a str, item: &'a Item) -> &'a str {
+        if self.host_start == self.end {
+            item.website_host.as_deref().unwrap_or_default()
+        } else {
+            &arena[self.host_start as usize..self.end as usize]
+        }
+    }
+}
+
+/// Keep only text that changes when lowercased. An empty range borrows its
+/// original field from the same overview generation, including empty fields.
 /// Item IDs and secret detail never enter search.
 #[derive(Default)]
 pub struct Index {
     arena: String,
     spans: Vec<Span>,
+    // Empty when the overview already has the requested sort order.
     order: Vec<usize>,
     sort: Option<Sort>,
     palette: Option<(String, Vec<usize>)>,
@@ -108,49 +143,74 @@ impl Drop for Index {
 
 impl Index {
     pub fn new(items: &[Item]) -> Self {
-        let estimated_bytes: usize = items
-            .iter()
-            .map(|it| {
-                it.name.len() + it.subtitle.len() + it.website_host.as_deref().map_or(0, str::len)
-            })
-            .sum();
-        let mut arena = String::with_capacity(estimated_bytes);
-        let mut spans = Vec::with_capacity(items.len());
-
-        for item in items {
-            let name_start = arena.len() as u32;
-            push_lowercase(&mut arena, &item.name);
-            let sub_start = arena.len() as u32;
-            push_lowercase(&mut arena, &item.subtitle);
-            let host_start = arena.len() as u32;
+        // Size the buffer first to avoid copies of display metadata on growth.
+        let mut spans = Vec::new();
+        let mut bytes = 0usize;
+        let offset = |n| u32::try_from(n).expect("normalized search index exceeds 4 GiB");
+        for (index, item) in items.iter().enumerate() {
+            let name_start = offset(bytes);
+            bytes += lowercase_bytes(&item.name);
+            let sub_start = offset(bytes);
+            bytes += lowercase_bytes(&item.subtitle);
+            let host_start = offset(bytes);
             if let Some(host) = item.website_host.as_deref() {
-                push_lowercase(&mut arena, host);
+                bytes += lowercase_bytes(host);
             }
-            let end = arena.len() as u32;
+            if bytes == name_start as usize {
+                continue;
+            }
+            // Keep direct indexing for mixed-case vaults without reserving a
+            // full table for already-normalized names, subtitles and hosts.
+            if index >= spans.capacity() {
+                let capacity = if index < 64 {
+                    items.len().min(64)
+                } else {
+                    items.len()
+                };
+                spans.reserve_exact(capacity - spans.len());
+            }
+            spans.resize(index, Span::default());
             spans.push(Span {
                 name_start,
                 sub_start,
                 host_start,
-                end,
+                end: offset(bytes),
             });
         }
-
+        let mut arena = String::with_capacity(bytes);
+        for (item, span) in items.iter().zip(&spans) {
+            if span.name_start == span.end {
+                continue;
+            }
+            if span.name_start != span.sub_start {
+                push_lowercase(&mut arena, &item.name);
+            }
+            if span.sub_start != span.host_start {
+                push_lowercase(&mut arena, &item.subtitle);
+            }
+            if span.host_start != span.end
+                && let Some(host) = item.website_host.as_deref()
+            {
+                push_lowercase(&mut arena, host);
+            }
+            debug_assert_eq!(arena.len(), span.end as usize);
+        }
         Self {
             arena,
             spans,
-            order: (0..items.len()).collect(),
+            order: Vec::new(),
             sort: None,
             palette: None,
         }
     }
 
     #[inline]
-    fn slices(&self, index: usize) -> (&str, &str, &str) {
-        let s = self.spans[index];
+    fn slices<'a>(&'a self, index: usize, item: &'a Item) -> (&'a str, &'a str, &'a str) {
+        let span = Span::at(&self.spans, index);
         (
-            &self.arena[s.name_start as usize..s.sub_start as usize],
-            &self.arena[s.sub_start as usize..s.host_start as usize],
-            &self.arena[s.host_start as usize..s.end as usize],
+            span.name(&self.arena, item),
+            span.subtitle(&self.arena, item),
+            span.host(&self.arena, item),
         )
     }
 
@@ -167,7 +227,7 @@ impl Index {
                     if parsed.is_empty() {
                         return true;
                     }
-                    let (name, subtitle, host) = self.slices(*index);
+                    let (name, subtitle, host) = self.slices(*index, item);
                     matches_terms(item, name, subtitle, host, &parsed)
                 })
                 .map(|(index, _)| index)
@@ -178,6 +238,7 @@ impl Index {
         self.palette.as_ref().map_or(&[], |(_, hits)| hits)
     }
 
+    #[cfg(test)]
     pub fn visible(
         &mut self,
         items: &[Item],
@@ -186,46 +247,160 @@ impl Index {
         sort: Sort,
         query: &str,
     ) -> Vec<usize> {
+        let mut rows = Vec::new();
+        self.visible_into(items, filter, folder, sort, query, &mut rows);
+        rows
+    }
+
+    pub fn visible_into(
+        &mut self,
+        items: &[Item],
+        filter: Filter,
+        folder: Option<&str>,
+        sort: Sort,
+        query: &str,
+        rows: &mut Vec<usize>,
+    ) {
+        rows.clear();
         if self.sort != Some(sort) {
             let arena = &self.arena;
             let spans = &self.spans;
-            self.order.sort_unstable_by(|i, j| {
+            let compare = |i: &usize, j: &usize| {
                 let (a, b) = (&items[*i], &items[*j]);
-                let si = spans[*i];
-                let sj = spans[*j];
-                let name_a = &arena[si.name_start as usize..si.sub_start as usize];
-                let name_b = &arena[sj.name_start as usize..sj.sub_start as usize];
-                let name = name_a.cmp(name_b);
-                let order = match sort {
-                    Sort::NameAsc => name,
-                    Sort::NameDesc => name.reverse(),
-                    Sort::Recent => date_order(&b.revision_date, &a.revision_date).then(name),
-                    Sort::Oldest => date_order(&a.revision_date, &b.revision_date).then(name),
+                let name = || {
+                    Span::at(spans, *i)
+                        .name(arena, a)
+                        .cmp(Span::at(spans, *j).name(arena, b))
                 };
-                order.then(a.id.cmp(&b.id)).then(i.cmp(j))
-            });
+                let order = match sort {
+                    Sort::NameAsc => name(),
+                    Sort::NameDesc => name().reverse(),
+                    Sort::Recent => date_order(&b.revision_date, &a.revision_date).then_with(name),
+                    Sort::Oldest => date_order(&a.revision_date, &b.revision_date).then_with(name),
+                };
+                order.then_with(|| a.id.cmp(&b.id)).then_with(|| i.cmp(j))
+            };
+            if (0..items.len()).is_sorted_by(|i, j| !compare(i, j).is_gt()) {
+                self.order = Vec::new();
+            } else {
+                if self.order.is_empty() {
+                    self.order = (0..items.len()).collect();
+                }
+                self.order.sort_unstable_by(compare);
+            }
             self.sort = Some(sort);
         }
-        let parsed = parse_query(query);
-        self.order
-            .iter()
-            .copied()
-            .filter(|index| {
-                let item = &items[*index];
-                if !category(item, filter) {
-                    return false;
-                }
-                if !folder.is_none_or(|f| item.folder_id.as_deref().unwrap_or("") == f) {
-                    return false;
-                }
-                if parsed.is_empty() {
-                    return true;
-                }
-                let (name, subtitle, host) = self.slices(*index);
-                matches_terms(item, name, subtitle, host, &parsed)
-            })
-            .collect()
+        if self.order.is_empty() {
+            self.project(0..items.len(), items, filter, folder, query, rows)
+        } else {
+            self.project(
+                self.order.iter().copied(),
+                items,
+                filter,
+                folder,
+                query,
+                rows,
+            )
+        }
     }
+
+    fn project(
+        &self,
+        order: impl Iterator<Item = usize>,
+        items: &[Item],
+        filter: Filter,
+        folder: Option<&str>,
+        query: &str,
+        rows: &mut Vec<usize>,
+    ) {
+        let parsed = parse_query(query);
+        let eligible = order.filter(|&index| {
+            let item = &items[index];
+            category(item, filter)
+                && folder.is_none_or(|f| item.folder_id.as_deref().unwrap_or("") == f)
+        });
+        // Pick the predicate once per query. Plain searches only inspect the
+        // two display fields, so skip host slicing and per-item term dispatch.
+        match parsed.as_slice() {
+            [] => {
+                if filter == Filter::All && folder.is_none() {
+                    rows.reserve_exact(items.len());
+                }
+                rows.extend(eligible);
+            }
+            [
+                QueryTerm {
+                    kind: TermKind::Any(word),
+                    negated: false,
+                },
+            ] => rows.extend(eligible.filter(|&i| self.matches_display(i, &items[i], word))),
+            [
+                QueryTerm {
+                    kind: TermKind::Any(first),
+                    negated: false,
+                },
+                QueryTerm {
+                    kind: TermKind::Any(second),
+                    negated: false,
+                },
+            ] => rows.extend(eligible.filter(|&i| {
+                self.matches_display(i, &items[i], first)
+                    && self.matches_display(i, &items[i], second)
+            })),
+            _ => rows.extend(eligible.filter(|&i| {
+                let (name, subtitle, host) = self.slices(i, &items[i]);
+                matches_terms(&items[i], name, subtitle, host, &parsed)
+            })),
+        }
+    }
+
+    #[inline]
+    fn matches_display(&self, index: usize, item: &Item, word: &str) -> bool {
+        let span = Span::at(&self.spans, index);
+        let name = span.name(&self.arena, item);
+        let subtitle = span.subtitle(&self.arena, item);
+        let n = word.len();
+        // For short strings, reject most positions by their end bytes before
+        // comparing the whole word. Bound both dimensions and keep the standard
+        // searcher for long fields, long phrases and very short queries.
+        if (4..=16).contains(&n) && name.len().max(subtitle.len()) <= 128 {
+            let needle = word.as_bytes();
+            let first = needle[0];
+            let last = needle[n - 1];
+            // Matching complete UTF-8 byte sequences is equivalent to str::contains.
+            // Keep fields separate so a match can never straddle their boundary.
+            let contains = |field: &str| {
+                field
+                    .as_bytes()
+                    .windows(n)
+                    .any(|w| w[0] == first && w[n - 1] == last && w == needle)
+            };
+            contains(name) || contains(subtitle)
+        } else {
+            name.contains(word) || subtitle.contains(word)
+        }
+    }
+}
+
+// Match push_lowercase character by character, including expanding mappings
+// such as U+0130. Zero means the snapshot already has the required spelling.
+fn lowercase_bytes(text: &str) -> usize {
+    if text.is_ascii() {
+        return if text.bytes().any(|b| b.is_ascii_uppercase()) {
+            text.len()
+        } else {
+            0
+        };
+    }
+    let mut changed = false;
+    let mut bytes = 0;
+    for ch in text.chars() {
+        for lower in ch.to_lowercase() {
+            changed |= lower != ch;
+            bytes += lower.len_utf8();
+        }
+    }
+    if changed { bytes } else { 0 }
 }
 
 #[inline]
@@ -233,8 +408,7 @@ fn push_lowercase(out: &mut String, text: &str) {
     if text.is_ascii() {
         let start = out.len();
         out.push_str(text);
-        // SAFETY: `text` is pure ASCII, so lowercasing bytes in place preserves UTF-8 validity.
-        unsafe { out.as_bytes_mut()[start..].make_ascii_lowercase() };
+        out[start..].make_ascii_lowercase();
     } else {
         for ch in text.chars() {
             for lower in ch.to_lowercase() {
@@ -479,6 +653,7 @@ fn category(item: &Item, filter: Filter) -> bool {
         Filter::Archived => item.archived,
         Filter::Favorites => item.favorite,
         Filter::All => !item.archived,
+        Filter::Passkeys => item.has_passkey && !item.archived,
         Filter::Kind(kind) => !item.archived && kind == item.item_type,
         Filter::Trash => unreachable!(),
     }
@@ -502,7 +677,35 @@ mod tests {
             restricted: false,
             revision_date: "2026-11-25T00:00:00Z".into(),
             website_host: None,
+            has_passkey: false,
         }
+    }
+
+    #[test]
+    fn passkey_filter_uses_only_active_login_metadata_and_respects_search() {
+        let mut items = vec![
+            item("0", "Regular", ""),
+            item("1", "Alpha", ""),
+            item("2", "Beta", ""),
+            item("3", "Gone", ""),
+            item("4", "Old", ""),
+        ];
+        for login in &mut items[1..] {
+            login.has_passkey = true;
+        }
+        items[3].deleted = true;
+        items[4].archived = true;
+        assert_eq!(
+            visible(&items, Filter::Passkeys, None, Sort::NameAsc, ""),
+            [1, 2]
+        );
+        assert_eq!(
+            visible(&items, Filter::Passkeys, None, Sort::NameAsc, "alpha"),
+            [1]
+        );
+        let exported = serde_json::to_value(&items[1]).unwrap();
+        assert!(exported.get("hasPasskey").is_none());
+        assert!(exported.get("has_passkey").is_none());
     }
 
     #[test]
@@ -523,6 +726,31 @@ mod tests {
         );
         assert_eq!(index.palette_items(&items, "user"), &[1, 3, 4, 5, 6, 7, 8]);
         assert!(index.palette_items(&items, "no-match").is_empty());
+    }
+
+    #[test]
+    fn natural_projection_drops_order_storage_and_rebuilds_it_after_switching_sort() {
+        let mut items = vec![
+            item("a", "Alpha", ""),
+            item("b", "alpha", ""),
+            item("c", "Beta", ""),
+        ];
+        items[2].revision_date = "2025-03-01".into();
+        let mut index = Index::new(&items);
+        for (sort, expected, natural) in [
+            (Sort::Recent, [0, 1, 2], true),
+            (Sort::NameDesc, [2, 0, 1], false),
+            (Sort::NameAsc, [0, 1, 2], true),
+            (Sort::Oldest, [2, 0, 1], false),
+            (Sort::Recent, [0, 1, 2], true),
+        ] {
+            assert_eq!(index.visible(&items, Filter::All, None, sort, ""), expected);
+            assert_eq!(index.order.capacity() == 0, natural);
+            assert_eq!(
+                index.visible(&items, Filter::All, None, sort, "alpha"),
+                [0, 1]
+            );
+        }
     }
 
     #[test]
@@ -565,6 +793,152 @@ mod tests {
             "10k four sorts, exact searches and assertions: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn index_borrows_normalized_fields_and_only_copies_case_changes() {
+        let mut items = [
+            item("0", "中文 123", "alice@example.test"),
+            item("1", "", "🚲"),
+        ];
+        items[0].website_host = Some("github.com".into());
+        let index = Index::new(&items);
+        assert_eq!(index.arena.capacity(), 0);
+        assert_eq!(index.spans.capacity(), 0);
+        let (name, subtitle, host) = index.slices(0, &items[0]);
+        assert!(std::ptr::eq(name, items[0].name.as_str()));
+        assert!(std::ptr::eq(subtitle, items[0].subtitle.as_str()));
+        assert!(std::ptr::eq(
+            host,
+            items[0].website_host.as_deref().unwrap()
+        ));
+        items[0].name = "İ 上车".into();
+        items[1].website_host = Some("EXAMPLE.test".into());
+        items[1].subtitle = "ΣΩ ẞ".into();
+        let mut index = Index::new(&items);
+        assert_eq!(index.arena, "i\u{307} 上车σω ßexample.test");
+        assert_eq!(
+            index.slices(0, &items[0]),
+            ("i\u{307} 上车", "alice@example.test", "github.com")
+        );
+        assert_eq!(index.slices(1, &items[1]), ("", "σω ß", "example.test"));
+        assert_eq!(index.palette_items(&items, "host:example user:σω"), [1]);
+    }
+
+    #[test]
+    fn normalized_rows_before_between_and_after_case_changes_are_borrowed() {
+        let mut items: Vec<_> = (0..1024)
+            .map(|i| item(&i.to_string(), "中文", "abc"))
+            .collect();
+        items[3].name = "AbC".into();
+        items[17].website_host = Some("EXAMPLE.test".into());
+        let mut index = Index::new(&items);
+        assert_eq!(index.spans.len(), 18);
+        assert!(index.spans.capacity() < items.len());
+        assert_eq!(index.arena, "abcexample.test");
+        for i in [0, 4, 16, 18, 1023] {
+            assert_eq!(index.slices(i, &items[i]), ("中文", "abc", ""));
+        }
+        assert_eq!(
+            index.visible(&items, Filter::All, None, Sort::Recent, "host:example"),
+            [17]
+        );
+        assert_eq!(
+            index.visible(&items, Filter::All, None, Sort::NameDesc, "name:abc"),
+            [3]
+        );
+        items[1000].subtitle = "HELLO".into();
+        let mut index = Index::new(&items);
+        assert_eq!(
+            index.visible(&items, Filter::All, None, Sort::Oldest, "hello"),
+            [1000]
+        );
+        assert_eq!(index.slices(1023, &items[1023]), ("中文", "abc", ""));
+    }
+
+    #[test]
+    fn plain_search_matches_general_predicate_across_filters_and_orderings() {
+        let mut items = vec![
+            item("0", "Alpha 合成", "USER03@example.test"),
+            item("1", "合成 Alpha", "a@user03"),
+            item("2", "İstanbul", "合成 🚲"),
+            item("3", "", "Alpha 合成"),
+            item("4", "xxAlpha", "beta"),
+            item("5", "abaaaababa", "aaaaaaba"),
+            item("6", &"中".repeat(43), "abcdefghijklmnopqr"),
+            item("7", &"a".repeat(128), "abcdefghijklmnop"),
+        ];
+        items[0].website_host = Some("hostonly.test".into());
+        items[0].favorite = true;
+        items[1].folder_id = Some("work".into());
+        items[1].has_passkey = true;
+        items[2].archived = true;
+        items[3].deleted = true;
+        let mut index = Index::new(&items);
+        for sort in [Sort::NameAsc, Sort::NameDesc, Sort::Recent, Sort::Oldest] {
+            for filter in [
+                Filter::All,
+                Filter::Favorites,
+                Filter::Kind(1),
+                Filter::Passkeys,
+                Filter::Archived,
+                Filter::Trash,
+            ] {
+                for folder in [None, Some(""), Some("work")] {
+                    for q in [
+                        "",
+                        "  ",
+                        "alpha",
+                        "AlpHa 合成",
+                        "user03",
+                        "03@",
+                        "haBE",
+                        "HOSTONLY",
+                        "\"alpha 合成\"",
+                        "i\u{307}st",
+                        "🚲",
+                        "alpha -user03",
+                        "host:hostonly",
+                        "type:login alpha",
+                        "合成 alp 03",
+                        "abc",
+                        "abcd",
+                        "aaaaaba",
+                        "aaaaacba",
+                        "合成",
+                        "中中",
+                        "abcdefghijklmnop",
+                        "abcdefghijklmnopq",
+                        "a",
+                        "aa",
+                        "aaaababa",
+                    ] {
+                        let result = index.visible(&items, filter, folder, sort, q);
+                        let terms = parse_query(q);
+                        let expected: Vec<_> = (0..items.len())
+                            .map(|i| index.order.get(i).copied().unwrap_or(i))
+                            .filter(|&i| {
+                                let item = &items[i];
+                                let (mut name, mut sub, mut host) =
+                                    (String::new(), String::new(), String::new());
+                                push_lowercase(&mut name, &item.name);
+                                push_lowercase(&mut sub, &item.subtitle);
+                                push_lowercase(
+                                    &mut host,
+                                    item.website_host.as_deref().unwrap_or_default(),
+                                );
+                                category(item, filter)
+                                    && folder.is_none_or(|f| {
+                                        item.folder_id.as_deref().unwrap_or("") == f
+                                    })
+                                    && matches_terms(item, &name, &sub, &host, &terms)
+                            })
+                            .collect();
+                        assert_eq!(result, expected, "{q:?}, {sort:?}, {folder:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

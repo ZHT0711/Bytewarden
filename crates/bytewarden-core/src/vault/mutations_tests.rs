@@ -396,6 +396,127 @@ fn new_input(kind: u8) -> VaultEditorData {
     })).unwrap()
 }
 
+#[tokio::test]
+async fn item_hosts_list_every_site_without_field_values_or_a_master_password() {
+    let client = Client::init_test_account_with_api_client(
+        test_bitwarden_com_account(),
+        ApiClient::new_mocked(|mock| {
+            mock.ciphers_api
+                .expect_post()
+                .times(2)
+                .returning(move |request| {
+                    let request = request.unwrap();
+                    Ok(response_for_request(request, uuid::Uuid::new_v4()))
+                });
+        }),
+    )
+    .await;
+    let mut cache = seeded_cache(&client, vec![], false).await;
+
+    let mut input = new_input(1);
+    input.reprompt = true;
+    input.uris = serde_json::from_value(json!([
+        {"uri": "https://Login.Example.invalid:8443/path", "match": null},
+        {"uri": "other.invalid", "match": null},
+        {"uri": "ftp://files.example.invalid", "match": null},
+        {"uri": "not a host", "match": null},
+        {"uri": "https://example.invalid/again", "match": null},
+        {"uri": "https://example.invalid/duplicate", "match": null}
+    ]))
+    .unwrap();
+    let login = cache.create(&client, input).await.unwrap();
+    let login = login.id.unwrap();
+
+    for (page, verdict) in [
+        (
+            "https://login.example.invalid:8443/next",
+            BrowserSite::Belongs,
+        ),
+        ("https://example.invalid:443/", BrowserSite::Belongs),
+        ("https://other.invalid/", BrowserSite::Belongs),
+        ("https://login.example.invalid/", BrowserSite::Foreign),
+        ("https://mail.example.invalid/", BrowserSite::Foreign),
+        ("http://example.invalid/", BrowserSite::Foreign),
+        ("https://example.invalid.evil.test/", BrowserSite::Foreign),
+        ("https://user@example.invalid/", BrowserSite::Foreign),
+    ] {
+        assert_eq!(
+            cache.browser_site(&client, &login, page).await.unwrap(),
+            verdict
+        );
+    }
+    // The reprompt does not guard sites, and no password was given.
+    assert_eq!(
+        cache.item_hosts(&client, &login).await.unwrap(),
+        ["login.example.invalid", "other.invalid", "example.invalid"]
+    );
+    assert!(cache.editor(&client, &login, "").await.is_err());
+
+    let note = cache.create(&client, new_input(2)).await.unwrap();
+    let note = note.id.unwrap();
+    assert!(cache.item_hosts(&client, &note).await.unwrap().is_empty());
+    assert!(cache
+        .item_hosts(&client, "00000000-0000-4000-8000-000000000000")
+        .await
+        .is_err());
+}
+
+#[test]
+fn browser_release_requires_https_and_respects_narrower_rules() {
+    let check = |saved: &str, mode: u8, page: &str| {
+        let uri: LoginUriView = serde_json::from_value(json!({"uri":saved,"match":mode})).unwrap();
+        browser_site_for_uris(page, &[uri])
+    };
+    use BrowserSite::*;
+    let url = "https://example.com/login";
+    assert_eq!(browser_site_for_uris(url, &[]), NoSite);
+    assert_eq!(browser_site_for_uris("http://example.com", &[]), Foreign);
+    assert_eq!(check(url, 0, "https://login.example.com"), Foreign);
+    assert_eq!(check(url, 1, "https://example.com:8443"), Foreign);
+    assert_eq!(check(url, 2, "https://example.com/login/step"), Belongs);
+    assert_eq!(check(url, 2, "https://example.com/other"), Foreign);
+    assert_eq!(check(url, 3, url), Belongs);
+    assert_eq!(check(url, 3, "https://example.com/login?x"), Foreign);
+    for mode in [4, 5] {
+        assert_eq!(check(url, mode, url), Foreign);
+    }
+    for saved in [
+        "ftp://example.com",
+        "http://example.com",
+        "not a host",
+        "https://user@example.com",
+    ] {
+        assert_eq!(check(saved, 0, url), Foreign);
+    }
+}
+
+#[test]
+fn site_host_keeps_intranet_names_and_refuses_other_schemes_and_embedded_credentials() {
+    assert_eq!(
+        site_host("HTTPS://Router.LAN:8443/x"),
+        Some("router.lan".into())
+    );
+    assert_eq!(
+        site_host("intranet.internal"),
+        Some("intranet.internal".into())
+    );
+    assert_eq!(site_host("http://127.0.0.1/"), Some("127.0.0.1".into()));
+    assert_eq!(site_host("http://[::1]:8080/"), Some("::1".into()));
+    assert_eq!(site_host("example.com."), Some("example.com".into()));
+    for value in [
+        "",
+        "  ",
+        "javascript:alert(1)",
+        "androidapp://com.example",
+        "ftp://example.com",
+        "https://user:pass@example.com",
+        "https://example.com@evil.example/",
+        "not a host",
+    ] {
+        assert_eq!(site_host(value), None, "{value:?}");
+    }
+}
+
 #[test]
 fn editor_input_cannot_inject_native_key_or_passkey_storage() {
     for property in ["key", "fido2Credentials", "passwordHistory", "attachments"] {

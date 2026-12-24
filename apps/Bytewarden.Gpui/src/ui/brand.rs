@@ -13,9 +13,9 @@ use super::{
 };
 
 const LOGO_DARK_PNG: &[u8] =
-    include_bytes!("../../../Bytewarden.WinUI/Assets/Square150x150Logo.scale-200_theme-dark.png");
+    include_bytes!("../../../Bytewarden.WinUI/Assets/Square44x44Logo.scale-200_theme-dark.png");
 const LOGO_LIGHT_PNG: &[u8] =
-    include_bytes!("../../../Bytewarden.WinUI/Assets/Square150x150Logo.scale-200_theme-light.png");
+    include_bytes!("../../../Bytewarden.WinUI/Assets/Square44x44Logo.scale-200_theme-light.png");
 
 #[cfg(windows)]
 const APP_ICON_ICO: &[u8] = include_bytes!("../../../Bytewarden.WinUI/Assets/AppIcon.ico");
@@ -47,8 +47,9 @@ fn brand_image(dark: bool) -> Option<Arc<RenderImage>> {
 /// Render the crisp Bytewarden Rust-gear + Shield brand mark at `logo_size` DIP,
 /// automatically adapting to the active dark/light theme.
 pub fn brand_logo(logo_size: f32) -> Div {
+    let dark = theme::is_dark();
     let pal = theme::palette();
-    if let Some(image) = brand_image(pal.dark) {
+    if let Some(image) = brand_image(dark) {
         div()
             .size(px(logo_size))
             .flex_shrink_0()

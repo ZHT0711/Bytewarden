@@ -13,6 +13,9 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
+    /// Every trigger this platform reports: system lock, sleep, and the
+    /// vault inactivity limit even in the foreground.
+    Automatic,
     AppRestart,
     Inactivity,
     SystemIdle,
@@ -21,8 +24,9 @@ pub enum Mode {
     Never,
 }
 impl Mode {
-    pub const CHOICES: [(Self, &'static str); 6] = [
-        (Self::Inactivity, "经过指定分钟"),
+    pub const CHOICES: [(Self, &'static str); 7] = [
+        (Self::Automatic, "自动：锁屏、休眠或保险库闲置"),
+        (Self::Inactivity, "仅后台闲置"),
         (Self::SystemIdle, "系统空闲 5 分钟"),
         (Self::SystemLock, "系统锁定时"),
         (Self::SystemSleep, "系统休眠时"),
@@ -31,6 +35,7 @@ impl Mode {
     ];
     fn key(self) -> &'static str {
         match self {
+            Self::Automatic => "automatic",
             Self::AppRestart => "restart",
             Self::Inactivity => "inactivity",
             Self::SystemIdle => "idle",
@@ -38,6 +43,21 @@ impl Mode {
             Self::SystemSleep => "sleep",
             Self::Never => "never",
         }
+    }
+    /// Events only arrive where the platform reports them, so following both
+    /// costs nothing where they do not exist.
+    fn follows_system(self, event: Event) -> bool {
+        matches!(
+            (event, self),
+            (Event::Lock, Self::SystemLock | Self::Automatic)
+                | (Event::Sleep, Self::SystemSleep | Self::Automatic)
+        )
+    }
+    fn uses_minutes(self) -> bool {
+        matches!(self, Self::Inactivity | Self::Automatic)
+    }
+    fn counts_inactivity(self, foreground: bool) -> bool {
+        self.uses_minutes() && (self == Self::Automatic || !foreground)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,7 +74,7 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
-            mode: Mode::AppRestart,
+            mode: Mode::Automatic,
             minutes: 15,
             action: Action::Lock,
         }
@@ -62,6 +82,7 @@ impl Default for Policy {
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Capabilities {
+    pub hotkey: bool,
     pub lock: bool,
     pub sleep: bool,
     pub idle: bool,
@@ -75,6 +96,7 @@ pub struct Capabilities {
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Event {
+    Emergency,
     Lock,
     Sleep,
 }
@@ -109,8 +131,8 @@ impl Policy {
         self.valid()
             && self.can_apply(state)
             && match mode {
-                Mode::Inactivity => {
-                    state == Session::Unlocked && !foreground && elapsed >= self.duration()
+                mode if mode.counts_inactivity(foreground) => {
+                    state == Session::Unlocked && elapsed >= self.duration()
                 }
                 Mode::SystemIdle => idle.is_some_and(|idle| idle >= 300_000),
                 _ => false,
@@ -168,6 +190,19 @@ struct Activity {
     state: Session,
 }
 
+impl Activity {
+    fn record_input(&mut self, now: u64, main_foreground: bool) {
+        // A late input cannot revive a vault while its timer is waiting to run.
+        if self.state == Session::Unlocked
+            && now > self.last_activity
+            && (!self.policy.mode.counts_inactivity(main_foreground)
+                || now - self.last_activity < self.policy.duration())
+        {
+            self.last_activity = now;
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct AccountState<'a> {
     id: &'a str,
@@ -218,15 +253,11 @@ impl Timeouts {
     }
     fn should_revoke_active(&self, active_id: Option<&str>, caps: Capabilities) -> bool {
         active_id.is_some_and(|id| {
-            self.pending.contains_key(id)
+            self.events.contains(&Event::Emergency)
+                || self.pending.contains_key(id)
                 || self.accounts.get(id).is_some_and(|activity| {
                     let mode = activity.policy.effective_mode(caps);
-                    self.events.iter().any(|event| {
-                        matches!(
-                            (event, mode),
-                            (Event::Lock, Mode::SystemLock) | (Event::Sleep, Mode::SystemSleep)
-                        )
-                    })
+                    self.events.iter().any(|event| mode.follows_system(*event))
                 })
         })
     }
@@ -296,7 +327,9 @@ impl Timeouts {
         let Some(observed) = idle.map(|idle| now.saturating_sub(idle)) else {
             return;
         };
-        if activity.state == Session::Unlocked
+        // Global input includes mouse motion. Automatic mode counts direct actions only.
+        if activity.policy.mode == Mode::Inactivity
+            && activity.state == Session::Unlocked
             && observed > activity.last_activity
             && observed.saturating_sub(activity.last_activity) < activity.policy.duration()
         {
@@ -311,18 +344,19 @@ impl Timeouts {
         caps: Capabilities,
         ready: bool,
     ) {
+        let emergency = self.events.contains(&Event::Emergency);
         for account in accounts {
+            if emergency && account.state == Session::Unlocked {
+                self.pending
+                    .entry(account.id.to_owned())
+                    .or_insert(Action::Lock);
+            }
             let Some(activity) = self.accounts.get(account.id) else {
                 continue;
             };
             let policy = activity.policy;
             let mode = policy.effective_mode(caps);
-            let system_event = self.events.iter().any(|event| {
-                matches!(
-                    (event, mode),
-                    (Event::Lock, Mode::SystemLock) | (Event::Sleep, Mode::SystemSleep)
-                )
-            });
+            let system_event = self.events.iter().any(|event| mode.follows_system(*event));
             if (system_event && policy.can_apply(account.state))
                 || policy.expired(
                     mode,
@@ -358,9 +392,8 @@ impl Timeouts {
                     return None;
                 }
                 match policy.effective_mode(caps) {
-                    Mode::Inactivity
-                        if account.state == Session::Unlocked
-                            && !(account.active && self.foreground) =>
+                    mode if mode.counts_inactivity(account.active && self.foreground)
+                        && account.state == Session::Unlocked =>
                     {
                         let deadline = activity.last_activity.saturating_add(policy.duration());
                         Some(if deadline <= now {
@@ -407,9 +440,16 @@ impl VaultPreview {
         .detach();
     }
 
-    fn on_timeout_event(&mut self, event: Event, cx: &mut Context<Self>) {
+    pub(super) fn on_timeout_event(&mut self, event: Event, cx: &mut Context<Self>) {
         if self.closing {
             return;
+        }
+        if event == Event::Emergency {
+            self.timeouts.retry_after = 0;
+            if self.client.active().is_none() {
+                self.clear_account_view(cx);
+                self.cancel_pending(cx);
+            }
         }
         if !self.timeouts.events.contains(&event) {
             self.timeouts.events.push(event);
@@ -421,23 +461,38 @@ impl VaultPreview {
     }
 
     pub fn record_vault_activity(&mut self, _cx: &mut Context<Self>) {
-        if self.closing || !self.timeouts.foreground {
+        if self.timeouts.foreground {
+            self.record_active_input();
+        }
+    }
+
+    pub(crate) fn record_quick_window_activity(&mut self, window: &Window) {
+        // A live popup can receive direct input while the main window is minimized.
+        // Never change the main foreground flag or enable global idle observations.
+        if window.is_window_active() && self.quick_window_is_open(window) {
+            self.record_active_input();
+        }
+    }
+
+    fn record_active_input(&mut self) {
+        if self.closing || self.lock_queued {
             return;
         }
-        if let Some(activity) = self
-            .client
-            .active()
-            .and_then(|a| self.timeouts.accounts.get_mut(&a.id))
+        let Some(account) = self.client.active() else {
+            return;
+        };
+        if account.session() != Session::Unlocked
+            || self.timeouts.in_flight.contains_key(&account.id)
+            || self
+                .timeouts
+                .should_revoke_active(Some(&account.id), self.timeouts.capabilities())
         {
-            let now = host::now();
-            if activity.state == Session::Unlocked
-                && now.saturating_sub(activity.last_activity) >= 1_000
-            {
-                activity.last_activity = now;
-            }
+            return;
         }
-        // Foreground inactivity is suppressed. The existing deadline rechecks its
-        // timestamp on wake, so input never allocates timers or requests a redraw.
+        if let Some(activity) = self.timeouts.accounts.get_mut(&account.id) {
+            activity.record_input(host::now(), self.timeouts.foreground);
+        }
+        // The existing deadline rechecks the timestamp without a new timer or redraw.
     }
 
     pub fn update_vault_timeouts(&mut self, cx: &mut Context<Self>) {
@@ -666,6 +721,72 @@ mod tests {
         );
     }
     #[test]
+    fn default_policy_follows_system_events_and_vault_inactivity() {
+        let policy = Policy::default();
+        assert_eq!(policy.mode, Mode::Automatic);
+        assert_eq!(policy.action, Action::Lock);
+        assert_eq!(policy.minutes, 15);
+        assert_eq!(Policy::parse("automatic\n15\nlock\n"), Some(policy));
+
+        assert!(!policy.expired(Mode::Automatic, Session::Unlocked, true, 899_999, None));
+        assert!(policy.expired(Mode::Automatic, Session::Unlocked, true, 900_000, None));
+        assert!(!policy.expired(Mode::Automatic, Session::Unlocked, false, 899_999, None));
+        assert!(policy.expired(Mode::Automatic, Session::Unlocked, false, 900_000, None));
+        assert!(!policy.expired(Mode::Automatic, Session::Locked, false, u64::MAX, None));
+
+        // A mode that did not ask for system events still ignores them.
+        for mode in [
+            Mode::Automatic,
+            Mode::AppRestart,
+            Mode::Inactivity,
+            Mode::SystemIdle,
+            Mode::SystemLock,
+            Mode::SystemSleep,
+            Mode::Never,
+        ] {
+            assert_eq!(
+                mode.follows_system(Event::Lock),
+                matches!(mode, Mode::SystemLock | Mode::Automatic),
+                "{mode:?}"
+            );
+            assert_eq!(
+                mode.follows_system(Event::Sleep),
+                matches!(mode, Mode::SystemSleep | Mode::Automatic),
+                "{mode:?}"
+            );
+        }
+
+        // A profile that never saved a policy gets exactly that behaviour.
+        let mut timeouts = Timeouts {
+            restarted: true,
+            ..Timeouts::default()
+        };
+        timeouts.accounts.insert(
+            "account".into(),
+            Activity {
+                scope: String::new(),
+                policy,
+                last_activity: 100,
+                state: Session::Unlocked,
+            },
+        );
+        let background = [AccountState {
+            id: "account",
+            state: Session::Unlocked,
+            active: false,
+        }];
+        assert_eq!(
+            timeouts.next_deadline(&background, 200, Capabilities::default()),
+            Some(900_100)
+        );
+        assert!(!timeouts.should_revoke_active(Some("account"), Capabilities::default()));
+        timeouts.events.push(Event::Lock);
+        assert!(timeouts.should_revoke_active(Some("account"), Capabilities::default()));
+        timeouts.collect(&background, 200, None, Capabilities::default(), true);
+        assert_eq!(timeouts.pending.get("account"), Some(&Action::Lock));
+        assert!(timeouts.events.is_empty(), "consumed once evaluated");
+    }
+    #[test]
     fn storage_roundtrips_all_modes_and_rejects_invalid_or_truncated_values() {
         for (mode, _) in Mode::CHOICES {
             for action in [Action::Lock, Action::LogOut] {
@@ -731,6 +852,7 @@ mod tests {
     #[test]
     fn system_events_revoke_only_the_matching_active_account_worker() {
         let caps = Capabilities {
+            hotkey: false,
             lock: true,
             sleep: true,
             idle: true,
@@ -796,6 +918,7 @@ mod tests {
     #[test]
     fn lock_event_survives_busy_unlock_and_sleep_targets_only_matching_policies() {
         let caps = Capabilities {
+            hotkey: false,
             lock: true,
             sleep: true,
             idle: true,
@@ -858,6 +981,48 @@ mod tests {
         assert_eq!(timeouts.pending.get("sleep"), Some(&Action::LogOut));
     }
     #[test]
+    fn emergency_locks_all_accounts_even_if_never_and_rechecks_busy_unlock() {
+        let mut timeouts = Timeouts {
+            restarted: true,
+            ..Timeouts::default()
+        };
+        let caps = Capabilities::default();
+        timeouts.accounts.insert(
+            "active".into(),
+            Activity {
+                scope: String::new(),
+                policy: Policy {
+                    mode: Mode::Never,
+                    action: Action::LogOut,
+                    ..Policy::default()
+                },
+                last_activity: 100,
+                state: Session::Locked,
+            },
+        );
+        timeouts.events.push(Event::Emergency);
+        let mut accounts = [
+            AccountState {
+                id: "active",
+                state: Session::Locked,
+                active: true,
+            },
+            AccountState {
+                id: "background",
+                state: Session::Unlocked,
+                active: false,
+            },
+        ];
+        timeouts.collect(&accounts, 150, None, caps, false);
+        assert!(timeouts.should_revoke_active(Some("active"), caps));
+        assert_eq!(timeouts.pending.get("background"), Some(&Action::Lock));
+        assert!(!timeouts.pending.contains_key("active"));
+        accounts[0].state = Session::Unlocked;
+        timeouts.collect(&accounts, 200, None, caps, true);
+        assert_eq!(timeouts.pending.get("active"), Some(&Action::Lock));
+        assert!(timeouts.events.is_empty());
+    }
+    #[test]
     fn restart_logout_is_once_and_idle_does_not_allocate_per_account_timers() {
         let mut timeouts = Timeouts::default();
         for id in ["first", "second"] {
@@ -866,6 +1031,7 @@ mod tests {
                 Activity {
                     scope: String::new(),
                     policy: Policy {
+                        mode: Mode::AppRestart,
                         action: Action::LogOut,
                         ..Policy::default()
                     },
@@ -946,6 +1112,72 @@ mod tests {
         timeouts.finish_transitions(&accounts[..1]);
         assert!(timeouts.pending.is_empty());
         assert_eq!(timeouts.retry_after, 0);
+    }
+    #[test]
+    fn automatic_foreground_counts_only_vault_input_and_rejects_late_activity() {
+        let mut t = Timeouts {
+            foreground: true,
+            restarted: true,
+            ..Default::default()
+        };
+        t.accounts.insert(
+            "a".into(),
+            Activity {
+                scope: String::new(),
+                policy: Policy::default(),
+                last_activity: 100,
+                state: Session::Unlocked,
+            },
+        );
+        let accounts = [AccountState {
+            id: "a",
+            active: true,
+            state: Session::Unlocked,
+        }];
+        let caps = Capabilities::default();
+        assert_eq!(t.next_deadline(&accounts, 200, caps), Some(900_100));
+        t.observe_windows_input(Some("a"), 880_000, Some(0));
+        assert_eq!(t.accounts["a"].last_activity, 100);
+        t.accounts.get_mut("a").unwrap().record_input(900_099, true);
+        t.collect(&accounts, 900_100, Some(0), caps, true);
+        assert!(t.pending.is_empty());
+        assert_eq!(t.next_deadline(&accounts, 900_100, caps), Some(1_800_099));
+        t.accounts
+            .get_mut("a")
+            .unwrap()
+            .record_input(1_800_099, true);
+        t.collect(&accounts, 1_800_099, Some(0), caps, true);
+        assert_eq!(t.pending.get("a"), Some(&Action::Lock));
+    }
+    #[test]
+    fn quick_input_extends_only_live_deadlines_while_main_is_in_background() {
+        for mode in [Mode::Automatic, Mode::Inactivity] {
+            let mut activity = Activity {
+                scope: String::new(),
+                policy: Policy {
+                    mode,
+                    ..inactivity(Action::Lock)
+                },
+                last_activity: 100,
+                state: Session::Unlocked,
+            };
+            activity.record_input(60_099, false);
+            assert_eq!(activity.last_activity, 60_099);
+            activity.record_input(120_099, false);
+            activity.record_input(120_100, false);
+            assert_eq!(activity.last_activity, 60_099);
+            activity.record_input(120_100, true);
+            // Only the background-only policy pauses while the main window is active.
+            let expected = if mode == Mode::Inactivity {
+                120_100
+            } else {
+                60_099
+            };
+            assert_eq!(activity.last_activity, expected);
+            activity.state = Session::Locked;
+            activity.record_input(expected + 1, false);
+            assert_eq!(activity.last_activity, expected);
+        }
     }
     #[test]
     fn windows_input_does_not_bridge_expired_or_background_intervals() {

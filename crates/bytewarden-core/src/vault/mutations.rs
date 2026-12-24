@@ -525,6 +525,70 @@ impl VaultCache {
         })
     }
 
+    /// Decide inside the core so saved URLs, including their paths, never leave it.
+    pub(crate) async fn browser_site(
+        &self,
+        client: &Client,
+        id: &str,
+        page: &str,
+    ) -> Result<BrowserSite, VaultError> {
+        self.ensure_synced()?;
+        let cipher = self.find_cipher(id)?;
+        let view = client
+            .vault()
+            .ciphers()
+            .decrypt(cipher.clone())
+            .await
+            .map_err(|_| VaultError::DecryptionFailed)?;
+        if !view.view_password || view.partial || cipher.partial_data.is_some() {
+            return Ok(BrowserSite::Foreign);
+        }
+        let Some(login) = view.login.as_ref() else {
+            return Ok(BrowserSite::Foreign);
+        };
+        Ok(browser_site_for_uris(
+            page,
+            login.uris.as_deref().unwrap_or_default(),
+        ))
+    }
+
+    /// Hosts of every website address of an item, de-duplicated. No field
+    /// value leaves this call and the master-password reprompt does not apply
+    /// to sites, so a caller can bind a request to an item before asking for
+    /// a password. Items that hide their fields return nothing.
+    pub(crate) async fn item_hosts(
+        &self,
+        client: &Client,
+        id: &str,
+    ) -> Result<Vec<String>, VaultError> {
+        self.ensure_synced()?;
+        let cipher = self.find_cipher(id)?;
+        let view = client
+            .vault()
+            .ciphers()
+            .decrypt(cipher.clone())
+            .await
+            .map_err(|_| VaultError::DecryptionFailed)?;
+        if !view.view_password || view.partial || cipher.partial_data.is_some() {
+            return Ok(Vec::new());
+        }
+        let mut hosts = Vec::new();
+        for host in view
+            .login
+            .as_ref()
+            .and_then(|login| login.uris.as_ref())
+            .into_iter()
+            .flatten()
+            .filter_map(|uri| uri.uri.as_deref())
+            .filter_map(site_host)
+        {
+            if !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+        Ok(hosts)
+    }
+
     fn validate_input(&self, input: &VaultEditorData) -> Result<(), VaultError> {
         if input.name.trim().is_empty()
             || input
@@ -578,6 +642,7 @@ impl VaultCache {
             return Err(VaultError::Validation);
         }
         let mut view = new_view(input.item_type)?;
+        check_developer_limits(client, &input, None)?;
         apply_input(&mut view, &input)?;
         let request = CipherCreateRequest {
             organization_id: None,
@@ -641,6 +706,10 @@ impl VaultCache {
             .is_some_and(|items| !items.is_empty())
         {
             return Err(VaultError::AttachmentUnavailable);
+        }
+        if let Err(err) = check_developer_limits(client, &input, Some(&view)) {
+            super::scrub_cipher_view(&mut view);
+            return Err(err);
         }
         apply_input(&mut view, &input)?;
         if input.remove_saved_passkey {
@@ -1043,6 +1112,80 @@ fn has_passkey(view: &CipherView) -> bool {
         .is_some_and(|credentials| !credentials.is_empty())
 }
 
+/// Host of an http or https address, in lowercase and without a port or a
+/// trailing dot. Unlike the icon projection, intranet and special-use names
+/// count, because users save them; an address with a password in it does not.
+fn site_host(value: &str) -> Option<String> {
+    let value = value.trim();
+    let url = if value.contains("://") {
+        url::Url::parse(value).ok()?
+    } else {
+        url::Url::parse(&format!("https://{value}")).ok()?
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let host = match url.host()? {
+        url::Host::Domain(host) => host.trim_end_matches('.').to_owned(),
+        url::Host::Ipv4(address) => address.to_string(),
+        url::Host::Ipv6(address) => address.to_string(),
+    };
+    (!host.is_empty()).then_some(host)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserSite {
+    Belongs,
+    NoSite,
+    Foreign,
+}
+
+fn browser_site_for_uris(page: &str, uris: &[LoginUriView]) -> BrowserSite {
+    use bitwarden_vault::UriMatchType;
+    let secure = |raw: &str| {
+        url::Url::parse(raw).ok().filter(|u| {
+            u.scheme() == "https"
+                && u.host().is_some()
+                && u.username().is_empty()
+                && u.password().is_none()
+        })
+    };
+    let Some(target) = secure(page) else {
+        return BrowserSite::Foreign;
+    };
+    let mut result = BrowserSite::NoSite;
+    for uri in uris {
+        let Some(raw) = uri.uri.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        // Invalid and disabled rules must never turn into an unbound login.
+        result = BrowserSite::Foreign;
+        let saved = if raw.contains("://") {
+            secure(raw)
+        } else {
+            secure(&format!("https://{raw}"))
+        };
+        let Some(saved) = saved else { continue };
+        if saved.origin() != target.origin() {
+            continue;
+        }
+        // Discovery can rank sibling hosts. Release always requires an explicit origin.
+        let allowed = match uri.r#match {
+            None | Some(UriMatchType::Host | UriMatchType::Domain) => true,
+            Some(UriMatchType::Exact) => saved == target,
+            Some(UriMatchType::StartsWith) => target.as_str().starts_with(saved.as_str()),
+            Some(UriMatchType::Never | UriMatchType::RegularExpression) => false,
+        };
+        if allowed {
+            return BrowserSite::Belongs;
+        }
+    }
+    result
+}
+
 fn schema(kind: u8) -> &'static [&'static str] {
     match kind {
         1 => &["username", "password", "totp"],
@@ -1175,6 +1318,25 @@ pub(super) fn new_view(kind: u8) -> Result<CipherView, VaultError> {
         json!({})
     };
     serde_json::from_value(data).map_err(|_| VaultError::Validation)
+}
+
+// Match the SDK's create/edit choice of encrypted request format. Existing
+// ciphers may migrate to blob format on edit, so check the writing context.
+fn check_developer_limits(
+    client: &Client,
+    input: &VaultEditorData,
+    previous: Option<&CipherView>,
+) -> Result<(), VaultError> {
+    if matches!(input.item_type, 2 | 5)
+        && !bitwarden_vault::should_use_blob_encryption(
+            &client.internal.get_key_store().context(),
+            previous.and_then(|view| view.organization_id),
+        )
+    {
+        super::developer_limits::validate(input, previous)
+            .map_err(|_| VaultError::DeveloperFieldTooLong)?;
+    }
+    Ok(())
 }
 
 fn apply_input(view: &mut CipherView, input: &VaultEditorData) -> Result<(), VaultError> {

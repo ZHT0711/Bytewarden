@@ -3,6 +3,39 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use windows_sys::Win32::System::{StationsAndDesktops::*, Threading::GetCurrentThreadId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CWF_CREATE_ONLY, WSF_VISIBLE};
+
+    #[test]
+    fn prepared_native_formats_exclude_history_and_cloud_before_unicode_text() {
+        // Check the actual movable Windows buffers without opening any clipboard.
+        let owner = Uuid::new_v4();
+        assert!(prepare_copy("", owner).is_none());
+        assert!(prepare_copy("bad\0text", owner).is_none());
+        let text = "synthetic 甲😀";
+        let blocks = prepare_copy(text, owner).unwrap();
+        let utf16: Vec<_> = text
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let expected = [
+            (format("CanIncludeInClipboardHistory"), &[0u8; 4] as &[u8]),
+            (format("CanUploadToCloudClipboard"), &[0; 4]),
+            (format("Bytewarden.GPUI.ClipboardOwner"), owner.as_bytes()),
+            (CF_UNICODETEXT, utf16.as_slice()),
+        ];
+        for ((id, block), (expected_id, expected_bytes)) in blocks.iter().zip(expected) {
+            assert_eq!(*id, expected_id);
+            assert_eq!(block.1, expected_bytes.len());
+            unsafe {
+                let data = GlobalLock(block.0);
+                assert!(!data.is_null());
+                let same = slice::from_raw_parts(data.cast::<u8>(), block.1) == expected_bytes;
+                GlobalUnlock(block.0);
+                assert!(same);
+            }
+        }
+    }
 
     struct IsolatedStation {
         original_station: HWINSTA,
@@ -27,7 +60,7 @@ mod tests {
                 };
                 state.station = CreateWindowStationW(
                     wide(&format!("BytewardenClipboardTest-{}", Uuid::new_v4())).as_ptr(),
-                    0,
+                    CWF_CREATE_ONLY,
                     0x2f,
                     ptr::null(), // Enumerate/read, clipboard, desktop creation and atoms only.
                 );
@@ -37,6 +70,22 @@ mod tests {
                     std::io::Error::last_os_error()
                 );
                 assert_ne!(state.station, state.original_station);
+                let mut flags = USEROBJECTFLAGS::default();
+                assert_ne!(
+                    GetUserObjectInformationW(
+                        state.station,
+                        UOI_FLAGS,
+                        ptr::from_mut(&mut flags).cast(),
+                        std::mem::size_of_val(&flags) as u32,
+                        ptr::null_mut(),
+                    ),
+                    0
+                );
+                assert_eq!(
+                    flags.dwFlags & WSF_VISIBLE as u32,
+                    0,
+                    "refuse interactive station"
+                );
                 assert_ne!(SetProcessWindowStation(state.station), 0);
                 state.desktop = CreateDesktopW(
                     wide("test").as_ptr(),

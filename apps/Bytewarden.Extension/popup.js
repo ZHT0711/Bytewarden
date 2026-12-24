@@ -27,9 +27,117 @@ let stateRevision = 0;
 let vaultRequest = 0;
 let profilesRequest = 0;
 let generatorRequest = 0;
+let activePanel = "vault";
+let displayedQuery = null;
+let canFillPage = false;
+let popupApp = null;
+
+function renderPageContext(tab) {
+  let url;
+  try {
+    url = new URL(tab?.url);
+  } catch {
+    // Browser-internal pages may not expose a URL.
+  }
+  const web = url?.protocol === "https:" || url?.protocol === "http:";
+  canFillPage = url?.protocol === "https:" && tab?.id != null;
+  // Show the origin only, never credentials, paths, queries or fragments.
+  // Host matching does not replace the origin and ticket checks during fill.
+  const origin = web ? url.origin : "当前页面不支持填充";
+  $("page-host").textContent = origin;
+  $("page-host").title = origin;
+  $("page-origin").classList.toggle("secure", canFillPage);
+  $("page-protocol").textContent = canFillPage ? "HTTPS" : "不可填充";
+  $("fill-scope").textContent = canFillPage ? "仅在当前页面授权填充" : "仅支持在 HTTPS 页面填充";
+  $("version").textContent = browser.runtime.getManifest?.().version || "";
+  $("btn-gen-fill").disabled = !canFillPage;
+}
+
+function showPanel(panel) {
+  if (activePanel === "generator" && panel !== activePanel) {
+    generatorRequest++;
+    $("gen-output").textContent = "";
+  }
+  activePanel = panel;
+  for (const name of ["vault", "profiles", "generator", "create"]) {
+    $("tab-" + name).classList.toggle("hidden", panel !== name);
+  }
+  for (const btn of document.querySelectorAll(".seg-btn")) {
+    const active = btn.dataset.tab === panel;
+    btn.classList.toggle("active", active);
+    btn.ariaPressed = String(active);
+  }
+  $("subpage-head").classList.toggle("hidden", panel === "vault");
+  $("subpage-title").textContent = {
+    profiles: "银行卡与身份", generator: "密码生成器", create: "新增登录项",
+  }[panel] || "";
+  // Move the one tools group between hosts; existing nodes and listeners stay intact.
+  const tools = $("tools");
+  const toolsHost = panel === "vault" ? $("search-row") : $("subpage-head");
+  if (tools && toolsHost && toolsHost.children[toolsHost.children.length - 1] !== tools) {
+    toolsHost.append(tools);
+  }
+  fitPopupHeight();
+}
+
+function fitPopupHeight() {
+  if (typeof window === "undefined" || typeof getComputedStyle !== "function") return;
+  if (typeof document.querySelector !== "function") return;
+  if (!popupApp) popupApp = document.querySelector(".app");
+  if (!popupApp || !popupApp.style || typeof popupApp.getBoundingClientRect !== "function") return;
+  popupApp.classList.add("is-measuring");
+  const styles = getComputedStyle(popupApp);
+  const readVar = (name, fallback) =>
+    parseFloat(typeof styles.getPropertyValue === "function" ? styles.getPropertyValue(name) : "") || fallback;
+  const minHeight = readVar("--popup-min", 300);
+  const maxHeight = readVar("--popup-max", 580);
+  const naturalHeight = Math.ceil(popupApp.getBoundingClientRect().height);
+  popupApp.classList.remove("is-measuring");
+  const target = Math.max(minHeight, Math.min(maxHeight, naturalHeight));
+  const nextHeight = `${target}px`;
+  if (popupApp.style.height !== nextHeight) popupApp.style.height = nextHeight;
+}
+
+function setButtonContent(btn, label, iconName, keepLabel = false) {
+  if (!iconName || typeof document.createElementNS !== "function") {
+    btn.textContent = label;
+    return;
+  }
+  const svgNS = "http://www.w3.org/2000/svg";
+  const icon = document.createElementNS(svgNS, "svg");
+  icon.setAttribute("viewBox", "0 0 16 16");
+  icon.setAttribute("aria-hidden", "true");
+  icon.setAttribute("focusable", "false");
+  icon.classList.add("btn-icon");
+  const use = document.createElementNS(svgNS, "use");
+  use.setAttribute("href", "#icon-" + iconName);
+  icon.appendChild(use);
+  const text = document.createElement("span");
+  text.className = "btn-text";
+  text.textContent = label;
+  btn.replaceChildren(icon, text);
+  btn.classList.add("has-icon");
+  if (keepLabel) btn.classList.add("keep-label");
+}
+
+function itemTile(name) {
+  const tile = document.createElement("span");
+  const label = (name || "").trim();
+  let hash = 0;
+  for (const ch of label) hash = (hash * 31 + ch.codePointAt(0)) >>> 0;
+  tile.className = "item-tile tile-" + (hash % 6);
+  tile.textContent = (label.match(/[\p{L}\p{N}]/u)?.[0] || "B").toUpperCase();
+  tile.ariaHidden = "true";
+  return tile;
+}
 
 function clearPrivateView() {
   clearTimeout(searchDebounce);
+  displayedQuery = null;
+  showPanel("vault");
+  for (const id of ["search-clear", "section-tab-matches", "section-results", "vault-empty"]) {
+    $(id).classList.add("hidden");
+  }
   for (const id of ["list-tab-matches", "list-results", "list-cards", "list-identities"]) {
     $(id).replaceChildren();
   }
@@ -41,6 +149,7 @@ function clearPrivateView() {
   $("toast").textContent = "";
   $("toast").classList.add("hidden");
   kbSelectedIndex = 0;
+  fitPopupHeight();
 }
 
 function syncKeyboardHighlight() {
@@ -82,7 +191,8 @@ async function nativeCall(command, payload = {}) {
 function renderState(state, rawError = null) {
   stateRevision++;
   const scopeKeys = ["accountId", "accountEmail", "session", "desktopRunning", "enabled"];
-  if (scopeKeys.some(key => currentState?.[key] !== state?.[key])) {
+  const scopeChanged = scopeKeys.some(key => currentState?.[key] !== state?.[key]);
+  if (scopeChanged) {
     popupGeneration++;
     clearPrivateView();
   }
@@ -106,9 +216,10 @@ function renderState(state, rawError = null) {
     } else {
       $("offline-title").textContent = "桌面端尚未运行";
       $("offline-desc").textContent =
-        "浏览器扩展不驻留任何密码库副本，点击下方按钮即可拉起轻量级 Bytewarden 桌面端。";
+        "启动桌面端并解锁保险库后，即可搜索和填充登录项。";
     }
     viewOffline.classList.remove("hidden");
+    fitPopupHeight();
     return;
   }
 
@@ -118,6 +229,7 @@ function renderState(state, rawError = null) {
     $("offline-desc").textContent =
       "请在 Bytewarden 桌面端「设置 → 安全与超时 → 浏览器扩展联动」中开启开关。";
     viewOffline.classList.remove("hidden");
+    fitPopupHeight();
     return;
   }
 
@@ -127,7 +239,7 @@ function renderState(state, rawError = null) {
     $("locked-desc").textContent =
       state.session === "signedOut"
         ? "请先在 Bytewarden 桌面端登录账户。"
-        : `账户 ${state.accountEmail || ""} 已锁定，支持 PIN 码或系统生物识别直接解锁。`;
+        : "解锁后即可在当前页面搜索和填充登录项。";
     const showPin = state.session === "locked" && Boolean(state.pinEnabled);
     $("pin-unlock-box").classList.toggle("hidden", !showPin);
     $("btn-hello-unlock").classList.toggle("hidden", !state.helloEnabled);
@@ -135,6 +247,7 @@ function renderState(state, rawError = null) {
     if (showPin) {
       setTimeout(() => $("pin-unlock-input").focus(), 40);
     }
+    fitPopupHeight();
     return;
   }
 
@@ -142,16 +255,20 @@ function renderState(state, rawError = null) {
   unlockedActions.classList.remove("hidden");
   viewUnlocked.classList.remove("hidden");
   refreshVaultList();
-  setTimeout(() => $("search-input").focus(), 30);
+  if (activePanel === "profiles") refreshProfilesList();
+  fitPopupHeight();
+  if (scopeChanged) setTimeout(() => {
+    if (activePanel === "vault" && currentState?.session === "unlocked") $("search-input").focus();
+  }, 30);
 }
 
-function createVaultRow(item) {
+function createVaultRow(item, match = false) {
   const row = document.createElement("div");
-  row.className = "vault-row";
+  row.className = match ? "vault-row match-row" : "vault-row";
 
   const main = document.createElement("div");
   main.className = "row-main";
-  main.title = "点击自动填充到当前网页";
+  main.title = canFillPage ? "填充到当前网页" : "仅支持在 HTTPS 页面填充";
   const title = document.createElement("div");
   title.className = "row-title";
   title.textContent = item.name || "未命名条目";
@@ -162,7 +279,7 @@ function createVaultRow(item) {
   main.appendChild(sub);
 
   const doFill = async () => {
-    if (!activeTab || activeTab.id == null) return;
+    if (!canFillPage) return showToast("仅支持在 HTTPS 页面填充");
     const res = await browser.runtime.sendMessage({
       type: "bw:fill_item",
       tabId: activeTab.id,
@@ -182,14 +299,19 @@ function createVaultRow(item) {
   btns.className = "row-btns";
 
   const fillBtn = document.createElement("button");
+  fillBtn.type = "button";
   fillBtn.className = "fill-pill";
-  fillBtn.textContent = "填充";
+  setButtonContent(fillBtn, match ? "一键填充" : "填充", "fill");
+  fillBtn.title = canFillPage ? "一键填充到当前网页" : "仅支持在 HTTPS 页面填充";
+  fillBtn.ariaLabel = fillBtn.title;
+  fillBtn.disabled = !canFillPage;
   fillBtn.addEventListener("click", doFill);
 
   const copyUserBtn = document.createElement("button");
+  copyUserBtn.type = "button";
   copyUserBtn.className = "mini-btn";
   copyUserBtn.title = "复制用户名";
-  copyUserBtn.textContent = "账";
+  setButtonContent(copyUserBtn, "复制用户名", "user");
   copyUserBtn.addEventListener("click", async () => {
     const res = await nativeCall("get_credentials", {
       id: item.id,
@@ -205,9 +327,10 @@ function createVaultRow(item) {
   });
 
   const copyPassBtn = document.createElement("button");
+  copyPassBtn.type = "button";
   copyPassBtn.className = "mini-btn";
   copyPassBtn.title = "复制密码";
-  copyPassBtn.textContent = "密";
+  setButtonContent(copyPassBtn, "复制密码", "key");
   copyPassBtn.addEventListener("click", async () => {
     const res = await nativeCall("get_credentials", {
       id: item.id,
@@ -223,9 +346,10 @@ function createVaultRow(item) {
   });
 
   const copyTotpBtn = document.createElement("button");
+  copyTotpBtn.type = "button";
   copyTotpBtn.className = "mini-btn";
   copyTotpBtn.title = "复制 TOTP 动态验证码";
-  copyTotpBtn.textContent = "码";
+  setButtonContent(copyTotpBtn, "TOTP", "clock", true);
   copyTotpBtn.addEventListener("click", async () => {
     const res = await nativeCall("get_credentials", {
       id: item.id,
@@ -240,8 +364,9 @@ function createVaultRow(item) {
     }
   });
 
-  btns.append(fillBtn, copyUserBtn, copyPassBtn, copyTotpBtn);
-  row.append(main, btns);
+  for (const btn of [copyUserBtn, copyPassBtn, copyTotpBtn]) btn.ariaLabel = btn.title;
+  btns.append(fillBtn, copyTotpBtn, copyUserBtn, copyPassBtn);
+  row.append(main, itemTile(title.textContent), btns);
   return row;
 }
 
@@ -251,6 +376,7 @@ function createProfileRow(item, kind) {
 
   const main = document.createElement("div");
   main.className = "row-main";
+  main.title = canFillPage ? "填表到当前网页" : "仅支持在 HTTPS 页面填充";
   const title = document.createElement("div");
   title.className = "row-title";
   title.textContent = item.name || (kind === "card" ? "未命名银行卡" : "未命名身份");
@@ -260,7 +386,7 @@ function createProfileRow(item, kind) {
   main.append(title, sub);
 
   const doFill = async () => {
-    if (!activeTab || activeTab.id == null) return;
+    if (!canFillPage) return showToast("仅支持在 HTTPS 页面填充");
     const res = await browser.runtime.sendMessage({
       type: "bw:fill_profile",
       tabId: activeTab.id,
@@ -279,16 +405,22 @@ function createProfileRow(item, kind) {
   const btns = document.createElement("div");
   btns.className = "row-btns";
   const fillBtn = document.createElement("button");
+  fillBtn.type = "button";
   fillBtn.className = "fill-pill";
-  fillBtn.textContent = "填表";
+  setButtonContent(fillBtn, "填表", "fill");
+  fillBtn.title = canFillPage ? "一键填表到当前网页" : "仅支持在 HTTPS 页面填充";
+  fillBtn.ariaLabel = fillBtn.title;
+  fillBtn.disabled = !canFillPage;
   fillBtn.addEventListener("click", doFill);
   btns.appendChild(fillBtn);
 
   if (kind === "card") {
     const copyNumBtn = document.createElement("button");
+    copyNumBtn.type = "button";
     copyNumBtn.className = "mini-btn";
     copyNumBtn.title = "复制卡号";
-    copyNumBtn.textContent = "号";
+    copyNumBtn.ariaLabel = copyNumBtn.title;
+    setButtonContent(copyNumBtn, "复制卡号", "card");
     copyNumBtn.addEventListener("click", async () => {
       const res = await nativeCall("get_autofill_profile", {
         id: item.id,
@@ -304,7 +436,7 @@ function createProfileRow(item, kind) {
     btns.appendChild(copyNumBtn);
   }
 
-  row.append(main, btns);
+  row.append(main, itemTile(title.textContent), btns);
   return row;
 }
 
@@ -318,6 +450,7 @@ async function refreshVaultList() {
   if (request !== vaultRequest || generation !== popupGeneration ||
       query !== $("search-input").value.trim() || !res || !res.ok || !res.data) return;
 
+  displayedQuery = query;
   const tabMatches = res.data.tabMatches || [];
   const results = res.data.results || [];
 
@@ -326,7 +459,7 @@ async function refreshVaultList() {
   listMatch.replaceChildren();
   if (tabMatches.length > 0 && !query) {
     for (const item of tabMatches) {
-      listMatch.appendChild(createVaultRow(item));
+      listMatch.appendChild(createVaultRow(item, true));
     }
     secMatch.classList.remove("hidden");
   } else {
@@ -346,10 +479,14 @@ async function refreshVaultList() {
     secRes.classList.add("hidden");
   }
 
-  const empty = tabMatches.length === 0 && results.length === 0;
+  const empty = (query !== "" || tabMatches.length === 0) && results.length === 0;
+  $("vault-empty").textContent = query
+    ? "没有找到匹配的登录项"
+    : "当前网站没有匹配项，可搜索名称、用户名或域名。";
   $("vault-empty").classList.toggle("hidden", !empty);
   kbSelectedIndex = 0;
   syncKeyboardHighlight();
+  fitPopupHeight();
 }
 
 async function refreshProfilesList() {
@@ -372,12 +509,14 @@ async function refreshProfilesList() {
   $("section-identities").classList.toggle("hidden", identities.length === 0);
 
   $("profiles-empty").classList.toggle("hidden", cards.length + identities.length > 0);
+  fitPopupHeight();
 }
 
 async function refreshGeneratedPassword() {
   const request = ++generatorRequest;
   const generation = popupGeneration;
   $("gen-output").textContent = "";
+  fitPopupHeight();
   const passphrase = $("gen-passphrase").checked;
   const res = await nativeCall("generate_password", {
     passphrase,
@@ -394,6 +533,7 @@ async function refreshGeneratedPassword() {
   if (request !== generatorRequest || generation !== popupGeneration) return "";
   if (res && res.ok && res.data && res.data.value) {
     $("gen-output").textContent = res.data.value;
+    fitPopupHeight();
     return res.data.value;
   }
   return "";
@@ -412,22 +552,26 @@ async function prefillCreateTab() {
 document.addEventListener("DOMContentLoaded", async () => {
   const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
   activeTab = tab || null;
+  renderPageContext(activeTab);
 
+  function navigate(panel) {
+    showPanel(panel);
+    if (panel === "profiles") refreshProfilesList();
+    if (panel === "generator") refreshGeneratedPassword();
+    if (panel === "create") prefillCreateTab();
+    if (panel === "vault") $("search-input").focus();
+  }
   for (const btn of document.querySelectorAll(".seg-btn")) {
     btn.addEventListener("click", () => {
-      for (const b of document.querySelectorAll(".seg-btn")) {
-        b.classList.toggle("active", b === btn);
-      }
-      const target = btn.dataset.tab;
-      $("tab-vault").classList.toggle("hidden", target !== "vault");
-      $("tab-profiles").classList.toggle("hidden", target !== "profiles");
-      $("tab-generator").classList.toggle("hidden", target !== "generator");
-      $("tab-create").classList.toggle("hidden", target !== "create");
-      if (target === "profiles") refreshProfilesList();
-      if (target === "generator") refreshGeneratedPassword();
-      if (target === "create") prefillCreateTab();
+      navigate(activePanel === btn.dataset.tab ? "vault" : btn.dataset.tab);
     });
   }
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !e.isComposing && activePanel !== "vault") {
+      e.preventDefault();
+      navigate("vault");
+    }
+  });
 
   // Search box (1-click instant clear)
   const searchInput = $("search-input");
@@ -438,6 +582,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     searchDebounce = setTimeout(refreshVaultList, 90);
   });
   searchInput.addEventListener("keydown", (e) => {
+    if (e.isComposing || displayedQuery !== searchInput.value.trim()) return;
     const rows = Array.from(
       document.querySelectorAll("#list-tab-matches .vault-row, #list-results .vault-row")
     );
@@ -457,7 +602,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (mainArea) mainArea.click();
     }
   });
-  clearBtn.addEventListener("mousedown", (e) => {
+  clearBtn.addEventListener("click", (e) => {
     e.preventDefault();
     searchInput.value = "";
     clearBtn.classList.add("hidden");
@@ -554,10 +699,15 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (activeTab && activeTab.id != null && text) {
       let target;
       try { target = new URL(activeTab.url); } catch { return; }
-      if (target.protocol !== "https:" && target.protocol !== "http:") return;
+      if (target.protocol !== "https:") return showToast("仅支持 HTTPS 页面填充");
+      const ready = await browser.tabs.sendMessage(activeTab.id, {
+        type: "bw:prepare_fill", expectedOrigin: target.origin, expectedUrl: target.href,
+      }, { frameId: 0 }).catch(() => null);
+      if (generation !== popupGeneration) return;
+      if (!ready?.ok || !ready.ticket) return showToast("目标页面已变更或无法填充");
       const filled = await browser.tabs
         .sendMessage(activeTab.id, {
-          type: "bw:fill_generated_password", password: text, expectedOrigin: target.origin,
+          type: "bw:fill_generated_password", password: text, expectedOrigin: target.origin, ticket: ready.ticket,
         }, { frameId: 0 })
         .catch(() => null);
       if (generation !== popupGeneration) return;
@@ -565,8 +715,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         showToast("目标页面已变更或无法填充");
         return;
       }
-      const copied = await copySecret(text);
-      showToast(copied ? "已填入当前输入框并复制" : "已填入，安全复制失败");
+      showToast("已填入当前输入框");
     }
   });
 
@@ -607,8 +756,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (res && res.ok) {
       $("new-username").value = "";
       $("new-password").value = "";
+      $("new-password").type = "password";
       showToast("已保存到桌面端保险库");
-      document.querySelector('.seg-btn[data-tab="vault"]').click();
+      navigate("vault");
       refreshVaultList();
     } else {
       showToast((res && res.message) || "保存失败");

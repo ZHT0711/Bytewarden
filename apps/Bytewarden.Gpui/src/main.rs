@@ -17,6 +17,10 @@ mod passkeys;
 mod sends;
 mod sensitive_text;
 mod settings;
+#[cfg(windows)]
+mod ssh_agent;
+#[cfg(windows)]
+mod ssh_protocol;
 mod startup;
 mod theme;
 mod timeout;
@@ -43,7 +47,7 @@ use gpui::{
 };
 #[cfg(all(test, windows))]
 use gpui::{Bounds, WindowBounds};
-use motion::{CONTENT_TIME, RAIL, Sidebar, Tween};
+use motion::{CONTENT_TIME, Sidebar, Tween, VaultLayout};
 use vault_list::{Filter, Sort};
 use zeroize::Zeroizing;
 
@@ -58,11 +62,13 @@ actions!(
         NextInput,
         PrevInput,
         NewItem,
+        SmartPaste,
         EditItem,
         SaveEditor,
         OpenCommandPalette,
         QuickCopyUsername,
         QuickCopyPassword,
+        QuickSelectField,
         QuickCopyTotp,
         QuickLaunchUri,
         ShowShortcuts,
@@ -77,9 +83,12 @@ actions!(
 );
 
 struct VaultPreview {
+    #[cfg(windows)]
+    ssh_agent: Option<Box<ssh_agent::Agent>>,
     client: Client,
     window_handle: gpui::AnyWindowHandle,
     page: Page,
+    generator_return: Page,
     folders: folders::Folders,
     sends: sends::SendPage,
     backup: backup::Backup,
@@ -88,7 +97,8 @@ struct VaultPreview {
     timeouts: timeout::Timeouts,
     page_motion: Option<Tween>,
     query: String,
-    projection: Option<Rc<[usize]>>,
+    projection: Rc<Vec<usize>>,
+    projection_dirty: bool,
     search_index: vault_list::Index,
     index_generation: Option<u64>,
     membership: Option<(usize, bool)>,
@@ -112,13 +122,20 @@ struct VaultPreview {
     passkeys: passkeys::PasskeyState,
     browser_bridge: browser_bridge::BrowserBridgeState,
     clipboard: clipboard::Clipboard,
-    clipboard_generation: u64,
+    clipboard_timer: Option<ClipboardTimer>,
     confirm_attachment: Option<String>,
     selection: VaultSelection,
     selected_item_id: Option<String>,
     pending_quick_copy: Option<PendingQuickCopy>,
     selection_password: gpui::Entity<input::Input>,
     ui: ui::UiState,
+}
+
+// Dropping the GPUI task cancels its pending wait and any busy-clipboard retries.
+struct ClipboardTimer {
+    copied_at: Instant,
+    limit: Duration,
+    _task: gpui::Task<()>,
 }
 
 #[derive(Default)]
@@ -205,6 +222,7 @@ pub(crate) enum QuickCopyAction {
 
 struct PendingQuickCopy {
     pub(crate) item_id: String,
+    pub(crate) overview_generation: u64,
     pub(crate) action: QuickCopyAction,
 }
 
@@ -259,10 +277,22 @@ impl VaultPreview {
         let sort = settings.sort;
         let list_width = settings.list_width;
         let ui_state = ui::UiState::new(list_width, cx);
+        cx.observe(&ui_state.palette_input, |this, input, cx| {
+            let input = input.read(cx);
+            if this.ui.palette_open && input.committed() && this.ui.palette_query != input.value() {
+                this.ui.palette_query = input.value().to_string();
+                this.ui.palette_selected = 0;
+                this.ui.quick.scroll.scroll_to_item(0);
+                this.cancel_quick_field(cx);
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             client: Client::new(window, cx),
             window_handle: window.window_handle(),
             page: Page::Vault,
+            generator_return: Page::Vault,
             folders: folders::Folders::default(),
             sends: sends::SendPage::default(),
             backup: backup::Backup::new(cx),
@@ -271,7 +301,8 @@ impl VaultPreview {
             timeouts: timeout::Timeouts::default(),
             page_motion: None,
             query: String::new(),
-            projection: None,
+            projection: Rc::default(),
+            projection_dirty: true,
             search_index: vault_list::Index::default(),
             index_generation: None,
             membership: None,
@@ -294,8 +325,10 @@ impl VaultPreview {
             single_instance: None,
             passkeys: passkeys::PasskeyState::default(),
             browser_bridge: browser_bridge::BrowserBridgeState::default(),
+            #[cfg(windows)]
+            ssh_agent: None,
             clipboard: clipboard::Clipboard::default(),
-            clipboard_generation: 0,
+            clipboard_timer: None,
             confirm_attachment: None,
             selection: VaultSelection::default(),
             selected_item_id: None,
@@ -314,15 +347,6 @@ impl VaultPreview {
         view.client
             .search
             .update(cx, |input, _| input.set_borderless(true));
-        cx.observe(&view.ui.palette_input, |this, input, cx| {
-            let input = input.read(cx);
-            if input.committed() && this.ui.palette_query != input.value() {
-                this.ui.palette_query = input.value().to_string();
-                this.ui.palette_selected = 0;
-                cx.notify();
-            }
-        })
-        .detach();
         cx.observe(&view.client.search, |this, input, cx| {
             let input = input.read(cx);
             if input.committed() && this.query != input.value() {
@@ -338,6 +362,9 @@ impl VaultPreview {
         #[cfg(not(test))]
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                if this.ui.palette_open && this.ui.quick.window.is_none() {
+                    this.close_command_palette(window, cx);
+                }
                 return;
             }
             this.started_hidden = false;
@@ -366,6 +393,7 @@ impl VaultPreview {
                     this.closing,
                 ) {
                     tray::CloseDecision::HideToTray => {
+                        this.dismiss_quick_access(cx);
                         this.ui.close_popovers(false);
                         this.ui.hovered_vault_row = None;
                         for image in this.favicon_cache.take_retired() {
@@ -445,7 +473,10 @@ impl VaultPreview {
     }
 
     fn invalidate_query(&mut self) {
-        self.projection = None;
+        self.projection_dirty = true;
+        if self.client.overview.is_none() {
+            self.projection = Rc::default();
+        }
         self.membership = None;
         self.scroll = UniformListScrollHandle::new();
     }
@@ -460,17 +491,15 @@ impl VaultPreview {
                     vault_list::Index::new(&overview.items)
                 });
             self.index_generation = Some(self.client.overview_generation);
+            self.projection = Rc::default();
             self.invalidate_query();
         }
     }
 
-    fn indices(&mut self) -> Rc<[usize]> {
-        let account = self.client.active().map(|account| account.id.clone());
-        let icon_account = self
-            .client
-            .overview
-            .as_ref()
-            .and_then(|_| self.client.active());
+    fn indices(&mut self) -> Rc<Vec<usize>> {
+        let account = self.client.active();
+        let account_id = account.map(|account| account.id.as_str());
+        let icon_account = account.filter(|_| self.client.overview.is_some());
         self.favicon_cache.set_scope(icon_account.map(|account| {
             (
                 account.id.as_str(),
@@ -478,9 +507,12 @@ impl VaultPreview {
                 account.server_url.as_str(),
             )
         }));
-        if self.selection.account != account || self.client.overview.is_none() {
+        let account_changed = self.selection.account.as_deref() != account_id;
+        if account_changed || self.client.overview.is_none() {
             self.selection.clear();
-            self.selection.account = account;
+            if account_changed {
+                self.selection.account = account_id.map(str::to_owned);
+            }
             self.selection.blocked_generation = None;
         }
         if self.selection.blocked_generation.is_some_and(|generation| {
@@ -494,26 +526,26 @@ impl VaultPreview {
             self.selection.blocked_generation = None;
         }
         self.refresh_search_index();
-        let projection_changed = self.projection.is_none();
-        let indices = self
-            .projection
-            .get_or_insert_with(|| {
-                self.client.overview.as_ref().map_or_else(
-                    || Rc::from([]),
-                    |overview| {
-                        self.search_index
-                            .visible(
-                                &overview.items,
-                                self.filter,
-                                self.client.selected_folder.as_deref(),
-                                self.sort,
-                                &self.query,
-                            )
-                            .into()
-                    },
-                )
-            })
-            .clone();
+        let projection_changed = self.projection_dirty;
+        if projection_changed {
+            // Reuse the last result for keystrokes within a snapshot. An in-flight
+            // renderer must finish with its original rows, even after a refresh.
+            if Rc::strong_count(&self.projection) > 1 {
+                self.projection = Rc::default();
+            }
+            if let Some(overview) = &self.client.overview {
+                self.search_index.visible_into(
+                    &overview.items,
+                    self.filter,
+                    self.client.selected_folder.as_deref(),
+                    self.sort,
+                    &self.query,
+                    Rc::make_mut(&mut self.projection),
+                );
+            }
+            self.projection_dirty = false;
+        }
+        let indices = self.projection.clone();
         if projection_changed
             && self.selection.blocked_generation.is_none()
             && let Some(overview) = &self.client.overview
@@ -1095,6 +1127,7 @@ impl VaultPreview {
                                             .focusable()
                                             .tab_index(0)
                                             .child("全选")
+                                            .debug_selector(|| "select-visible".into())
                                             .tooltip(|_, cx| {
                                                 ui::components::make_tooltip(
                                                     "全选当前筛选结果",
@@ -1128,6 +1161,7 @@ impl VaultPreview {
                                             .focusable()
                                             .tab_index(0)
                                             .child("清空")
+                                            .debug_selector(|| "clear-selection".into())
                                             .tooltip(|_, cx| {
                                                 ui::components::make_tooltip(
                                                     "清除选择",
@@ -1170,6 +1204,7 @@ impl VaultPreview {
                     .tab_index(0)
                     .child(ui::components::glyph_icon(ui::tokens::glyph::FOLDER, 11.))
                     .child("移动")
+                    .debug_selector(|| "selection-move".into())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.selection.move_picker = !this.selection.move_picker;
                         this.ui.animate_collapsible(
@@ -1336,6 +1371,8 @@ impl VaultPreview {
 
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.animate = self.settings.animations && motion::effects_enabled();
+        self.client.show_accounts = false;
+        self.ui.close_popovers(self.animate);
         self.sidebar.toggle(compact(window));
         cx.notify();
     }
@@ -1366,7 +1403,7 @@ impl VaultPreview {
         if self.page == Page::Sends && page != Page::Sends {
             self.sends.clear(cx);
         }
-        if self.page == Page::Backup && page != Page::Backup {
+        if self.page != page && (self.page == Page::Backup || self.page == Page::Settings) {
             self.backup.clear(cx);
         }
         if self.page == page {
@@ -1378,6 +1415,9 @@ impl VaultPreview {
         self.ui.close_popovers(self.animate);
         self.page_motion = self.transition();
         self.ui.trigger_page_motion(self.animate);
+        if page == Page::Generator {
+            self.generator_return = self.page;
+        }
         self.page = page;
         self.selection.clear();
         self.close_detail();
@@ -1393,6 +1433,7 @@ impl VaultPreview {
     pub(crate) fn handle_tray_action(&mut self, action: tray::TrayAction, cx: &mut Context<Self>) {
         match action {
             tray::TrayAction::Lock => self.request_lock(cx),
+            tray::TrayAction::QuickAccess => self.toggle_quick_window(cx),
             tray::TrayAction::Sync => {
                 if self.client.sync_available() && self.selection.pending.is_none() {
                     self.request_sync(cx);
@@ -1417,6 +1458,16 @@ impl VaultPreview {
         label: &str,
         cx: &mut Context<Self>,
     ) {
+        self.try_copy_protected(text, tag, label, cx);
+    }
+
+    fn try_copy_protected(
+        &mut self,
+        text: Zeroizing<String>,
+        tag: &str,
+        label: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.clipboard.copy_in(&text, cx) {
             self.client.notice = "无法使用安全剪贴板。".into();
             self.ui.toast.show(
@@ -1426,7 +1477,7 @@ impl VaultPreview {
                 self.animate,
             );
             cx.notify();
-            return;
+            return false;
         }
         let delay = self.settings.clipboard_seconds;
         let duration = Duration::from_secs(delay);
@@ -1440,37 +1491,63 @@ impl VaultPreview {
             });
         }
         cx.notify();
+        true
     }
 
     fn clear_clipboard(&mut self, cx: &mut Context<Self>) {
-        if !self.clipboard.clear_in(cx) {
-            self.schedule_clipboard_clear(std::time::Duration::ZERO, cx);
-        } else {
-            self.clipboard_generation = self.clipboard_generation.wrapping_add(1);
+        self.ui.toast.dismiss_clipboard();
+        self.schedule_clipboard_clear(Duration::ZERO, cx);
+    }
+
+    fn schedule_clipboard_clear(&mut self, limit: Duration, cx: &mut Context<Self>) {
+        self.arm_clipboard_timer(cx.background_executor().now(), limit, cx);
+    }
+
+    // A new preference can shorten the promised lifetime of an existing copy,
+    // but only a successful new copy can start a fresh lifetime.
+    fn set_clipboard_delay(&mut self, seconds: u64, cx: &mut Context<Self>) {
+        self.settings.clipboard_seconds = seconds;
+        let limit = Duration::from_secs(seconds);
+        if let Some(timer) = &self.clipboard_timer
+            && limit < timer.limit
+        {
+            self.ui.toast.dismiss_clipboard();
+            self.arm_clipboard_timer(timer.copied_at, limit, cx);
         }
     }
 
-    fn schedule_clipboard_clear(&mut self, delay: std::time::Duration, cx: &mut Context<Self>) {
-        self.clipboard_generation = self.clipboard_generation.wrapping_add(1);
-        let generation = self.clipboard_generation;
+    fn arm_clipboard_timer(&mut self, copied_at: Instant, limit: Duration, cx: &mut Context<Self>) {
         let clock = cx.background_executor().clone();
-        cx.spawn(async move |view, app| {
-            clock.timer(delay).await;
+        let elapsed = clock.now().saturating_duration_since(copied_at);
+        let remaining = limit.saturating_sub(elapsed);
+        if remaining.is_zero() && self.clipboard.clear_in(cx) {
+            self.clipboard_timer = None;
+            return;
+        }
+        let wait = clock.timer(remaining);
+        let task = cx.spawn(async move |view, app| {
+            wait.await;
             let mut attempts = 0;
             while view
                 .update(app, |this, cx| {
-                    this.clipboard_generation == generation && !this.clipboard.clear_in(cx)
+                    if !this.clipboard.clear_in(cx) {
+                        return true;
+                    }
+                    this.clipboard_timer = None;
+                    false
                 })
                 .unwrap_or(false)
             {
                 let interval = if attempts < 12 { 250 } else { 1000 };
                 attempts = u8::min(attempts + 1, 12);
-                clock
-                    .timer(std::time::Duration::from_millis(interval))
-                    .await;
+                clock.timer(Duration::from_millis(interval)).await;
             }
-        })
-        .detach();
+        });
+        self.clipboard_timer = Some(ClipboardTimer {
+            copied_at,
+            limit,
+            _task: task,
+        });
     }
 }
 
@@ -1485,22 +1562,24 @@ fn compact(window: &Window) -> bool {
     motion::nav_compact(window.viewport_size().width)
 }
 
-fn minimal(window: &Window) -> bool {
-    motion::nav_minimal(window.viewport_size().width)
-}
-
+// Legacy controls resolve these dark surface roles through theme::rgb.
 const SHELL: u32 = 0x202020;
-const BG: u32 = 0x282828;
-const PANEL: u32 = 0x2d2d2d;
-const SELECTED: u32 = 0x3a3a3a;
-const BORDER: u32 = 0x404040;
-const TEXT: u32 = 0xf5f5f5;
-const MUTED: u32 = 0xbfbfbf;
-const DISABLED: u32 = 0x969696;
-const ACCENT: u32 = 0x60cdff;
+const BG: u32 = 0x202020;
+const PANEL: u32 = 0x272727;
+const SELECTED: u32 = 0x3e3e3e;
+const BORDER: u32 = 0x393939;
+const TEXT: u32 = 0xf1f1f1;
+const MUTED: u32 = 0xc8c8c8;
+const DISABLED: u32 = 0xacacac;
+const ACCENT: u32 = 0xdcdcdc;
 
 impl Render for VaultPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.discard_stale_paste(window, cx);
+        #[cfg(windows)]
+        if self.ssh_agent.is_some() && !self.agent_current() {
+            self.ssh_agent = None;
+        }
         for image in self.favicon_cache.take_retired() {
             let _ = window.drop_image(image);
         }
@@ -1520,10 +1599,9 @@ impl Render for VaultPreview {
         }
         self.animate = self.settings.animations && motion::effects_enabled();
         let compact_navigation = compact(window);
-        let minimal_navigation = minimal(window);
         let now = Instant::now();
 
-        // Bridge legacy tween triggers from client/editor into our lively springs.
+        // Bridge legacy tween triggers from client/editor into the UI transitions.
         if self.detail_motion.take().is_some() {
             self.ui.trigger_detail_motion(self.animate);
         }
@@ -1534,7 +1612,7 @@ impl Render for VaultPreview {
             self.ui.trigger_page_motion(self.animate);
         }
 
-        // Observe state transitions for spring-animated modals, popovers, editor & nav pills.
+        // Observe modal and editor transitions.
         let form_active = self.client.form.is_some() || self.selection.pending.is_some();
         if let Some(snapshot) = self
             .selection_modal_snapshot()
@@ -1598,14 +1676,14 @@ impl Render for VaultPreview {
             .observe_notice(&self.client.notice, now, self.animate);
 
         // Sample every active animation; request next frame ONLY if something is moving.
-        let navigation =
-            self.sidebar
-                .frame(compact_navigation, minimal_navigation, now, self.animate);
+        let navigation = self.sidebar.frame(compact_navigation, now, self.animate);
         let width = navigation.width;
-        let expanded = self.sidebar.expanded(compact_navigation);
-        let narrow_vault =
-            motion::vault_compact(window.viewport_size().width, navigation.reserved_width);
-        let alpha = ((width - RAIL - 8.) / 72.).clamp(0., 1.);
+        let viewport = window.viewport_size().width;
+        let layout = VaultLayout::new(viewport, navigation.reserved_width, self.ui.list_width);
+        let narrow_vault = layout.single;
+        if narrow_vault {
+            self.ui.resizing_list = false;
+        }
 
         let (page_p, page_anim) = self.ui.page_spring.sample(now, self.animate);
         let (list_p, list_anim) = self.ui.list_spring.sample(now, self.animate);
@@ -1741,8 +1819,25 @@ impl Render for VaultPreview {
             .detach();
         }
 
-        let compact_chrome = window.viewport_size().width < px(780.);
-        let titlebar = self.render_titlebar(minimal_navigation, compact_chrome, now, window, cx);
+        let list_visible = self.page == Page::Vault
+            && self.client.overview.is_some()
+            && (!narrow_vault || (self.selected.is_none() && self.client.editor.is_none()));
+        let health_panes = self.page == Page::Health
+            && self.client.overview.is_some()
+            && self.client.state() == desktop::Session::Unlocked;
+        let titlebar = self.render_titlebar(
+            ui::titlebar::TitlebarLayout {
+                show_menu: layout.show_menu && !list_visible,
+                rail_hidden: layout.show_menu && !navigation.overlay,
+                rail_width: if is_full_auth_form { 0. } else { width },
+                split: ((list_visible || health_panes) && !narrow_vault && !banner_visible)
+                    .then_some(navigation.reserved_width + layout.list_width),
+                drawer: navigation.overlay && !is_full_auth_form,
+            },
+            now,
+            window,
+            cx,
+        );
 
         let body = if is_full_auth_form {
             div()
@@ -1766,7 +1861,11 @@ impl Render for VaultPreview {
                                 .top(px(18. * (1. - modal_p)))
                                 .opacity(ui::spring::clamp_opacity(modal_p))
                                 .w_full()
-                                .max_w(px(440.))
+                                .max_w(px(if matches!(self.client.form, Some(Form::Unlock)) {
+                                    380.
+                                } else {
+                                    420.
+                                }))
                                 .flex_shrink_0()
                                 .child(self.render_form(now, cx)),
                         )
@@ -1776,10 +1875,10 @@ impl Render for VaultPreview {
         } else {
             match self.page {
                 Page::Vault => self
-                    .render_vault_workspace(indices, narrow_vault, list_p, now, cx)
+                    .render_vault_workspace(indices, layout, list_p, now, cx)
                     .into_any_element(),
                 Page::Folders => self.render_folders(now, cx).into_any_element(),
-                Page::Sends => self.render_sends(narrow_vault, now, cx).into_any_element(),
+                Page::Sends => self.render_sends(layout, now, cx).into_any_element(),
                 Page::Backup => div()
                     .id("backup-page-scroll")
                     .flex_1()
@@ -1794,15 +1893,11 @@ impl Render for VaultPreview {
                             .child(self.render_backup(now, cx)),
                     )
                     .into_any_element(),
-                Page::Generator => div()
-                    .id("generator-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(self.generator(now, cx))
+                Page::Generator => self.generator_dialog(now, cx).into_any_element(),
+                Page::Health => self.render_health(layout, now, cx).into_any_element(),
+                Page::Settings => self
+                    .render_settings(f32::from(viewport) - navigation.reserved_width, now, cx)
                     .into_any_element(),
-                Page::Health => self.render_health(cx).into_any_element(),
-                Page::Settings => self.render_settings(now, cx).into_any_element(),
                 Page::About => div()
                     .id("about-page-scroll")
                     .flex_1()
@@ -1831,33 +1926,48 @@ impl Render for VaultPreview {
             })
         });
 
-        let drawer_scrim_alpha = if navigation.overlay {
-            ((width - if minimal_navigation { 0. } else { RAIL })
-                / (motion::PANEL - if minimal_navigation { 0. } else { RAIL }).max(1.))
-            .clamp(0., 1.)
-        } else {
-            0.
-        };
+        let drawer_scrim_alpha = (width / motion::PANEL).clamp(0., 1.);
+        let flush_workspace = (health_panes
+            || matches!(self.page, Page::Generator | Page::Sends)
+            || (self.page == Page::Vault && self.client.overview.is_some()))
+            && !is_full_auth_form;
 
         div()
             .tab_group()
             .capture_key_down(cx.listener(|this, _, _, cx| this.record_vault_activity(cx)))
             .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.record_vault_activity(cx)))
             .on_scroll_wheel(cx.listener(|this, _, _, cx| this.record_vault_activity(cx)))
+            .when(
+                self.ui.icon_picker.is_some() || self.ui.item_menu_open || self.ui.new_menu_open,
+                |root| {
+                    root.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.ui.close_popovers(this.animate);
+                            cx.notify();
+                        }),
+                    )
+                },
+            )
             // Resizable Vault List Splitter drag handling (mounted only while actively dragging
             // so routine mouse movement across the window dispatches zero root entity updates).
             .when(self.ui.resizing_list, |root| {
-                root.on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
-                    if this.ui.resizing_list {
-                        let delta = f32::from(event.position.x) - this.ui.resize_origin_x;
-                        let next = (this.ui.resize_start_width + delta)
-                            .clamp(ui::tokens::size::LIST_MIN, ui::tokens::size::LIST_MAX);
-                        if (next - this.ui.list_width).abs() > 0.5 {
-                            this.ui.list_width = next;
-                            cx.notify();
+                root.on_mouse_move(cx.listener(
+                    move |this, event: &gpui::MouseMoveEvent, window, cx| {
+                        if this.ui.resizing_list {
+                            let delta = f32::from(event.position.x) - this.ui.resize_origin_x;
+                            let next = VaultLayout::constrain(
+                                window.viewport_size().width,
+                                navigation.reserved_width,
+                                this.ui.resize_start_width + delta,
+                            );
+                            if (next - this.ui.list_width).abs() > 0.5 {
+                                this.ui.list_width = next;
+                                cx.notify();
+                            }
                         }
-                    }
-                }))
+                    },
+                ))
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
@@ -1904,7 +2014,16 @@ impl Render for VaultPreview {
                     && this.page == Page::Vault
                     && this.selection.pending.is_none()
                 {
+                    if motion::vault_compact(window.viewport_size().width) {
+                        if this.client.editor.is_some() {
+                            return;
+                        }
+                        this.close_detail();
+                        this.ui.trigger_vault_narrow(false, this.animate);
+                    }
+                    this.sidebar.dismiss();
                     this.client.search.read(cx).focus(window);
+                    cx.notify();
                 } else {
                     this.open_command_palette(window, cx);
                 }
@@ -1916,6 +2035,9 @@ impl Render for VaultPreview {
                     this.toggle_shortcuts_modal(cx);
                 } else if this.client.show_accounts {
                     this.client.show_accounts = false;
+                    cx.notify();
+                } else if this.ui.icon_picker.take().is_some() {
+                    this.focus.focus(window);
                     cx.notify();
                 } else if this.ui.item_menu_open
                     || this.ui.new_menu_open
@@ -1939,8 +2061,17 @@ impl Render for VaultPreview {
                 } else if this.folders.has_form() && this.client.ready() {
                     this.folders.dismiss_form();
                     cx.notify();
+                } else if this
+                    .client
+                    .editor
+                    .as_ref()
+                    .is_some_and(|e| e.previewing_paste())
+                {
+                    this.cancel_paste_preview(window, cx);
                 } else if this.sidebar.dismiss() {
                     cx.notify();
+                } else if this.page == Page::Generator {
+                    this.close_generator(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &Lock, _, cx| this.request_lock(cx)))
@@ -1963,15 +2094,27 @@ impl Render for VaultPreview {
                 }
             }))
             .on_action(cx.listener(|this, _: &QuickCopyUsername, _, cx| {
+                if this.ui.palette_open {
+                    return;
+                }
                 this.quick_copy_named_field("用户名", "shortcut-user", cx);
             }))
             .on_action(cx.listener(|this, _: &QuickCopyPassword, _, cx| {
+                if this.ui.palette_open {
+                    return;
+                }
                 this.quick_copy_named_field("密码", "shortcut-pass", cx);
             }))
             .on_action(cx.listener(|this, _: &QuickCopyTotp, _, cx| {
+                if this.ui.palette_open {
+                    return;
+                }
                 this.quick_copy_totp(cx);
             }))
             .on_action(cx.listener(|this, _: &QuickLaunchUri, _, cx| {
+                if this.ui.palette_open {
+                    return;
+                }
                 this.quick_launch_selected_uri(cx);
             }))
             .on_action(cx.listener(|this, _: &Submit, window, cx| {
@@ -1985,6 +2128,11 @@ impl Render for VaultPreview {
                     this.save_editor(cx);
                 } else {
                     this.submit(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SmartPaste, window, cx| {
+                if this.focus.is_focused(window) {
+                    this.smart_paste(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &NewItem, window, cx| {
@@ -2012,32 +2160,46 @@ impl Render for VaultPreview {
                     // it prevents the default mouse action and cancels Windows
                     // caption dragging and caption-button presses.
                     .track_focus(&self.focus)
+                    .key_context("VaultBody")
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
                     .flex()
-                    .when(!minimal_navigation && !is_full_auth_form, |row| {
-                        row.child(
-                            div()
-                                .w(px(navigation.reserved_width))
-                                .h_full()
-                                .flex_shrink_0()
-                                .when(!navigation.overlay, |rail| {
-                                    rail.child(self.render_sidebar(
-                                        ui::shell::SidebarRender {
-                                            width: width.max(RAIL),
-                                            alpha,
-                                            expanded,
-                                            content_offset: 0.,
-                                            is_overlay: false,
-                                            now,
-                                        },
-                                        cx,
-                                    ))
-                                }),
-                        )
-                    })
+                    .when(
+                        navigation.reserved_width > 0. && !is_full_auth_form,
+                        |row| {
+                            row.child(
+                                div()
+                                    .relative()
+                                    .w(px(navigation.reserved_width))
+                                    .h_full()
+                                    .flex_shrink_0()
+                                    .overflow_hidden()
+                                    .bg(theme::hex(theme::rail().surface))
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .left(px(width - motion::PANEL))
+                                            .w(px(motion::PANEL))
+                                            .h_full()
+                                            .py(px(ui::shell::RAIL_INSET))
+                                            .border_r_1()
+                                            .border_color(theme::hex(theme::rail().line))
+                                            .child(self.render_sidebar(
+                                                ui::shell::SidebarRender {
+                                                    viewport_height: f32::from(
+                                                        window.viewport_size().height,
+                                                    ),
+                                                    is_overlay: false,
+                                                    now,
+                                                },
+                                                cx,
+                                            )),
+                                    ),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .min_w_0()
@@ -2045,16 +2207,21 @@ impl Render for VaultPreview {
                             .flex_1()
                             .flex()
                             .flex_col()
-                            .gap(px(ui::tokens::space::S))
                             .bg(pal.layer_bg())
-                            .when(!is_full_auth_form, |el| {
-                                el.rounded_tl(px(ui::tokens::radius::CARD))
-                                    .border_t_1()
-                                    .border_l_1()
-                                    .border_color(theme::hex(pal.border_subtle))
+                            .when(is_full_auth_form || self.client.overview.is_none(), |el| {
+                                el.bg(theme::hex(pal.list))
                             })
-                            .p(px(ui::tokens::space::M))
-                            .when_some(persistent_banner, |el, banner| el.child(banner))
+                            .when(!flush_workspace, |el| {
+                                el.p(px(ui::tokens::space::M)).gap(px(ui::tokens::space::S))
+                            })
+                            .when_some(persistent_banner, |el, banner| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .when(flush_workspace, |slot| slot.p(px(8.)))
+                                        .child(banner),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -2068,7 +2235,7 @@ impl Render for VaultPreview {
                                     .child(body),
                             ),
                     )
-                    // Compact / Minimal sidebar overlay drawer with soft backdrop dim.
+                    // Keep the drawer over the workspace without changing the list geometry.
                     .when(navigation.overlay && !is_full_auth_form, |row| {
                         row.child(
                             div()
@@ -2104,22 +2271,20 @@ impl Render for VaultPreview {
                                         .w(px(width))
                                         .overflow_hidden()
                                         .occlude()
-                                        .bg(theme::hex(pal.shell))
-                                        .rounded_r(px(ui::tokens::radius::OVERLAY))
-                                        .border_r_1()
-                                        .border_color(theme::hex(pal.border))
-                                        .shadow(ui::components::overlay_shadow())
-                                        .child(self.render_sidebar(
-                                            ui::shell::SidebarRender {
-                                                width: motion::PANEL,
-                                                alpha: 1.,
-                                                expanded,
-                                                content_offset: navigation.content_offset,
-                                                is_overlay: true,
-                                                now,
-                                            },
-                                            cx,
-                                        )),
+                                        .bg(theme::hex(theme::rail().surface))
+                                        .child(
+                                            self.render_sidebar(
+                                                ui::shell::SidebarRender {
+                                                    viewport_height: f32::from(
+                                                        window.viewport_size().height,
+                                                    ),
+                                                    is_overlay: true,
+                                                    now,
+                                                },
+                                                cx,
+                                            )
+                                            .left(px(width - motion::PANEL)),
+                                        ),
                                 ),
                         )
                     }),
@@ -2130,7 +2295,7 @@ impl Render for VaultPreview {
             })
             // Floating Account Switcher Popover.
             .when(self.client.show_accounts || accounts_p > 0.02, |root| {
-                root.child(self.render_account_popover(accounts_p, compact_chrome, cx))
+                root.child(self.render_account_popover(accounts_p, cx))
             })
             // Floating Modal Overlay for in-vault reprompt / delete confirm / bulk confirmation
             // (mounts immediately on frame 0 when open, and stays mounted with non-sensitive
@@ -2215,9 +2380,10 @@ impl Render for VaultPreview {
                 ))
             })
             // Command Palette (`Ctrl+K`).
-            .when(self.ui.palette_open || palette_p > 0.02, |root| {
-                root.child(self.render_command_palette(palette_p, cx))
-            })
+            .when(
+                self.ui.palette_open && self.ui.quick.window.is_none(),
+                |root| root.child(self.render_command_palette(palette_p, window, cx)),
+            )
             // Keyboard Shortcuts Cheat Sheet (`Ctrl+/`).
             .when(self.ui.shortcuts_open || shortcuts_p > 0.02, |root| {
                 root.child(self.render_shortcuts_modal(shortcuts_p, cx))
@@ -2233,12 +2399,41 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new("ctrl-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-f", FocusSearch, None),
         KeyBinding::new("ctrl-k", OpenCommandPalette, None),
+        KeyBinding::new(
+            "ctrl-c",
+            QuickCopyPassword,
+            Some("QuickLogin > DesktopInput"),
+        ),
+        KeyBinding::new(
+            "ctrl-u",
+            QuickCopyUsername,
+            Some("QuickLogin > DesktopInput"),
+        ),
+        KeyBinding::new("ctrl-t", QuickCopyTotp, Some("QuickLogin > DesktopInput")),
+        KeyBinding::new(
+            "ctrl-c",
+            QuickSelectField,
+            Some("QuickDeveloper > DesktopInput"),
+        ),
+        KeyBinding::new("ctrl-o", QuickLaunchUri, Some("QuickLogin > DesktopInput")),
         KeyBinding::new("ctrl-l", Lock, None),
         KeyBinding::new("ctrl-r", Sync, None),
         KeyBinding::new("enter", Submit, None),
+        // GPUI binds actions before keydown. Confirmations need the raw
+        // event to suppress auto-repeat across consecutive steps.
+        KeyBinding::new("enter", gpui::NoAction, Some("QuickConfirm > DesktopInput")),
         KeyBinding::new("tab", NextInput, None),
         KeyBinding::new("shift-tab", PrevInput, None),
         KeyBinding::new("ctrl-n", NewItem, None),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-v"
+            } else {
+                "ctrl-v"
+            },
+            SmartPaste,
+            Some("VaultBody"),
+        ),
         KeyBinding::new("ctrl-e", EditItem, None),
         KeyBinding::new("ctrl-s", SaveEditor, None),
         KeyBinding::new("ctrl-/", ShowShortcuts, None),
@@ -2308,31 +2503,14 @@ fn main() {
             },
             |window, cx| {
                 let view = cx.new(|cx| VaultPreview::new(window, cx));
-                let weak = view.downgrade();
-                let app = cx.to_async();
                 let guard = single_instance_for_window.borrow_mut().take();
-                view.update(cx, |this, _cx| {
+                view.update(cx, |this, cx| {
                     this.single_instance = guard;
                     this.started_hidden = startup_requested
                         && this.settings.start_hidden
                         && this.settings.keep_in_tray;
                     if this.settings.keep_in_tray {
-                        let weak = weak.clone();
-                        let app = app.clone();
-                        this.tray = tray::Tray::for_window(window, move |action| {
-                            let weak = weak.clone();
-                            let app = app.clone();
-                            let executor = app.foreground_executor().clone();
-                            executor
-                                .spawn(async move {
-                                    let _ = app.update(|cx| {
-                                        let _ = weak.update(cx, |this, cx| {
-                                            this.handle_tray_action(action, cx)
-                                        });
-                                    });
-                                })
-                                .detach();
-                        });
+                        this.connect_tray(window, cx);
                     }
                 });
                 view

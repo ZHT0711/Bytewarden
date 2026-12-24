@@ -22,6 +22,10 @@ use crate::auth_request;
 const MAX_FILE: usize = 32 * 1024 * 1024;
 const MAX_ROWS: usize = 7_000;
 
+pub(super) fn within_import_limits(bytes: usize, rows: usize) -> bool {
+    bytes <= MAX_FILE && (1..=MAX_ROWS).contains(&rows)
+}
+
 pub(crate) struct ExpectedImport {
     cipher_names: HashSet<String>,
     cipher_keys: HashSet<String>,
@@ -125,6 +129,40 @@ impl VaultCache {
     }
 }
 
+/// Shared by the importer and the pre-commit verification of password-protected exports.
+pub(super) fn open_portable(doc: &Value, password: &str) -> Result<Zeroizing<String>, VaultError> {
+    if doc.get("encrypted").and_then(Value::as_bool) != Some(true)
+        || doc.get("passwordProtected").and_then(Value::as_bool) != Some(true)
+    {
+        return Err(VaultError::ImportFormat);
+    }
+    if password.is_empty() {
+        return Err(VaultError::ImportPassword);
+    }
+    let salt = doc
+        .get("salt")
+        .and_then(Value::as_str)
+        .filter(|v| v.len() <= 64)
+        .filter(|v| {
+            STANDARD
+                .decode(v)
+                .is_ok_and(|bytes| (16..=32).contains(&bytes.len()))
+        })
+        .ok_or(VaultError::ImportFormat)?;
+    let key = PinKey::derive(password.as_bytes(), salt.as_bytes(), &kdf(doc)?)
+        .map_err(|_| VaultError::ImportPassword)?;
+    let marker: String = enc(doc, "encKeyValidation_DO_NOT_EDIT")?
+        .decrypt_with_key(&key)
+        .map_err(|_| VaultError::ImportPassword)?;
+    Uuid::parse_str(&marker).map_err(|_| VaultError::ImportPassword)?;
+    let clear = Zeroizing::new(
+        enc(doc, "data")?
+            .decrypt_with_key(&key)
+            .map_err(|_| VaultError::ImportPassword)?,
+    );
+    Ok(clear)
+}
+
 pub(crate) async fn prepare(
     cache: &VaultCache,
     client: &Client,
@@ -136,6 +174,7 @@ pub(crate) async fn prepare(
     let bytes = attachments::read_upload_file(source, MAX_FILE)
         .await
         .map_err(|_| VaultError::FileAccess)?;
+    let size = bytes.len();
     let input = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
     let mut doc: Value = if input.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{') {
         serde_json::from_slice(input).map_err(|_| VaultError::ImportFormat)?
@@ -157,30 +196,7 @@ pub(crate) async fn prepare(
         return Err(VaultError::ImportFormat);
     }
     if portable {
-        if password.is_empty() {
-            return Err(VaultError::ImportPassword);
-        }
-        let salt = doc
-            .get("salt")
-            .and_then(Value::as_str)
-            .filter(|v| v.len() <= 64)
-            .filter(|v| {
-                STANDARD
-                    .decode(v)
-                    .is_ok_and(|bytes| (16..=32).contains(&bytes.len()))
-            })
-            .ok_or(VaultError::ImportFormat)?;
-        let key = PinKey::derive(password.as_bytes(), salt.as_bytes(), &kdf(&doc)?)
-            .map_err(|_| VaultError::ImportPassword)?;
-        let marker: String = enc(&doc, "encKeyValidation_DO_NOT_EDIT")?
-            .decrypt_with_key(&key)
-            .map_err(|_| VaultError::ImportPassword)?;
-        Uuid::parse_str(&marker).map_err(|_| VaultError::ImportPassword)?;
-        let clear = Zeroizing::new(
-            enc(&doc, "data")?
-                .decrypt_with_key(&key)
-                .map_err(|_| VaultError::ImportPassword)?,
-        );
+        let clear = open_portable(&doc, password)?;
         doc = serde_json::from_str(&clear).map_err(|_| VaultError::ImportFormat)?;
         if doc.get("encrypted").and_then(Value::as_bool) != Some(false) {
             return Err(VaultError::ImportFormat);
@@ -195,7 +211,7 @@ pub(crate) async fn prepare(
     let doc = doc.as_object_mut().ok_or(VaultError::ImportFormat)?;
     let items = rows(doc, "items")?;
     let folders = rows(doc, "folders")?;
-    if items.is_empty() && folders.is_empty() || items.len() + folders.len() > MAX_ROWS {
+    if !within_import_limits(size, items.len() + folders.len()) {
         return Err(VaultError::ImportFormat);
     }
     let now = Utc::now();
@@ -285,7 +301,7 @@ pub(crate) async fn prepare(
                     fields.insert(field.to_owned(), value.clone());
                 }
             }
-            let cipher: Cipher = parse(fields)?;
+            let cipher: Cipher = parse_cipher(fields)?;
             cipher
                 .decrypt(&mut ctx, SymmetricKeySlotId::User)
                 .map_err(|_| VaultError::DecryptionFailed)?
@@ -315,7 +331,7 @@ pub(crate) async fn prepare(
                 }
                 _ => vec![],
             };
-            let mut view: CipherView = parse(fields)?;
+            let mut view: CipherView = parse_cipher(fields)?;
             if !passkeys.is_empty() {
                 view.set_new_fido2_credentials(passkeys)
                     .map_err(|_| VaultError::ImportFormat)?;
@@ -400,7 +416,19 @@ fn kdf(doc: &Value) -> Result<Kdf, VaultError> {
     }
 }
 
-fn parse<T: serde::de::DeserializeOwned>(fields: Map<String, Value>) -> Result<T, VaultError> {
+fn parse_cipher<T: serde::de::DeserializeOwned>(
+    mut fields: Map<String, Value>,
+) -> Result<T, VaultError> {
+    // Older Bytewarden files use the SDK's internal spelling. Normalize only
+    // the selected SSH object, leaving custom fields and sealed data untouched.
+    if let Some(Value::Object(ssh)) = fields.get_mut("sshKey") {
+        if let Some(official) = ssh.remove("keyFingerprint") {
+            if ssh.get("fingerprint").is_some_and(|old| old != &official) {
+                return Err(VaultError::ImportFormat);
+            }
+            ssh.insert("fingerprint".to_owned(), official);
+        }
+    }
     serde_json::from_value(Value::Object(fields)).map_err(|_| VaultError::ImportFormat)
 }
 

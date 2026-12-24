@@ -15,6 +15,7 @@ fn item(id: &str, name: &str) -> Item {
         restricted: false,
         revision_date: "2026-11-26T00:00:00Z".into(),
         website_host: None,
+        has_passkey: false,
     }
 }
 

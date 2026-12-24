@@ -78,6 +78,8 @@ pub(crate) struct Report {
     skipped_restricted: usize,
     omitted_attachments: usize,
     omitted_unsupported: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    within_import_limits: Option<bool>,
 }
 
 impl VaultCache {
@@ -160,7 +162,7 @@ impl VaultCache {
             }
             items.push(Value::Object(item));
         }
-        let report = Report {
+        let mut report = Report {
             items: items.len(),
             folders: if csv {
                 transfer_csv::represented_folders(&folders, &items)
@@ -170,6 +172,7 @@ impl VaultCache {
             skipped_restricted,
             omitted_attachments,
             omitted_unsupported,
+            within_import_limits: None,
         };
         if csv {
             let output = Zeroizing::new(transfer_csv::emit(folders, items)?);
@@ -197,6 +200,12 @@ impl VaultCache {
                     .map_err(|_| VaultError::NotAuthenticated)?;
                 let clear = std::str::from_utf8(&bytes).map_err(|_| VaultError::Internal)?;
                 let encrypted = password_envelope(clear, &password, kdf)?;
+                // Verify the serialized envelope against the import path before committing a file.
+                verify_portable(&encrypted, &password, clear)?;
+                report.within_import_limits = Some(import::within_import_limits(
+                    encrypted.len(),
+                    report.items + report.folders,
+                ));
                 attachments::save_download(encrypted.as_bytes(), path, false, request_id)?;
             }
             _ => attachments::save_download(&bytes, path, false, request_id)?,
@@ -213,6 +222,23 @@ fn common(cipher: &Cipher) -> Map<String, Value> {
         "reprompt": cipher.reprompt, "creationDate": cipher.creation_date,
         "revisionDate": cipher.revision_date, "deletedDate": null, "archivedDate": cipher.archived_date
     }).as_object_mut().map(std::mem::take).expect("an object literal")
+}
+
+// Bitwarden JSON uses keyFingerprint for both clear and per-field encrypted keys.
+// Older encrypted records can omit the derived public key or fingerprint.
+fn ssh_key_json<T: Serialize>(
+    private_key: &T,
+    public_key: Option<&T>,
+    fingerprint: Option<&T>,
+) -> Value {
+    let mut ssh = json!({ "privateKey": private_key });
+    if let Some(public_key) = public_key {
+        ssh["publicKey"] = json!(public_key);
+    }
+    if let Some(fingerprint) = fingerprint {
+        ssh["keyFingerprint"] = json!(fingerprint);
+    }
+    ssh
 }
 
 fn encrypted_fields(cipher: &Cipher, item: &mut Map<String, Value>) -> Result<(), VaultError> {
@@ -241,7 +267,15 @@ fn encrypted_fields(cipher: &Cipher, item: &mut Map<String, Value>) -> Result<()
         CipherType::SecureNote => project!("secureNote", cipher.secure_note),
         CipherType::Card => project!("card", cipher.card),
         CipherType::Identity => project!("identity", cipher.identity),
-        CipherType::SshKey => project!("sshKey", cipher.ssh_key),
+        CipherType::SshKey => {
+            let ssh = cipher.ssh_key.as_ref().ok_or(VaultError::InvalidResponse)?;
+            let key = ssh_key_json(
+                &ssh.private_key,
+                ssh.public_key.as_ref(),
+                ssh.fingerprint.as_ref(),
+            );
+            item.insert("sshKey".to_owned(), key);
+        }
         CipherType::BankAccount => project!("bankAccount", cipher.bank_account),
         CipherType::DriversLicense => project!("driversLicense", cipher.drivers_license),
         CipherType::Passport => project!("passport", cipher.passport),
@@ -283,7 +317,15 @@ fn clear_fields(view: CipherView, item: &mut Map<String, Value>) -> Result<(), V
         CipherType::SecureNote => project!("secureNote", view.secure_note),
         CipherType::Card => project!("card", view.card),
         CipherType::Identity => project!("identity", view.identity),
-        CipherType::SshKey => project!("sshKey", view.ssh_key),
+        CipherType::SshKey => {
+            let ssh = view.ssh_key.ok_or(VaultError::DecryptionFailed)?;
+            let key = ssh_key_json(
+                &ssh.private_key,
+                Some(&ssh.public_key),
+                Some(&ssh.fingerprint),
+            );
+            item.insert("sshKey".to_owned(), key);
+        }
         CipherType::BankAccount => project!("bankAccount", view.bank_account),
         CipherType::DriversLicense => project!("driversLicense", view.drivers_license),
         CipherType::Passport => project!("passport", view.passport),
@@ -316,4 +358,140 @@ fn password_envelope(clear: &str, password: &str, kdf: Kdf) -> Result<String, Va
         }
     }
     serde_json::to_string_pretty(&doc).map_err(|_| VaultError::Internal)
+}
+
+fn verify_portable(envelope: &str, password: &str, original: &str) -> Result<(), VaultError> {
+    let doc: Value = serde_json::from_str(envelope).map_err(|_| VaultError::Internal)?;
+    let recovered = import::open_portable(&doc, password).map_err(|_| VaultError::Internal)?;
+    if recovered.as_str() != original {
+        return Err(VaultError::Internal);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "ssh_json_tests.rs"]
+mod ssh_json_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::tests::{response_for, test_view};
+    use bw_sdk_core::client::test_accounts::{
+        test_bitwarden_com_account, test_bitwarden_com_account_v2,
+    };
+
+    #[test]
+    fn portable_report_matches_import_limits_and_desktop_contract() {
+        assert!(import::within_import_limits(32 * 1024 * 1024, 7000));
+        assert!(!import::within_import_limits(32 * 1024 * 1024 + 1, 1));
+        assert!(!import::within_import_limits(10, 7001));
+        assert!(!import::within_import_limits(10, 0));
+        let report = Report {
+            items: 1,
+            folders: 0,
+            omitted_unsupported: 0,
+            omitted_attachments: 0,
+            skipped_restricted: 0,
+            within_import_limits: Some(true),
+        };
+        let decoded: crate::desktop::ExportReport =
+            serde_json::from_value(serde_json::to_value(report).unwrap()).unwrap();
+        assert_eq!(decoded.within_import_limits, Some(true));
+    }
+
+    #[test]
+    fn portable_file_restores_login_into_an_independent_sdk_vault() {
+        let _guard = crate::ffi::AUTH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(restore_login());
+    }
+
+    async fn restore_login() {
+        let source = Client::init_test_account(test_bitwarden_com_account()).await;
+        let target = Client::init_test_account(test_bitwarden_com_account_v2()).await;
+        let original = response_for(&source, test_view()).await;
+        let cache = VaultCache::from_response(&source, original, &mut None)
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("backup.json");
+        let password = "synthetic export password";
+        let request = auth_request::begin();
+        let report = cache
+            .export_personal(
+                &source,
+                Format::Password(Zeroizing::new(password.to_owned())),
+                &file,
+                request,
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.items, 1);
+        assert_eq!(report.within_import_limits, Some(true));
+        assert!(!std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("synthetic-password-DO-NOT-USE"));
+        let mut sync = response_for(&target, test_view()).await;
+        sync.profile.as_mut().unwrap().key = None;
+        sync.ciphers = Some(vec![]);
+        let empty = VaultCache::from_response(&target, sync.clone(), &mut None)
+            .await
+            .unwrap();
+        let body = import::prepare(&empty, &target, &file, password, request)
+            .await
+            .unwrap();
+        let expected = import::ExpectedImport::from_request(&body).unwrap();
+        let models = body.ciphers.unwrap();
+        assert_eq!(models.len(), 1);
+        // Simulate the server assigning a fresh id and revision to the re-encrypted item.
+        let mut row = serde_json::to_value(&models[0]).unwrap();
+        row["id"] = json!(Uuid::new_v4());
+        row["creationDate"] = json!("2026-11-20T00:00:00Z");
+        row["revisionDate"] = json!("2026-11-21T00:00:00Z");
+        row["edit"] = json!(true);
+        row["viewPassword"] = json!(true);
+        sync.ciphers = Some(vec![serde_json::from_value(row).unwrap()]);
+        let restored = VaultCache::from_response(&target, sync, &mut None)
+            .await
+            .unwrap();
+        expected.confirm(&restored).unwrap();
+        let item = &restored.overview().unwrap().items[0];
+        assert_eq!(item.name, "Synthetic login");
+        let detail = restored.detail(&target, &item.id, "").await.unwrap();
+        for value in [
+            "fixture-user",
+            "synthetic-password-DO-NOT-USE",
+            "Synthetic note",
+        ] {
+            assert!(detail.fields.iter().any(|field| field.value == value));
+        }
+    }
+
+    #[test]
+    fn portable_backup_round_trips_and_rejects_wrong_password_tamper_or_loss() {
+        let clear = r#"{"encrypted":false,"folders":[],"items":[{"name":"合成记录","login":{"password":"synthetic-secret"}}]}"#;
+        let password = "synthetic-backup-password";
+        let envelope = password_envelope(
+            clear,
+            password,
+            Kdf::PBKDF2 {
+                iterations: 100_000.try_into().unwrap(),
+            },
+        )
+        .unwrap();
+        assert!(!envelope.contains("synthetic-secret"));
+        verify_portable(&envelope, password, clear).unwrap();
+        assert!(verify_portable(&envelope, "wrong", clear).is_err());
+        assert!(verify_portable(&envelope, password, "{}").is_err());
+        let mut doc: Value = serde_json::from_str(&envelope).unwrap();
+        doc["data"] = json!("broken");
+        assert!(verify_portable(&doc.to_string(), password, clear).is_err());
+        assert!(verify_portable(&envelope[..envelope.len() / 2], password, clear).is_err());
+    }
 }

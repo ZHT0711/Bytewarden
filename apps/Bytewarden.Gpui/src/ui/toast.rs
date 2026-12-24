@@ -101,6 +101,12 @@ impl ToastState {
         });
     }
 
+    pub fn dismiss_clipboard(&mut self) {
+        if self.active.as_ref().is_some_and(|t| t.countdown.is_some()) {
+            self.active = None;
+        }
+    }
+
     pub fn dismiss(&mut self, now: Instant, animate: bool) {
         let Some(toast) = self.active.as_mut() else {
             return;
@@ -160,10 +166,9 @@ impl ToastState {
             (1. - elapsed.as_secs_f32() / bar_total.as_secs_f32()).clamp(0., 1.)
         };
         let remaining_secs = toast.countdown.map(|total| {
-            total
-                .saturating_sub(elapsed)
-                .as_secs()
-                .saturating_add(u64::from(!total.saturating_sub(elapsed).is_zero()))
+            let left = total.saturating_sub(elapsed);
+            left.as_secs()
+                .saturating_add(u64::from(left.subsec_nanos() != 0))
         });
         // Keep animating smoothly while toast is live so the progress bar glides smoothly,
         // and stop completely once dismissed/removed.
@@ -193,6 +198,22 @@ impl ToastState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_timer_rounds_only_partial_seconds_and_preserves_unrelated_notices() {
+        let start = Instant::now();
+        let mut state = ToastState::default();
+        state.show_clipboard("密码", Duration::from_secs(30), start, false);
+        for (ms, seconds) in [(0, 30), (1, 30), (999, 30), (1000, 29), (1001, 29)] {
+            let (frame, _) = state.sample(start + Duration::from_millis(ms), false);
+            assert_eq!(frame.unwrap().remaining_secs, Some(seconds), "at {ms} ms");
+        }
+        state.dismiss_clipboard();
+        assert!(state.active.is_none());
+        state.show(ToastKind::Error, "other", start, false);
+        state.dismiss_clipboard();
+        assert_eq!(state.active.unwrap().message, "other");
+    }
 
     #[test]
     fn toast_enters_counts_down_and_auto_dismisses_cleanly() {

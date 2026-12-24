@@ -114,6 +114,7 @@ pub struct ExportReport {
     pub omitted_attachments: usize,
     #[serde(default)]
     pub omitted_unsupported: usize,
+    pub within_import_limits: Option<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]

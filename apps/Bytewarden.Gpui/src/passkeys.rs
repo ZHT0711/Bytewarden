@@ -65,7 +65,7 @@ impl PasskeyState {
             ),
             "notRegistered" | "unregistered" => (
                 "未注册",
-                "点击右侧「注册到 Windows」后，即可在系统通行密钥设置中启用 Bytewarden。",
+                "选择「注册到 Windows」后，即可在系统通行密钥设置中启用 Bytewarden。",
             ),
             "unsupported" | "unavailable" => (
                 "不可用",

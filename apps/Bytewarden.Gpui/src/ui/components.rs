@@ -14,7 +14,7 @@ use crate::theme::{self, hex};
 use super::{
     spring::clamp_opacity,
     toast::{ToastFrame, ToastKind},
-    tokens::{family, font, glyph, monogram_color, monogram_letter, radius, size, space},
+    tokens::{family, font, glyph, monogram_letter, radius, size, space},
 };
 
 /// Crisp Segoe Fluent Icons glyph element.
@@ -94,7 +94,7 @@ pub fn overlay_shadow() -> Vec<BoxShadow> {
     ]
 }
 
-/// Standard Fluent 2 surface card with subtle elevation depth.
+/// Flat field and settings surfaces. Only floating overlays cast a shadow.
 pub fn surface_card() -> Div {
     let pal = theme::palette();
     div()
@@ -102,14 +102,6 @@ pub fn surface_card() -> Div {
         .border_1()
         .border_color(hex(pal.border))
         .rounded(px(radius::CARD))
-        .when(!pal.dark, |el| {
-            el.shadow(vec![BoxShadow {
-                color: hsla(0., 0., 0., 0.04),
-                offset: point(px(0.), px(1.)),
-                blur_radius: px(3.),
-                spread_radius: px(0.),
-            }])
-        })
 }
 
 /// Elevated floating card (modals, popovers, command palette, toasts).
@@ -179,11 +171,10 @@ pub fn btn(id: impl Into<ElementId>, variant: BtnVariant) -> Stateful<Div> {
 
     match variant {
         BtnVariant::Primary => {
-            let fill: Hsla = hex(pal.accent_fill).into();
-            let hover_fill = fill.opacity(0.90);
-            let active_fill = fill.opacity(0.80);
-            base.bg(fill)
-                .text_color(hex(pal.on_accent))
+            let hover_fill: Hsla = hex(pal.primary_hover).into();
+            let active_fill = hover_fill.opacity(0.96);
+            base.bg(hex(pal.primary))
+                .text_color(hex(0xffffff))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .hover(move |s| s.bg(hover_fill))
                 .active(move |s| s.bg(active_fill).top(px(1.)))
@@ -234,7 +225,7 @@ pub fn icon_btn(
 ) -> Stateful<Div> {
     let pal = theme::palette();
     let tooltip = tooltip.into();
-    div()
+    glyph_icon(code, 14.)
         .id(id)
         .cursor_pointer()
         .size(px(size::ICON_BTN))
@@ -242,11 +233,9 @@ pub fn icon_btn(
         .flex()
         .items_center()
         .justify_center()
-        .flex_shrink_0()
         .text_color(hex(pal.text_secondary))
         .hover(move |s| s.bg(hex(pal.hover)).text_color(hex(pal.text)))
         .active(move |s| s.bg(hex(pal.selected)).top(px(1.)))
-        .child(glyph_icon(code, 14.))
         .tooltip(move |_, cx| make_tooltip(tooltip.clone(), shortcut, cx))
 }
 
@@ -468,29 +457,48 @@ pub fn rotating_refresh_icon(angle_rad: f32, icon_size: f32, color: Hsla) -> Div
 pub fn detail_skeleton(pulse_phase: f32) -> Div {
     let pal = theme::palette();
     let alpha = 0.42 + 0.22 * (pulse_phase * std::f32::consts::TAU).sin().abs();
-    let bar = |w: f32, h: f32| {
+    let bar = |w: f32, h: f32| -> Div {
         div()
             .w(px(w))
             .h(px(h))
             .rounded(px(radius::SM))
             .bg(Hsla::from(hex(pal.border)).opacity(alpha))
     };
+    let field_stub = |label_w: f32, value_w: f32, divider: bool| -> Div {
+        div()
+            .px(px(18.))
+            .py(px(12.))
+            .when(divider, |el| {
+                el.border_t_1().border_color(hex(pal.border_subtle))
+            })
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(space::M))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.))
+                    .child(bar(label_w, 11.))
+                    .child(bar(value_w, 14.)),
+            )
+            .child(div().flex().items_center().gap(px(2.)).child(bar(26., 26.)))
+    };
     div()
         .w_full()
         .max_w(px(size::DETAIL_MAX))
         .mx_auto()
-        .p(px(space::XL))
         .flex()
         .flex_col()
-        .gap(px(space::L))
+        .gap(px(26.))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(14.))
-                .pb(px(space::M))
-                .border_b_1()
-                .border_color(hex(pal.border_subtle))
+                .gap(px(16.))
                 .child(
                     div()
                         .size(px(size::HERO_ICON))
@@ -499,42 +507,53 @@ pub fn detail_skeleton(pulse_phase: f32) -> Div {
                 )
                 .child(
                     div()
+                        .min_w_0()
+                        .flex_1()
                         .flex()
                         .flex_col()
-                        .gap(px(8.))
-                        .child(bar(180., 18.))
-                        .child(bar(110., 12.)),
+                        .gap(px(10.))
+                        .child(bar(190., 22.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(bar(38., 14.))
+                                .child(bar(104., 14.)),
+                        ),
                 ),
         )
         .child(
             surface_card()
-                .p(px(space::L))
+                .overflow_hidden()
                 .flex()
                 .flex_col()
-                .gap(px(space::L))
+                .child(field_stub(56., 220., false))
+                .child(field_stub(48., 190., true))
+                .child(field_stub(42., 150., true)),
+        )
+        .child(
+            surface_card()
+                .px(px(18.))
+                .py(px(13.))
+                .flex()
+                .items_center()
+                .gap(px(12.))
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(bar(72., 10.))
-                        .child(bar(240., 14.)),
+                        .size(px(22.))
+                        .rounded(px(radius::PILL))
+                        .bg(Hsla::from(hex(pal.border)).opacity(alpha)),
                 )
                 .child(
                     div()
+                        .min_w_0()
+                        .flex_1()
                         .flex()
                         .flex_col()
-                        .gap(px(6.))
-                        .child(bar(64., 10.))
-                        .child(bar(200., 14.)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(bar(84., 10.))
-                        .child(bar(280., 14.)),
+                        .gap(px(7.))
+                        .child(bar(76., 11.))
+                        .child(bar(154., 14.)),
                 ),
         )
 }
@@ -582,7 +601,7 @@ pub fn segmented_track(count: usize, position: f32) -> Div {
 /// Deterministic circular user avatar with optional corner server badge.
 pub fn avatar(label: &str, corner_badge: Option<&'static str>, px_size: f32) -> Div {
     let pal = theme::palette();
-    let bg_hex = monogram_color(label);
+    let bg_hex = if theme::is_dark() { 0x565656 } else { 0x494949 };
     let letter = monogram_letter(label);
     div()
         .relative()
@@ -617,7 +636,7 @@ pub fn avatar(label: &str, corner_badge: Option<&'static str>, px_size: f32) -> 
         })
 }
 
-/// Vibrant rounded icon tile for vault items without a website favicon.
+/// Fallback for an item without a website icon.
 pub fn item_monogram(
     name: &str,
     item_type: u8,
@@ -625,36 +644,49 @@ pub fn item_monogram(
     tile_size: f32,
     corner: f32,
 ) -> Div {
-    let pal = theme::palette();
-    let tint_hex = monogram_color(name);
-    let base: Hsla = hex(tint_hex).into();
-    let bg = base.opacity(if pal.dark { 0.24 } else { 0.14 });
-    let border = base.opacity(if pal.dark { 0.40 } else { 0.24 });
-    let fg = if pal.dark {
-        base.blend(gpui::hsla(0., 0., 1., 0.55))
-    } else {
-        base
-    };
     let use_letter = item_type == 1 && !name.trim().is_empty();
-    div()
-        .size(px(tile_size))
-        .rounded(px(corner))
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .text_color(fg)
+    item_tile(tile_size, corner)
         .when(use_letter, |el| {
-            el.text_size(px((tile_size * 0.46).max(13.)))
+            let letter = monogram_letter(name);
+            el.font_family(family::for_text(&letter))
+                .text_size(px((tile_size * 0.4).max(13.)))
                 .font_weight(gpui::FontWeight::BOLD)
-                .child(monogram_letter(name))
+                .child(letter)
         })
         .when(!use_letter, |el| {
             el.child(glyph_icon(fallback_glyph, (tile_size * 0.48).max(14.)))
         })
+}
+
+pub(super) fn item_tile(tile_size: f32, corner: f32) -> Div {
+    let dark = theme::is_dark();
+    let (fg, bg) = match (tile_size > 40., dark) {
+        (true, false) => (0xffffff, 0x2f2f2f),
+        (true, true) => (0x202020, 0xe3e3e3),
+        (false, false) => (0x383838, 0xeeeeee),
+        (false, true) => (0xe1e1e1, 0x353535),
+    };
+    div()
+        .size(px(tile_size))
+        .rounded(px(corner))
+        .bg(hex(bg))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .text_color(hex(fg))
+}
+
+/// Active row edge shared by virtualized vault, health and Send lists.
+pub fn selection_mark() -> Div {
+    div()
+        .absolute()
+        .left(px(3.))
+        .top(px((size::ROW - 22.) / 2.))
+        .w(px(3.))
+        .h(px(22.))
+        .rounded(px(radius::PILL))
+        .bg(hex(theme::palette().indicator))
 }
 
 /// Compact semantic pill badge.
@@ -761,18 +793,108 @@ pub fn password_colored(
         .child(registry.text(password, true))
 }
 
-/// 5-segment password strength meter bar with semantic color & label.
-pub fn strength_meter(score: u8) -> Div {
+fn password_strength(score: u8) -> (&'static str, u32) {
     let pal = theme::palette();
-    let clamped = score.min(4);
-    let active_segments = usize::from(clamped) + 1;
-    let (label, color) = match clamped {
+    match score {
         0 => ("非常弱", pal.danger),
         1 => ("弱", pal.danger),
         2 => ("一般", pal.warning),
         3 => ("强", pal.info),
         _ => ("非常强", pal.success),
-    };
+    }
+}
+
+fn strength_label(label: &'static str, color: u32) -> Div {
+    div()
+        .text_size(px(font::CAPTION))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(hex(color))
+        .child(label)
+}
+
+// The SDK exposes five levels, not a measured probability. Keep the conversion
+// display-only and never re-read the password from the detail view.
+fn strength_grade(score: u8, dark: bool) -> (&'static str, u32) {
+    const GRADES: [(&str, u32, u32); 5] = [
+        ("0", 0xb43d3d, 0xe68a87),
+        ("25", 0xb35925, 0xe59b68),
+        ("50", 0x946b12, 0xdbb665),
+        ("75", 0x326da4, 0x83b4df),
+        ("100", 0x237857, 0x76c19e),
+    ];
+    let (points, light_color, dark_color) = GRADES[usize::from(score.min(4))];
+    (points, if dark { dark_color } else { light_color })
+}
+
+pub(super) fn strength_ring(score: u8) -> Div {
+    let pal = theme::palette();
+    let level = score.min(4);
+    let (points, color) = strength_grade(level, pal.dark);
+    let track = pal.border;
+    // Each step spans one quadrant. Clip a circular border instead of creating
+    // a path, a texture, or an animation for this static indicator.
+    let ring = canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let half = bounds.size.width * 0.5;
+            let center = bounds.center();
+            let stroke = |tint| {
+                gpui::outline(bounds, hex(tint), gpui::BorderStyle::Solid)
+                    .corner_radii(Corners::all(half))
+                    .border_widths(gpui::Edges::all(px(2.5)))
+            };
+            window.paint_quad(stroke(if level == 4 { color } else { track }));
+            if level == 0 {
+                let dot = Bounds::new(
+                    point(center.x - px(1.5), bounds.origin.y),
+                    size(px(3.), px(3.)),
+                );
+                window.paint_quad(fill(dot, hex(color)).corner_radii(Corners::all(px(1.5))));
+            } else if level < 4 {
+                let height = if level == 1 { half } else { bounds.size.height };
+                let right = Bounds::new(point(center.x, bounds.origin.y), size(half, height));
+                window.with_content_mask(Some(gpui::ContentMask { bounds: right }), |w| {
+                    w.paint_quad(stroke(color));
+                });
+                if level == 3 {
+                    let lower = Bounds::new(point(bounds.origin.x, center.y), size(half, half));
+                    window.with_content_mask(Some(gpui::ContentMask { bounds: lower }), |w| {
+                        w.paint_quad(stroke(color));
+                    });
+                }
+            }
+        },
+    );
+    div()
+        .flex()
+        .items_center()
+        .gap(px(space::S))
+        .child(
+            div()
+                .relative()
+                .size(px(34.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(font::CAPTION))
+                .line_height(px(16.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(hex(pal.text))
+                .font_family(family::UI)
+                .child(ring.absolute().inset_0())
+                .child(points),
+        )
+        .font_family(family::CJK)
+        .child("密码强度")
+        .child(strength_label(password_strength(level).0, color))
+}
+
+/// Show relative strength while generating a password.
+pub fn strength_meter(score: u8) -> Div {
+    let pal = theme::palette();
+    let active_segments = usize::from(score.min(4)) + 1;
+    let (label, color) = password_strength(score);
     div()
         .flex()
         .items_center()
@@ -792,13 +914,15 @@ pub fn strength_meter(score: u8) -> Div {
                     )
                 })),
         )
-        .child(
-            div()
-                .text_size(px(font::CAPTION))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(hex(color))
-                .child(label),
-        )
+        .child(strength_label(label, color))
+}
+
+pub(super) fn token_expiry_label(days: i64) -> String {
+    match days {
+        ..0 => format!("已过期 {} 天，请轮换密钥", days.unsigned_abs()),
+        0 => "今天到期，请轮换密钥".into(),
+        _ => format!("还有 {days} 天到期"),
+    }
 }
 
 /// Format a 6-digit or 8-digit TOTP code into readable chunks (`482 913`).
@@ -813,23 +937,23 @@ pub fn format_totp(code: &str) -> String {
     }
 }
 
-/// Zero-Path hardware-instanced `PaintQuad` circular TOTP countdown ring (12 radial dots).
+/// Zero-Path hardware-instanced `PaintQuad` circular TOTP countdown ring made from overlapping circles.
 /// Avoids `PathBuilder` so viewing a TOTP item never allocates 4x MSAA full-window textures.
 pub fn totp_ring(fraction: f32, urgent: bool, ring_size: f32) -> impl IntoElement {
     let pal = theme::palette();
-    let track_color: Hsla = Hsla::from(hex(pal.border)).opacity(0.55);
+    let track_color: Hsla = hex(pal.border).into();
     let active_color: Hsla = hex(if urgent { pal.danger } else { pal.accent_fill }).into();
     let frac = fraction.clamp(0., 1.);
 
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            const TICKS: usize = 12;
+            const TICKS: usize = 48;
             let w = f32::from(bounds.size.width);
             let h = f32::from(bounds.size.height);
             let cx = f32::from(bounds.origin.x) + w * 0.5;
             let cy = f32::from(bounds.origin.y) + h * 0.5;
-            let dot_d = (w.min(h) * 0.14).clamp(2.4, 4.0);
+            let dot_d = (w.min(h) * 0.11).clamp(2.3, 3.5);
             let dot_r = dot_d * 0.5;
             let r = (w.min(h) * 0.5 - dot_r - 1.0).max(3.);
             let lit = frac * TICKS as f32;
@@ -977,6 +1101,16 @@ pub fn toast_pill(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strength_points_use_only_the_five_sdk_levels() {
+        for dark in [true, false] {
+            let grades = [0, 1, 2, 3, 4].map(|level| strength_grade(level, dark));
+            assert_eq!(grades.map(|g| g.0), ["0", "25", "50", "75", "100"]);
+            assert!(grades.windows(2).all(|pair| pair[0].1 != pair[1].1));
+            assert_eq!(strength_grade(u8::MAX, dark), grades[4]);
+        }
+    }
 
     #[test]
     fn format_totp_groups_six_and_eight_digit_codes() {

@@ -26,25 +26,26 @@
   const MARK_LIGHT_URI =
     "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAP4SURBVFhH1Zfbq1VVFMbNbtDJ1AyjSMuME6lpYXV6NaGHeuuhjJSglwgjerHUN/EljKiX8A+IIqXSSkUo7SJYgUoXvKWmXdTKirQkTfiN+Jbf3I013ft0RAX7YLHnnvMblzXnmGOMNWzY/w0RcQFwmccTgBs11pzWav5ZAzDVv3cCO4FbgI3Apx5rbiBzzxgRMTwiLtQY2Aa8D7wTEQH8pd88BlYB7wE7kvzwWu+QAdwEbAeeA34pBpPhJ4G5XeZ/tYxk+2u9/4mIGAPcAdzVRflRYD1wKCIeBebIOc/92YU/AEwHrqrt9ITO0MK/J0U/AwuB8eZMkUE7dKvmImIcsAD4Kck1OoDbajunQOcFTNKbA38kJSuAa7vwr9dTzwPXAG8leTmqnZg0aExExMXAriJo4aU1b6gAXq507ZaNmteCgicJvFuvny6At5O+JfV6Bzp34AudtckHI+KKsu4E9CAwz+fc7XlGnJyQpAM4YJ2HgC8jYlrHcCLKiY9M3Ap8B4wu68p0uu9S4Hywzr/LgdcjYhnwOXA8IvqS3lHAt9Jp3Rtkq4WIuAiYAaxRRtOcr9WridMH/Kisl2V9DZ8AZgO3A/uBEWn9FeBDj5UX1gL3yGZHSUSMBL63h4eB17xdixNHDhxUKi5zMgT8bbljwP3A3sqBRdYlnYfN3a+dKZxCHJ8IO3QV83oPBy53rEjmAHAfsC87YJ7qx3bzjgA35HUR+iPiA+CESU+3CP8a0xFMr+aKA1prHMjBm7hPmXdCRxIRN+fFfgVgcSAinm1Jn+Rc4h1oKp7nsgM6+3sVcBFxaVu64c5LDnzcckBwGi1H8GJr0QA2AfPTfzlQrthS4HFgc1vqJIAXyhGckj1zEJrURG0N4CEFWwkgOWD+NjcnqoIP13KCblXS/0MrCHUlImImsNKEoxFxdUuDAbzhdN2sA8+7MGl3VtR8ARhbKqUz48zWNUzE7GVnq2v4bqsEPwY8oN3TNat5BcqQSa8CsKY0JKXir1znRVQDMqbmFTgt7/Ezq14vAK5MOpUPZKN3aa6Kkbar5IBOWi5Qzu/WiIrr+NC4OVbr612MhB7lWHVByeW30gEPBgejuJJp8n/SNXg5dkMy2c1D05AA3wDX6XoBj9QyNXQcwBbLyKB0qCG5W7oHbUgK1GJZUHVBVVFKdyvKlS9qfoGNvlniwlWwyS1dS3AvqIF0/h7IWyj4bVQpX1LG1KOx5zptXOLrzaVr6E1pgdtyfXAs6daW94ITkmQke/pteYE+SkrCcC3XW66yEWXEYrAZA6vdpDQ9heWbD5szRrm77ph3OVg/AT5zJ/21tjtzzwn8udW0XLqWwETP9w0pws83/AOJfhr/H4wopQAAAABJRU5ErkJggg==";
 
-  function confirmFillOnPage() {
-    // A sandbox without allow-same-origin keeps location.href but has an opaque origin.
-    if (globalThis.origin === "null") return false;
-    if (location.protocol === "http:" && !globalThis.confirm(
-      `当前页面 ${location.hostname} 使用未加密的 HTTP，填入的信息可能被窃取。是否仍要填充？`
-    )) return false;
-    // Cross-origin ancestors are deliberately unreadable. Without the full
-    // saved-URI match policy here, require explicit consent for these frames.
+  // One short-lived permit per isolated content-script document. A navigation,
+  // a new request or a lock invalidates it, including across same-origin reloads.
+  let fillPermit = null;
+  window.addEventListener("pagehide", () => { fillPermit = null; });
+
+  function safeFillPage() {
+    if (location.protocol !== "https:" || globalThis.origin !== location.origin || document.hidden) return false;
     try {
-      if (window.top === window || window.top.location.origin === location.origin) return true;
-    } catch {}
-    return globalThis.confirm(
-      `当前输入框位于嵌入页面 ${location.hostname}，与顶层网页的来源不同。请确认信任此嵌入页面，是否仍要填充？`
-    );
+      for (let frame = window; frame !== window.top; frame = frame.parent) {
+        if (frame.parent.location.origin !== location.origin) return false;
+      }
+      return true;
+    } catch { return false; }
   }
 
   function isVisibleControl(el) {
     if (!el || !(el instanceof HTMLInputElement || el instanceof HTMLSelectElement)) return false;
-    if (el.disabled || el.readOnly || el.type === "hidden") return false;
+    if (el.disabled || el.readOnly || el.type === "hidden" || el.isConnected === false || el.closest("[inert]")) return false;
+    if (el.checkVisibility && !el.checkVisibility({ opacityProperty: true, visibilityProperty: true,
+      checkOpacity: true, checkVisibilityCSS: true, contentVisibilityAuto: true })) return false;
     const rect = el.getBoundingClientRect();
     return rect.width >= 48 && rect.height >= 18;
   }
@@ -107,6 +108,7 @@
       return !!opt;
     }
     control.focus({ preventScroll: true });
+    if (!isVisibleControl(control) || !safeFillPage()) return false;
     const proto = Object.getPrototypeOf(control);
     const descriptor =
       Object.getOwnPropertyDescriptor(proto, "value") ||
@@ -434,7 +436,7 @@
     saveBtn.textContent = isUpdate ? "更新密码" : "保存登录项";
     saveBtn.addEventListener("click", async (e) => {
       if (!e.isTrusted) return;
-      saveBtn.textContent = isUpdate ? "更新中…" : "保存中…";
+      saveBtn.textContent = "请在桌面端确认…";
       await sendRuntimeMessage({ type: "bw:confirm_save_banner" });
       hideSaveBanner();
     });
@@ -551,7 +553,7 @@
         const cmd = state.helloEnabled ? "unlock_hello" : "focus_desktop";
         const r = await sendRuntimeMessage({ type: "bw:native", command: cmd });
         if (r && r.ok && cmd === "unlock_hello") {
-          if (existing) existing.remove();
+          pop.remove();
           menuOpen = false;
           toggleInlineMenu();
         } else {
@@ -603,13 +605,13 @@
         gTitle.textContent = "生成高强度密码并填入";
         const gSub = document.createElement("div");
         gSub.className = "bw-item-sub";
-        gSub.textContent = "自动生成 20 位随机密码并复制到剪贴板";
+        gSub.textContent = "生成并填入 20 位随机密码，不复制到剪贴板";
         genRow.append(gTitle, gSub);
         const targetInput = activeInput;
         genRow.addEventListener("click", async (e) => {
-          if (!e.isTrusted || !confirmFillOnPage()) return;
+          if (!e.isTrusted || !safeFillPage()) return;
           const generation = fillGeneration;
-          const expectedOrigin = location.origin;
+          const expectedUrl = location.href;
           const gen = await sendRuntimeMessage({
             type: "bw:native",
             command: "generate_password",
@@ -621,10 +623,9 @@
               symbols: true,
             },
           });
-          if (generation === fillGeneration && expectedOrigin === location.origin &&
-              gen && gen.ok && gen.data && gen.data.value &&
-              setNativeControlValue(targetInput, gen.data.value)) {
-            await sendRuntimeMessage({ type: "bw:copy_secret", text: gen.data.value });
+          if (generation === fillGeneration && expectedUrl === location.href && safeFillPage() &&
+              gen && gen.ok && gen.data && gen.data.value) {
+            setNativeControlValue(targetInput, gen.data.value);
           }
           hideOverlay();
         });
@@ -636,14 +637,30 @@
     positionBadgeAndMenu();
   }
 
+  // The desktop compares a submitted password with the saved one, and a page
+  // can watch for the banner that follows. A page can also dispatch `submit`
+  // and change field values by script, so an unguarded report would let it test
+  // guesses. Only a password field the user's own input changed is reported,
+  // once per bout of typing; values a page or this extension set do not count.
+  const typedPasswords = new WeakMap();
+  document.addEventListener(
+    "input",
+    (e) => {
+      if (e.isTrusted && e.target instanceof HTMLInputElement && e.target.type === "password") {
+        typedPasswords.set(e.target, true);
+      }
+    },
+    { capture: true, passive: true }
+  );
+
   // Passive capture of login form submission to offer saving new credentials.
   document.addEventListener(
     "submit",
     (e) => {
       const form = e.target;
-      if (!(form instanceof HTMLFormElement)) return;
+      if (!(form instanceof HTMLFormElement) || !safeFillPage()) return;
       const { usernameEl, passwordEl } = findFormPair(form.querySelector('input[type="password"]'));
-      if (passwordEl && passwordEl.value) {
+      if (passwordEl && passwordEl.value && typedPasswords.delete(passwordEl)) {
         sendRuntimeMessage({
           type: "bw:form_submitted",
           url: location.href,
@@ -685,6 +702,8 @@
     if (!msg || typeof msg !== "object") return undefined;
     if (!sender || sender.id !== browser.runtime.id) return undefined;
     if (
+      msg.type === "bw:choose_login" ||
+      msg.type === "bw:prepare_fill" ||
       msg.type === "bw:perform_fill" ||
       msg.type === "bw:show_save_banner" ||
       msg.type === "bw:perform_profile_fill" ||
@@ -697,13 +716,42 @@
       }
     }
 
-    if ((msg.type === "bw:perform_fill" || msg.type === "bw:perform_profile_fill" ||
-         msg.type === "bw:fill_generated_password") && !confirmFillOnPage()) {
-      sendResponse({ ok: false, error: "unsafePage", message: "已取消不安全页面填充" });
+    if (msg.type === "bw:prepare_fill") {
+      fillPermit = null;
+      if (!safeFillPage() || msg.expectedUrl !== location.href) {
+        sendResponse({ ok: false, error: "unsafePage" });
+      } else {
+        const ticket = crypto.randomUUID();
+        fillPermit = { ticket, url: location.href, expires: performance.now() + 60_000 };
+        sendResponse({ ok: true, ticket });
+      }
+      return false;
+    }
+    if (msg.type === "bw:choose_login" || msg.type === "bw:perform_fill" || msg.type === "bw:perform_profile_fill" ||
+        msg.type === "bw:fill_generated_password") {
+      const permit = fillPermit;
+      fillPermit = null;
+      if (!safeFillPage() || !permit || msg.ticket !== permit.ticket ||
+          permit.url !== location.href || performance.now() >= permit.expires) {
+        sendResponse({ ok: false, error: "unsafePage", message: "页面已变更或填充授权已失效" });
+        return false;
+      }
+    }
+
+    if (msg.type === "bw:choose_login") {
+      const seed = [document.activeElement, activeInput, ...document.querySelectorAll("input")]
+        .find(el => isLoginEligibleField(el) && isVisibleControl(el));
+      if (seed) {
+        renderBadgeForInput(seed);
+        void toggleInlineMenu();
+      }
+      sendResponse({ ok: Boolean(seed) });
       return false;
     }
 
     if (msg.type === "bw:vault_locked") {
+      fillPermit = null;
+      fillGeneration++;
       hideOverlay();
       hideSaveBanner();
       return undefined;
@@ -747,12 +795,12 @@
       const target =
         (document.activeElement instanceof HTMLInputElement ? document.activeElement : null) ||
         activeInput;
-      const filled = !!(target && setNativeControlValue(target, msg.password));
+      const filled = !!(target && isPasswordField(target) && setNativeControlValue(target, msg.password));
       sendResponse({ ok: filled });
       return false;
     }
 
-    if (msg.type === "bw:inspect_page_form") {
+    if (msg.type === "bw:inspect_page_form" && safeFillPage()) {
       const { usernameEl, passwordEl } = findFormPair(activeInput);
       sendResponse({
         title: document.title || "",

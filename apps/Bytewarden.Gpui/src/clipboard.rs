@@ -1,6 +1,28 @@
 //! Windows clipboard transaction for explicit copies of vault and generator output.
 //! Text is published only after the History and cloud formats both advertise zero.
 
+/// Take ownership of a single explicit paste. Never concatenate separate entries
+/// into a candidate field name or value. Drop the owned text on every error path.
+pub(crate) fn single_text(cx: &gpui::App) -> Result<zeroize::Zeroizing<String>, &'static str> {
+    let mut text = None;
+    let mut ambiguous = false;
+    for entry in cx
+        .read_from_clipboard()
+        .into_iter()
+        .flat_map(|item| item.into_entries())
+    {
+        if let gpui::ClipboardEntry::String(value) = entry {
+            ambiguous |= text
+                .replace(zeroize::Zeroizing::new(value.into_text()))
+                .is_some();
+        }
+    }
+    if ambiguous {
+        return Err("请一次只粘贴一段文本。");
+    }
+    text.ok_or("剪贴板中没有可识别的文本。")
+}
+
 #[cfg(windows)]
 mod native {
     use std::{mem, ptr, slice};
@@ -24,7 +46,11 @@ mod native {
     impl Access {
         fn open(window: HWND) -> Option<Self> {
             // A private message-only window gives the lock a process-owned HWND.
-            (!window.is_null() && unsafe { OpenClipboard(window) } != 0).then_some(Self)
+            // Construct the guard only on success. Dropping it closes the clipboard.
+            if window.is_null() || unsafe { OpenClipboard(window) } == 0 {
+                return None;
+            }
+            Some(Self)
         }
     }
     impl Drop for Access {
@@ -87,6 +113,30 @@ mod native {
         owner: Uuid,
     }
 
+    // Allocate every format before opening the clipboard. Partial allocation
+    // drops and wipes earlier blocks. Publish text only after both opt-outs.
+    fn prepare_copy(text: &str, owner: Uuid) -> Option<[(u32, Block); 4]> {
+        if text.is_empty() || text.contains('\0') {
+            return None;
+        }
+        let history = format("CanIncludeInClipboardHistory");
+        let cloud = format("CanUploadToCloudClipboard");
+        let marker = format("Bytewarden.GPUI.ClipboardOwner");
+        if history == 0 || cloud == 0 || marker == 0 {
+            return None;
+        }
+        let wide = Zeroizing::new(wide(text));
+        let unicode = unsafe {
+            slice::from_raw_parts(wide.as_ptr().cast(), std::mem::size_of_val(wide.as_slice()))
+        };
+        Some([
+            (history, Block::from_bytes(&[0; 4])?),
+            (cloud, Block::from_bytes(&[0; 4])?),
+            (marker, Block::from_bytes(owner.as_bytes())?),
+            (CF_UNICODETEXT, Block::from_bytes(unicode)?),
+        ])
+    }
+
     #[derive(Default)]
     pub struct Clipboard {
         window: HWND,
@@ -117,32 +167,8 @@ mod native {
         }
 
         pub fn copy(&mut self, text: &str) -> bool {
-            if text.is_empty() || text.contains('\0') {
-                return false;
-            }
-            let history = format("CanIncludeInClipboardHistory");
-            let cloud = format("CanUploadToCloudClipboard");
-            let marker = format("Bytewarden.GPUI.ClipboardOwner");
-            if history == 0 || cloud == 0 || marker == 0 {
-                return false;
-            }
             let owner = Uuid::new_v4();
-            let wide = Zeroizing::new(wide(text));
-            let unicode = unsafe {
-                slice::from_raw_parts(wide.as_ptr().cast(), std::mem::size_of_val(wide.as_slice()))
-            };
-            // Allocate every format before touching existing clipboard contents.
-            // A failed allocation or an unavailable clipboard leaves the previous
-            // application value intact. Text is always published last.
-            let Some(blocks) = [
-                (history, &[0u8; 4] as &[u8]),
-                (cloud, &[0; 4]),
-                (marker, owner.as_bytes()),
-                (CF_UNICODETEXT, unicode),
-            ]
-            .into_iter()
-            .map(|(format, bytes)| Block::from_bytes(bytes).map(|block| (format, block)))
-            .collect::<Option<Vec<_>>>() else {
+            let Some(blocks) = prepare_copy(text, owner) else {
                 return false;
             };
             let Some(_access) = Access::open(self.ensure_window()) else {
@@ -220,10 +246,12 @@ mod native {
     }
 }
 
-#[cfg(windows)]
+// GPUI tests must use the isolated test platform's clipboard. Native clipboard
+// transactions are exercised separately in a private Windows window station.
+#[cfg(all(windows, not(all(test, feature = "test-support"))))]
 pub use native::Clipboard;
 
-#[cfg(windows)]
+#[cfg(all(windows, not(all(test, feature = "test-support"))))]
 impl Clipboard {
     pub fn copy_in(&mut self, text: &str, _: &gpui::App) -> bool {
         self.copy(text)
@@ -234,15 +262,22 @@ impl Clipboard {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(any(not(windows), all(test, feature = "test-support")))]
 #[derive(Default)]
 pub struct Clipboard {
     marker: Option<String>,
+    // Only the GPUI test platform can simulate a lock held by another app.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(super) busy: bool,
 }
 
-#[cfg(not(windows))]
+#[cfg(any(not(windows), all(test, feature = "test-support")))]
 impl Clipboard {
     pub fn copy_in(&mut self, text: &str, cx: &gpui::App) -> bool {
+        #[cfg(all(test, feature = "test-support"))]
+        if self.busy {
+            return false;
+        }
         if cx.compositor_name() == "Wayland" && cx.active_window().is_none() {
             return false;
         }
@@ -259,6 +294,10 @@ impl Clipboard {
         let Some(marker) = &self.marker else {
             return true;
         };
+        #[cfg(all(test, feature = "test-support"))]
+        if self.busy {
+            return false;
+        }
         if cx.compositor_name() == "Wayland" && cx.active_window().is_none() {
             // Wayland requires a focused window to replace the selection.
             return false;

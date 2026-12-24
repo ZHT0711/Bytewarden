@@ -319,6 +319,7 @@ fn a_completed_save_updates_the_overview_but_a_reply_after_cleanup_is_discarded(
                 last_sync: "synthetic saved overview".into(),
                 failures: 0,
                 read_only: false,
+                personal_blob_encryption: false,
             };
             view.finish_editor_save(
                 form_generation,
