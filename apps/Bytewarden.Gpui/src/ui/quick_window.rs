@@ -190,7 +190,10 @@ impl VaultPreview {
                 Err(_) => owner.update(app, |this, cx| {
                     this.dismiss_quick_access(cx);
                     this.activate_main_window(cx);
-                    this.client.notice = "无法打开快速访问窗口，请使用 Ctrl+K。".into();
+                    this.client.notice = format!(
+                        "无法打开快速访问窗口，请使用 {}。",
+                        crate::shortcuts::OPEN_COMMAND_PALETTE
+                    );
                     cx.notify();
                 }),
             }

@@ -17,6 +17,7 @@ mod passkeys;
 mod sends;
 mod sensitive_text;
 mod settings;
+mod shortcuts;
 #[cfg(windows)]
 mod ssh_agent;
 #[cfg(windows)]
@@ -428,9 +429,6 @@ impl VaultPreview {
         self.stop_browser_bridge(cx);
         self.health.clear();
         self.favicon_cache.clear();
-        self.selection.clear();
-        self.selection_password
-            .update(cx, |field, cx| field.set("", cx));
         self.cancel_pending(cx);
         self.clear_account_view(cx);
         self.client.notice = "正在取消操作并清理剪贴板，完成后退出…".into();
@@ -1131,7 +1129,7 @@ impl VaultPreview {
                                             .tooltip(|_, cx| {
                                                 ui::components::make_tooltip(
                                                     "全选当前筛选结果",
-                                                    Some("Ctrl+Shift+A"),
+                                                    Some(crate::shortcuts::SELECT_VISIBLE),
                                                     cx,
                                                 )
                                             })
@@ -1165,7 +1163,7 @@ impl VaultPreview {
                                             .tooltip(|_, cx| {
                                                 ui::components::make_tooltip(
                                                     "清除选择",
-                                                    Some("Ctrl+Shift+D"),
+                                                    Some(crate::shortcuts::CLEAR_SELECTION),
                                                     cx,
                                                 )
                                             })
@@ -2395,10 +2393,8 @@ impl Render for VaultPreview {
 
 fn bind_shortcuts(cx: &mut App) {
     input::init(cx);
+    shortcuts::bind(cx);
     cx.bind_keys([
-        KeyBinding::new("ctrl-b", ToggleSidebar, None),
-        KeyBinding::new("ctrl-f", FocusSearch, None),
-        KeyBinding::new("ctrl-k", OpenCommandPalette, None),
         KeyBinding::new(
             "ctrl-c",
             QuickCopyPassword,
@@ -2416,15 +2412,12 @@ fn bind_shortcuts(cx: &mut App) {
             Some("QuickDeveloper > DesktopInput"),
         ),
         KeyBinding::new("ctrl-o", QuickLaunchUri, Some("QuickLogin > DesktopInput")),
-        KeyBinding::new("ctrl-l", Lock, None),
-        KeyBinding::new("ctrl-r", Sync, None),
         KeyBinding::new("enter", Submit, None),
         // GPUI binds actions before keydown. Confirmations need the raw
         // event to suppress auto-repeat across consecutive steps.
         KeyBinding::new("enter", gpui::NoAction, Some("QuickConfirm > DesktopInput")),
         KeyBinding::new("tab", NextInput, None),
         KeyBinding::new("shift-tab", PrevInput, None),
-        KeyBinding::new("ctrl-n", NewItem, None),
         KeyBinding::new(
             if cfg!(target_os = "macos") {
                 "cmd-v"
@@ -2434,17 +2427,7 @@ fn bind_shortcuts(cx: &mut App) {
             SmartPaste,
             Some("VaultBody"),
         ),
-        KeyBinding::new("ctrl-e", EditItem, None),
-        KeyBinding::new("ctrl-s", SaveEditor, None),
-        KeyBinding::new("ctrl-/", ShowShortcuts, None),
-        KeyBinding::new("ctrl-shift-u", QuickCopyUsername, None),
-        KeyBinding::new("ctrl-shift-p", QuickCopyPassword, None),
-        KeyBinding::new("ctrl-shift-t", QuickCopyTotp, None),
-        KeyBinding::new("ctrl-shift-l", QuickLaunchUri, None),
         KeyBinding::new("escape", DismissNavigation, None),
-        KeyBinding::new("ctrl-shift-s", ToggleSelection, None),
-        KeyBinding::new("ctrl-shift-a", SelectVisible, None),
-        KeyBinding::new("ctrl-shift-d", ClearSelection, None),
         KeyBinding::new("up", VaultNavUp, None),
         KeyBinding::new("down", VaultNavDown, None),
         KeyBinding::new("delete", VaultDelete, None),

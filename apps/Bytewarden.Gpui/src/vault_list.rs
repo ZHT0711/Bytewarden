@@ -1,4 +1,4 @@
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::HashMap};
 
 use bytewarden_core::desktop::Item;
 use zeroize::Zeroize;
@@ -89,6 +89,63 @@ struct Span {
     end: u32,
 }
 
+/// Lazy, per-sort projections. Pay no grouping cost for an unscoped vault or
+/// a single folder lookup. Only folder IDs and source row numbers are retained.
+#[derive(Default)]
+enum FolderRows {
+    #[default]
+    Cold,
+    Seen,
+    Indexed {
+        ids: HashMap<String, usize>,
+        rows: Vec<Vec<usize>>,
+    },
+}
+
+impl FolderRows {
+    fn prepare(&mut self, order: &[usize], items: &[Item]) {
+        match self {
+            Self::Cold => *self = Self::Seen,
+            Self::Seen => {
+                // Read large Item structs and their folder IDs in source order. The
+                // sort-order pass then touches only small integer slots; no repeated
+                // hashing or random Item accesses while filling the ordered groups.
+                let mut ids = HashMap::<String, usize>::new();
+                let mut sizes = Vec::<usize>::new();
+                let mut slots = Vec::with_capacity(items.len());
+                for item in items {
+                    let id = item.folder_id.as_deref().unwrap_or("");
+                    let slot = match ids.get(id) {
+                        Some(&slot) => slot,
+                        None => {
+                            let slot = sizes.len();
+                            ids.insert(id.to_owned(), slot);
+                            sizes.push(0);
+                            slot
+                        }
+                    };
+                    slots.push(slot);
+                    sizes[slot] += 1;
+                }
+                let mut rows: Vec<_> = sizes.into_iter().map(Vec::with_capacity).collect();
+                for pos in 0..items.len() {
+                    let i = order.get(pos).copied().unwrap_or(pos);
+                    rows[slots[i]].push(i);
+                }
+                *self = Self::Indexed { ids, rows };
+            }
+            Self::Indexed { .. } => {}
+        }
+    }
+
+    fn get(&self, folder: &str) -> Option<&[usize]> {
+        let Self::Indexed { ids, rows } = self else {
+            return None;
+        };
+        Some(ids.get(folder).map_or(&[], |&slot| rows[slot].as_slice()))
+    }
+}
+
 impl Span {
     // Rows past the last case conversion have no data in the arena.
     #[inline]
@@ -132,6 +189,7 @@ pub struct Index {
     // Empty when the overview already has the requested sort order.
     order: Vec<usize>,
     sort: Option<Sort>,
+    folder_rows: FolderRows,
     palette: Option<(String, Vec<usize>)>,
 }
 
@@ -200,6 +258,7 @@ impl Index {
             spans,
             order: Vec::new(),
             sort: None,
+            folder_rows: FolderRows::Cold,
             palette: None,
         }
     }
@@ -236,6 +295,11 @@ impl Index {
             self.palette = Some((query.to_owned(), hits));
         }
         self.palette.as_ref().map_or(&[], |(_, hits)| hits)
+    }
+
+    /// None means no index has been built; Some(empty) is a known missing folder.
+    pub fn indexed_folder_rows(&self, folder: &str) -> Option<&[usize]> {
+        self.folder_rows.get(folder)
     }
 
     #[cfg(test)]
@@ -289,6 +353,13 @@ impl Index {
                 self.order.sort_unstable_by(compare);
             }
             self.sort = Some(sort);
+            self.folder_rows = FolderRows::Cold;
+        }
+        if let Some(id) = folder {
+            self.folder_rows.prepare(&self.order, items);
+            if let Some(indices) = self.folder_rows.get(id) {
+                return self.project(indices.iter().copied(), items, filter, None, query, rows);
+            }
         }
         if self.order.is_empty() {
             self.project(0..items.len(), items, filter, folder, query, rows)

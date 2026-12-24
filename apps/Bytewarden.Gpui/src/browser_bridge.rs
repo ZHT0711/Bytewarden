@@ -3852,7 +3852,7 @@ mod unix_pipe {
         peer::peer_credentials(stream)
             .filter(|(_, uid)| *uid == unsafe { libc::geteuid() })
             .and_then(|(pid, _)| inspect_process(pid, reference).ok())
-            .is_ok_and(|facts| matches!(judge_server(&facts), PeerVerdict::Trusted { .. }))
+            .is_some_and(|facts| matches!(judge_server(&facts), PeerVerdict::Trusted { .. }))
     }
 
     struct UnixClientWriter {

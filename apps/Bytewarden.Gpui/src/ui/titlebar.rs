@@ -214,7 +214,7 @@ impl VaultPreview {
                             .text_color(hex(pal.text_muted))
                             .hover(move |s| s.bg(hex(pal.hover)))
                             .child("命令面板")
-                            .child("Ctrl+K")
+                            .child(crate::shortcuts::OPEN_COMMAND_PALETTE)
                             .on_click(
                                 cx.listener(|this, _, w, cx| this.open_command_palette(w, cx)),
                             ),
@@ -230,7 +230,7 @@ impl VaultPreview {
                         "titlebar-shortcuts",
                         glyph::KEYBOARD,
                         "快捷键指南",
-                        Some("Ctrl+/"),
+                        Some(crate::shortcuts::SHOW_SHORTCUTS),
                     )
                     .size(px(26.))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_shortcuts_modal(cx))),
@@ -240,8 +240,13 @@ impl VaultPreview {
     }
 
     pub(super) fn sidebar_button(&self, cx: &Context<Self>) -> Stateful<Div> {
-        icon_btn("open-sidebar", glyph::MENU, "展开侧栏", Some("Ctrl+B"))
-            .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)))
+        icon_btn(
+            "open-sidebar",
+            glyph::MENU,
+            "展开侧栏",
+            Some(crate::shortcuts::TOGGLE_SIDEBAR),
+        )
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)))
     }
 
     pub(super) fn server_label(&self) -> &'static str {
@@ -303,9 +308,14 @@ impl VaultPreview {
                 "同步保险库".into()
             };
             let sync_button = if on_rail {
-                rail_icon_button("sync-vault", glyph::SYNC, tip, Some("Ctrl+R"))
+                rail_icon_button("sync-vault", glyph::SYNC, tip, Some(crate::shortcuts::SYNC))
             } else {
-                on_surface(icon_btn("sync-vault", glyph::SYNC, tip, Some("Ctrl+R")))
+                on_surface(icon_btn(
+                    "sync-vault",
+                    glyph::SYNC,
+                    tip,
+                    Some(crate::shortcuts::SYNC),
+                ))
             };
             actions =
                 actions.child(sync_button.on_click(
@@ -314,13 +324,18 @@ impl VaultPreview {
         }
         if self.client.state() == Session::Unlocked && self.client.form.is_none() {
             let lock_button = if on_rail {
-                rail_icon_button("lock-vault", glyph::LOCK, "立即锁定", Some("Ctrl+L"))
+                rail_icon_button(
+                    "lock-vault",
+                    glyph::LOCK,
+                    "立即锁定",
+                    Some(crate::shortcuts::LOCK),
+                )
             } else {
                 on_surface(icon_btn(
                     "lock-vault",
                     glyph::LOCK,
                     "立即锁定",
-                    Some("Ctrl+L"),
+                    Some(crate::shortcuts::LOCK),
                 ))
             };
             actions = actions
@@ -426,8 +441,13 @@ impl VaultPreview {
                     })),
             )
             .child(
-                rail_icon_button("toggle-sidebar", glyph::MENU, "收起侧栏", Some("Ctrl+B"))
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx))),
+                rail_icon_button(
+                    "toggle-sidebar",
+                    glyph::MENU,
+                    "收起侧栏",
+                    Some(crate::shortcuts::TOGGLE_SIDEBAR),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx))),
             )
     }
 }

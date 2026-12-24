@@ -93,6 +93,9 @@ Bytewarden 是以 Rust 为核心的 Bitwarden 兼容客户端。桌面端以 GPU
 
 ## 构建与验证
 
+默认分支每天北京时间 **03:41** 排队运行 [Nightly builds](https://github.com/ZHT0711/Bytewarden/actions/workflows/nightly.yml)，也可以手动运行。打开运行记录，在 **Artifacts** 按平台下载：Linux / macOS 的 x86_64 和 ARM64 包、Windows x64 的未签名 MSIX 与 GPUI 预览，以及 Chromium 解压加载包和 Firefox 临时调试包。产物保留 7 天；请核对运行记录中的提交和测试结果。每夜构建不使用发布密钥、不上架浏览器商店，也不更新正式 Release。修改相关工作流的 PR 可在合并前查看真实产物：Linux/macOS 看 Nightly builds，Windows 与浏览器包看已有的 Windows validation，不重复启动 Windows 构建。
+
+
 ### 环境准备
 
 需要 Rust stable、.NET 10 SDK、MSVC x64 工具、Windows SDK；界面验证使用 `winapp` CLI，合成服务器验收另需 Python 3.10+。先检查现有工具，只安装缺少的组件：

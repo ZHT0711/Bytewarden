@@ -42,6 +42,19 @@ const TYPE_CHIPS: &[(Filter, &str)] = &[
 ];
 
 impl VaultPreview {
+    pub(crate) fn current_vault_type_counts(&self) -> [usize; 9] {
+        let folder = self.client.selected_folder.as_deref();
+        let rows = folder
+            .filter(|_| self.index_generation == Some(self.client.overview_generation))
+            .and_then(|id| self.search_index.indexed_folder_rows(id));
+        self.ui.vault_type_counts(
+            self.client.overview_generation,
+            self.client.overview.as_ref(),
+            folder,
+            rows,
+        )
+    }
+
     pub fn render_vault_workspace(
         &mut self,
         indices: Rc<Vec<usize>>,
@@ -187,7 +200,7 @@ impl VaultPreview {
                         .flex_shrink_0()
                         .text_size(px(11.))
                         .text_color(hex(pal.text_muted))
-                        .child("Ctrl+F"),
+                        .child(crate::shortcuts::FOCUS_SEARCH),
                 )
             })
             .when(!self.query.is_empty(), |bar| {
@@ -236,7 +249,7 @@ impl VaultPreview {
                                 } else {
                                     "当前无法新建条目"
                                 },
-                                Some("Ctrl+N"),
+                                Some(crate::shortcuts::NEW_ITEM),
                                 cx,
                             )
                         })
@@ -344,7 +357,7 @@ impl VaultPreview {
                                             } else {
                                                 "批量选择条目"
                                             },
-                                            Some("Ctrl+Shift+S"),
+                                            Some(crate::shortcuts::TOGGLE_SELECTION),
                                         )
                                         .size(px(26.))
                                         .when(self.selection.active, |b| {
@@ -360,11 +373,7 @@ impl VaultPreview {
                     ),
             )
             .when(show_type_chips, |el| {
-                let type_counts = self.ui.vault_type_counts(
-                    self.client.overview_generation,
-                    self.client.overview.as_ref(),
-                    self.client.selected_folder.as_deref(),
-                );
+                let type_counts = self.current_vault_type_counts();
                 el.child(
                     div()
                         .id("type-filter-chips")
@@ -1063,7 +1072,7 @@ impl VaultPreview {
                                         glyph::CLOCK
                                     },
                                     "复制此条目验证码",
-                                    Some("Ctrl+Shift+T"),
+                                    Some(crate::shortcuts::QUICK_COPY_TOTP),
                                 )
                                 .size(px(24.))
                                 .when(totp_copied, |b| {
@@ -1089,7 +1098,7 @@ impl VaultPreview {
                                     ("row-launch-uri", index),
                                     glyph::OPEN_EXTERNAL,
                                     "在浏览器中打开网站",
-                                    Some("Ctrl+Shift+L"),
+                                    Some(crate::shortcuts::QUICK_LAUNCH_URI),
                                 )
                                 .size(px(24.))
                                 .on_click(cx.listener(
