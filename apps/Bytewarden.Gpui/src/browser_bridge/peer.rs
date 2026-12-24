@@ -684,8 +684,8 @@ mod unix {
                     &mut length,
                 )
             };
-            return (status == 0 && credentials.pid > 0)
-                .then_some((credentials.pid as u32, credentials.uid));
+            (status == 0 && credentials.pid > 0)
+                .then_some((credentials.pid as u32, credentials.uid))
         }
         #[cfg(target_os = "macos")]
         {
@@ -711,8 +711,7 @@ mod unix {
                     &mut pid_length,
                 )
             };
-            return (status == 0 && pid_status == 0 && pid > 0)
-                .then_some((pid as u32, credentials.cr_uid));
+            (status == 0 && pid_status == 0 && pid > 0).then_some((pid as u32, credentials.cr_uid))
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {

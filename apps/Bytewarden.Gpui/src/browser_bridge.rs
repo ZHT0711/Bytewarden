@@ -3848,11 +3848,10 @@ mod unix_pipe {
 
     /// The desktop gets PINs, submitted passwords and clipboard text, so a
     /// socket created by some other program must not see any of it.
-    fn server_is_our_image(stream: &UnixStream, reference: &peer::ReferenceImage) -> bool {
+    fn socket_server_is_our_image(stream: &UnixStream, reference: &peer::ReferenceImage) -> bool {
         peer::peer_credentials(stream)
             .filter(|(_, uid)| *uid == unsafe { libc::geteuid() })
-            .and_then(|(pid, _)| inspect_process(pid, reference).ok())
-            .is_some_and(|facts| matches!(judge_server(&facts), PeerVerdict::Trusted { .. }))
+            .is_some_and(|(pid, _)| super::server_is_our_image(pid, reference))
     }
 
     struct UnixClientWriter {
@@ -4103,7 +4102,7 @@ mod unix_pipe {
 
         let try_attach = |stdout_mutex: &Arc<Mutex<io::Stdout>>| -> Option<UnixStream> {
             let stream = UnixStream::connect(&sock_path).ok()?;
-            if !server_is_our_image(&stream, &reference) {
+            if !socket_server_is_our_image(&stream, &reference) {
                 return None;
             }
             let mut reader = stream.try_clone().ok()?;
