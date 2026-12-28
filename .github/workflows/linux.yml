@@ -68,18 +68,15 @@ jobs:
         run: |
           node --check apps/Bytewarden.Extension/background.js
           node --check apps/Bytewarden.Extension/content.js
+          node --check apps/Bytewarden.Extension/popup.js
           node --test scripts/test-extension-security.mjs
           python3 scripts/test-extension-release.py
-      - name: Build Linux x86_64 GPUI release and self-signed extensions
-        env:
-          BYTEWARDEN_CHROMIUM_PEM: ${{ secrets.BYTEWARDEN_CHROMIUM_PEM }}
-          BYTEWARDEN_GPG_PRIVATE_KEY: ${{ secrets.BYTEWARDEN_GPG_PRIVATE_KEY }}
-          BYTEWARDEN_GPG_PASSPHRASE: ${{ secrets.BYTEWARDEN_GPG_PASSPHRASE }}
+      - name: Build Linux x86_64 GPUI release and unsigned extensions
         run: |
           cargo build --locked --release --manifest-path apps/Bytewarden.Gpui/Cargo.toml
           bash scripts/package-linux-release.sh apps/Bytewarden.Gpui/target/release/bytewarden-gpui-preview
           {
-            echo "## Linux x86_64 & Self-Signed Browser Extensions"
+            echo "## Linux x86_64 & Browser Extensions (Unsigned)"
             echo '```'
             cat work/linux-dist/SHA256SUMS
             echo '```'
@@ -91,5 +88,50 @@ jobs:
             work/linux-dist/Bytewarden-GPUI-linux-x86_64.tar.gz
             work/linux-dist/Bytewarden-Extensions-self-signed.zip
             work/linux-dist/SHA256SUMS
-            work/linux-dist/SHA256SUMS.asc
+          if-no-files-found: error
+  sign-release:
+    needs: [linux-gpui-and-extensions]
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: linux-release
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: Bytewarden-GPUI-linux-x86_64-and-extensions
+          path: work/downloaded-linux-dist
+      - name: Package and sign Linux x86_64 release and extensions
+        id: sign
+        env:
+          BYTEWARDEN_CHROMIUM_PEM: ${{ secrets.BYTEWARDEN_CHROMIUM_PEM }}
+          BYTEWARDEN_GPG_PRIVATE_KEY: ${{ secrets.BYTEWARDEN_GPG_PRIVATE_KEY }}
+          BYTEWARDEN_GPG_PASSPHRASE: ${{ secrets.BYTEWARDEN_GPG_PASSPHRASE }}
+        run: |
+          tar -C work/downloaded-linux-dist -xzf work/downloaded-linux-dist/Bytewarden-GPUI-linux-x86_64.tar.gz \
+            Bytewarden-GPUI-linux-x86_64/bin/bytewarden-gpui-preview
+          bash scripts/package-linux-release.sh \
+            work/downloaded-linux-dist/Bytewarden-GPUI-linux-x86_64/bin/bytewarden-gpui-preview
+          if [[ -f work/linux-dist/SHA256SUMS.asc ]]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+          {
+            echo "## Signed Linux x86_64 & Self-Signed Browser Extensions"
+            echo '```'
+            cat work/linux-dist/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload signed Linux release and extensions
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Bytewarden-GPUI-linux-x86_64-and-extensions-signed
+          path: |
+            work/linux-dist/Bytewarden-GPUI-linux-x86_64.tar.gz
+            work/linux-dist/Bytewarden-Extensions-self-signed.zip
+            work/linux-dist/SHA256SUMS
+            ${{ steps.sign.outputs.signed == 'true' && 'work/linux-dist/SHA256SUMS.asc' || '' }}
           if-no-files-found: error
