@@ -235,7 +235,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             apps/Bytewarden.Gpui/target
-          key: ${{ runner.os }}-${{ runner.arch }}-gpui-${{ steps.rust-toolchain.outputs.version }}-${{ hashFiles('Cargo.lock', 'apps/Bytewarden.Gpui/Cargo.toml', 'vendor/gpui-0.2.2/**/*.rs', 'vendor/gpui-0.2.2/build.rs') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-gpui-${{ steps.rust-toolchain.outputs.version }}-${{ hashFiles('Cargo.lock', 'apps/Bytewarden.Gpui/Cargo.toml', 'apps/Bytewarden.Gpui/Cargo.lock', 'vendor/gpui-0.2.2/**/*.rs', 'vendor/gpui-0.2.2/build.rs') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-gpui-${{ steps.rust-toolchain.outputs.version }}-
           enableCrossOsArchive: false
@@ -248,6 +248,8 @@ jobs:
           node --check apps/Bytewarden.Extension/background.js
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node --check apps/Bytewarden.Extension/content.js
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node --check apps/Bytewarden.Extension/popup.js
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node --test scripts/test-extension-security.mjs
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

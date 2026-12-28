@@ -107,18 +107,20 @@ PY
 
 (
   cd "$OUT_DIR"
+  rm -f SHA256SUMS.asc
   sha256sum "${BUNDLE_NAME}.tar.gz" "Bytewarden-Extensions-self-signed.zip" > SHA256SUMS
   if [[ -n "${BYTEWARDEN_GPG_PRIVATE_KEY:-}" ]]; then
-    export GNUPGHOME="$(mktemp -d)"
+    GNUPGHOME="$(mktemp -d)"
+    export GNUPGHOME
+    trap 'rm -rf "$GNUPGHOME"' EXIT
     chmod 0700 "$GNUPGHOME"
     printf '%s\n' "$BYTEWARDEN_GPG_PRIVATE_KEY" | gpg --batch --import
     if [[ -n "${BYTEWARDEN_GPG_PASSPHRASE:-}" ]]; then
-      gpg --batch --yes --pinentry-mode loopback --passphrase "$BYTEWARDEN_GPG_PASSPHRASE" \
+      printf '%s\n' "$BYTEWARDEN_GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
         --armor --detach-sign -o SHA256SUMS.asc SHA256SUMS
     else
       gpg --batch --yes --armor --detach-sign -o SHA256SUMS.asc SHA256SUMS
     fi
-    rm -rf "$GNUPGHOME"
   fi
 )
 
