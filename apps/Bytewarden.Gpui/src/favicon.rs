@@ -638,7 +638,7 @@ mod tests {
         else {
             panic!("expected initial icon request")
         };
-        let mut request = Box::pin(Abortable::new(
+        let mut request = std::pin::pin!(Abortable::new(
             futures::future::pending::<()>(),
             registration,
         ));
@@ -666,8 +666,8 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(lock(&slots.state).active, MAX_IN_FLIGHT);
 
-        let mut first = Box::pin(slots.acquire());
-        let mut second = Box::pin(slots.acquire());
+        let mut first = std::pin::pin!(slots.acquire());
+        let mut second = std::pin::pin!(slots.acquire());
         let mut context = std::task::Context::from_waker(futures::task::noop_waker_ref());
         assert!(first.as_mut().poll(&mut context).is_pending());
         assert!(second.as_mut().poll(&mut context).is_pending());
@@ -707,7 +707,7 @@ mod tests {
         let request_flag = request_started.clone();
         let timer_flag = timer_started.clone();
         let (timeout_sender, timeout_receiver) = futures::channel::oneshot::channel::<()>();
-        let mut request = Box::pin(with_worker_permit(
+        let mut request = std::pin::pin!(with_worker_permit(
             slots.clone(),
             move |permit| async move {
                 let _permit = permit;
@@ -772,7 +772,7 @@ mod tests {
         cache.clear();
         assert_eq!(lock(&cache.workers.state).active, MAX_IN_FLIGHT);
 
-        let mut next = Box::pin(clone.workers.acquire());
+        let mut next = std::pin::pin!(clone.workers.acquire());
         let mut context = std::task::Context::from_waker(futures::task::noop_waker_ref());
         assert!(next.as_mut().poll(&mut context).is_pending());
         drop(running.pop());
