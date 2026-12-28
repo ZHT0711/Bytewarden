@@ -32,11 +32,11 @@
         <button class="icon-btn seg-btn" data-tab="profiles" title="银行卡与身份" aria-label="银行卡与身份" type="button">
           <svg aria-hidden="true" viewBox="0 0 16 16"><rect x="1.5" y="3" width="13" height="10" rx="1.7"/><path d="M2 6h12M4.5 10H7"/></svg>
         </button>
-        <button id="btn-sync" class="icon-btn" aria-label="同步保险库" title="同步保险库">
-          <svg viewBox="0 0 16 16" fill="none"><path d="M13.5 8a5.5 5.5 0 0 1-9.38 3.89M2.5 8a5.5 5.5 0 0 1 9.38-3.89M13.5 3v2.6h-2.6M2.5 13v-2.6h2.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <button id="btn-sync" class="icon-btn" aria-label="同步保险库" title="同步保险库" type="button">
+          <svg aria-hidden="true" viewBox="0 0 16 16" fill="none"><path d="M13.5 8a5.5 5.5 0 0 1-9.38 3.89M2.5 8a5.5 5.5 0 0 1 9.38-3.89M13.5 3v2.6h-2.6M2.5 13v-2.6h2.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
-        <button id="btn-lock" class="icon-btn" aria-label="立即锁定桌面端与浏览器" title="立即锁定桌面端与浏览器">
-          <svg viewBox="0 0 16 16" fill="none"><rect x="3.2" y="7.2" width="9.6" height="6.6" rx="1.8" stroke="currentColor" stroke-width="1.4"/><path d="M5.2 7.2V5.3a2.8 2.8 0 1 1 5.6 0v1.9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+        <button id="btn-lock" class="icon-btn" aria-label="立即锁定桌面端与浏览器" title="立即锁定桌面端与浏览器" type="button">
+          <svg aria-hidden="true" viewBox="0 0 16 16" fill="none"><rect x="3.2" y="7.2" width="9.6" height="6.6" rx="1.8" stroke="currentColor" stroke-width="1.4"/><path d="M5.2 7.2V5.3a2.8 2.8 0 1 1 5.6 0v1.9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
         </button>
       </div>
     </header>
@@ -80,7 +80,7 @@
         <div id="search-row" class="search-row">
           <div class="search-wrap">
             <svg aria-hidden="true" class="search-icon" viewBox="0 0 16 16" fill="none"><circle cx="7.2" cy="7.2" r="4.6" stroke="currentColor" stroke-width="1.4"/><path d="M10.7 10.7L13.6 13.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-            <input id="search-input" aria-label="搜索登录项" type="text" placeholder="搜索名称、用户名或域名…" autocomplete="off" />
+            <input id="search-input" aria-label="搜索登录项" type="text" placeholder="搜索名称、用户名或域名…" autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="vault-scroll" />
             <button id="search-clear" class="clear-btn hidden" type="button" title="清空" aria-label="清空搜索">×</button>
           </div>
           <div id="tools" class="tools">
@@ -93,15 +93,15 @@
           </div>
         </div>
 
-        <div id="vault-scroll" class="list-scroll">
-          <div id="section-tab-matches" class="group hidden">
-            <div class="group-label">当前网站匹配</div>
-            <div id="list-tab-matches" class="item-list"></div>
+        <div id="vault-scroll" class="list-scroll" role="listbox" aria-label="登录项结果">
+          <div id="section-tab-matches" class="group hidden" role="group" aria-labelledby="tab-matches-label">
+            <div id="tab-matches-label" class="group-label">当前网站匹配</div>
+            <div id="list-tab-matches" class="item-list" role="presentation"></div>
           </div>
 
-          <div id="section-results" class="group hidden">
+          <div id="section-results" class="group hidden" role="group" aria-labelledby="results-label">
             <div id="results-label" class="group-label">搜索结果</div>
-            <div id="list-results" class="item-list"></div>
+            <div id="list-results" class="item-list" role="presentation"></div>
           </div>
 
           <div id="vault-empty" class="empty-hint hidden">没有找到匹配的登录项</div>
@@ -194,7 +194,7 @@
       <span id="fill-scope">仅在当前 HTTPS 页面填充</span>
       <span id="version"></span>
     </footer>
-    <div id="toast" role="status" class="toast hidden"></div>
+    <div id="toast" role="status" aria-live="polite" aria-atomic="true" class="toast"></div>
   </div>
   <script src="popup.js"></script>
 </body>

@@ -21,6 +21,7 @@ let activeTab = null;
 let currentState = null;
 let searchDebounce = null;
 let toastTimer = null;
+let toastClearTimer = null;
 let kbSelectedIndex = 0;
 let popupGeneration = 0;
 let stateRevision = 0;
@@ -132,8 +133,22 @@ function itemTile(name) {
 }
 let draftPasswordRequest = 0;
 
+function setAttr(el, name, value) {
+  if (!el) return;
+  if (typeof el.setAttribute === "function") el.setAttribute(name, value);
+  else el[name] = value;
+}
+
+function removeAttr(el, name) {
+  if (!el) return;
+  if (typeof el.removeAttribute === "function") el.removeAttribute(name);
+  else delete el[name];
+}
+
 function clearPrivateView() {
   clearTimeout(searchDebounce);
+  clearTimeout(toastTimer);
+  clearTimeout(toastClearTimer);
   displayedQuery = null;
   showPanel("vault");
   for (const id of ["search-clear", "section-tab-matches", "section-results", "vault-empty"]) {
@@ -145,38 +160,63 @@ function clearPrivateView() {
   for (const id of ["search-input", "new-name", "new-username", "new-password", "new-uri", "pin-unlock-input"]) {
     $(id).value = "";
   }
+  const searchInput = $("search-input");
+  removeAttr(searchInput, "aria-activedescendant");
+  setAttr(searchInput, "aria-expanded", "false");
   $("new-password").type = "password";
   $("gen-output").textContent = "";
   $("toast").textContent = "";
-  $("toast").classList.add("hidden");
+  $("toast").classList.remove("is-visible");
   kbSelectedIndex = 0;
   fitPopupHeight();
 }
 
 function syncKeyboardHighlight() {
+  const searchInput = $("search-input");
   const rows = Array.from(
     document.querySelectorAll("#list-tab-matches .vault-row, #list-results .vault-row")
   );
   if (rows.length === 0) {
     kbSelectedIndex = 0;
+    removeAttr(searchInput, "aria-activedescendant");
+    setAttr(searchInput, "aria-expanded", "false");
     return;
   }
   kbSelectedIndex = Math.max(0, Math.min(kbSelectedIndex, rows.length - 1));
+  let activeId = "";
   rows.forEach((row, idx) => {
+    if (!row.id) row.id = `vault-option-${idx}`;
+    setAttr(row, "role", "option");
     const active = idx === kbSelectedIndex;
     row.classList.toggle("kb-active", active);
+    setAttr(row, "aria-selected", String(active));
     if (active) {
-      row.scrollIntoView({ block: "nearest" });
+      activeId = row.id;
+      if (typeof row.scrollIntoView === "function") {
+        row.scrollIntoView({ block: "nearest" });
+      }
     }
   });
+  setAttr(searchInput, "aria-expanded", "true");
+  if (activeId) {
+    setAttr(searchInput, "aria-activedescendant", activeId);
+  } else {
+    removeAttr(searchInput, "aria-activedescendant");
+  }
 }
 
 function showToast(text) {
   const el = $("toast");
-  el.textContent = text;
-  el.classList.remove("hidden");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add("hidden"), 2200);
+  clearTimeout(toastClearTimer);
+  el.textContent = text;
+  el.classList.add("is-visible");
+  toastTimer = setTimeout(() => {
+    el.classList.remove("is-visible");
+    toastClearTimer = setTimeout(() => {
+      el.textContent = "";
+    }, 180);
+  }, 2200);
 }
 
 async function nativeCall(command, payload = {}) {
@@ -266,6 +306,8 @@ function renderState(state, rawError = null) {
 function createVaultRow(item, match = false) {
   const row = document.createElement("div");
   row.className = match ? "vault-row match-row" : "vault-row";
+  setAttr(row, "role", "option");
+  setAttr(row, "aria-selected", "false");
 
   const main = document.createElement("div");
   main.className = "row-main";
@@ -585,12 +627,27 @@ document.addEventListener("DOMContentLoaded", async () => {
     clearTimeout(searchDebounce);
     searchDebounce = setTimeout(refreshVaultList, 90);
   });
+  searchInput.addEventListener("compositionstart", () => {
+    removeAttr(searchInput, "aria-activedescendant");
+  });
+  searchInput.addEventListener("compositionend", () => {
+    if (displayedQuery === searchInput.value.trim()) {
+      syncKeyboardHighlight();
+    }
+  });
   searchInput.addEventListener("keydown", (e) => {
-    if (e.isComposing || displayedQuery !== searchInput.value.trim()) return;
+    if (e.isComposing) {
+      removeAttr(searchInput, "aria-activedescendant");
+      return;
+    }
+    if (displayedQuery !== searchInput.value.trim()) return;
     const rows = Array.from(
       document.querySelectorAll("#list-tab-matches .vault-row, #list-results .vault-row")
     );
-    if (rows.length === 0) return;
+    if (rows.length === 0) {
+      removeAttr(searchInput, "aria-activedescendant");
+      return;
+    }
     if (e.key === "ArrowDown") {
       e.preventDefault();
       kbSelectedIndex = (kbSelectedIndex + 1) % rows.length;
