@@ -81,7 +81,14 @@ jobs:
         run: cargo build --locked --release --manifest-path apps/Bytewarden.Gpui/Cargo.toml
 
       - name: Package and verify desktop archives
-        run: bash scripts/package-gpui-desktop.sh "${{ matrix.platform }}" "${{ matrix.arch }}"
+        run: |
+          bash scripts/package-gpui-desktop.sh "${{ matrix.platform }}" "${{ matrix.arch }}"
+          {
+            echo "## GPUI ${{ matrix.platform }} ${{ matrix.arch }}"
+            echo '```'
+            cat dist/gpui/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Smoke-test the Linux desktop window
         if: matrix.platform == 'linux'
