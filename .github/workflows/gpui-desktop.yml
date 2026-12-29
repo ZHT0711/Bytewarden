@@ -91,6 +91,12 @@ jobs:
             echo "Using nightly package version: $BYTEWARDEN_PACKAGE_VERSION"
           fi
           bash scripts/package-gpui-desktop.sh "${{ matrix.platform }}" "${{ matrix.arch }}"
+          {
+            echo "## GPUI ${{ matrix.platform }} ${{ matrix.arch }}"
+            echo '```'
+            cat dist/gpui/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Smoke-test the Linux desktop window
         if: matrix.platform == 'linux'

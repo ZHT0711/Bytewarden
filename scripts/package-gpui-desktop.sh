@@ -63,6 +63,11 @@ EOF
     dpkg-deb --root-owner-group --build "$deb" "$output/$name.deb"
     dpkg-deb -x "$output/$name.deb" "$work/deb-check"
     cmp "$binary" "$work/deb-check/usr/bin/bytewarden"
+    (
+      cd "$output"
+      sha256sum "$name.tar.gz" "$name.deb" > SHA256SUMS
+      sha256sum -c SHA256SUMS
+    )
     ;;
   macos)
     bundle="$work/Bytewarden.app"
@@ -101,6 +106,11 @@ EOF
     ditto -c -k --keepParent "$bundle" "$output/$name.zip"
     ditto -x -k "$output/$name.zip" "$work/zip-check"
     codesign --verify --strict "$work/zip-check/Bytewarden.app"
+    (
+      cd "$output"
+      shasum -a 256 "$name.zip" > SHA256SUMS
+      shasum -a 256 -c SHA256SUMS
+    )
     ;;
   *)
     printf 'Unsupported package platform: %s\n' "$platform" >&2
