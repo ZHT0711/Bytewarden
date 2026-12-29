@@ -1,0 +1,210 @@
+name: Publish APT repository
+
+on:
+  release:
+    types: [published]
+  workflow_run:
+    workflows: ["Nightly builds"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Target APT suite
+        type: choice
+        options:
+          - nightly
+          - stable
+        default: nightly
+      run_id:
+        description: Optional Nightly/GPUI workflow run ID to publish without rebuilding
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: publish-apt
+  cancel-in-progress: false
+
+jobs:
+  build-linux-debs:
+    name: Build Linux ${{ matrix.arch }} deb
+    if: >-
+      github.event_name == 'release' ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_id == '')
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang pkg-config desktop-file-utils fonts-dejavu-core \
+            libfontconfig1-dev libfreetype6-dev libssl-dev libvulkan1 mesa-vulkan-drivers \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb-shape0-dev libxcb-xfixes0-dev
+
+      - name: Prepare Rust
+        run: |
+          rustup update stable --no-self-update
+          rustc --version
+
+      - name: Restore Cargo downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: gpui-desktop-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/Bytewarden.Gpui/Cargo.lock') }}
+
+      - name: Build GPUI
+        run: cargo build --locked --release --manifest-path apps/Bytewarden.Gpui/Cargo.toml
+
+      - name: Package deb
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "release" ]; then
+            ver="${{ github.event.release.tag_name }}"
+            export BYTEWARDEN_PACKAGE_VERSION="${ver#v}"
+          elif [ "${{ inputs.suite }}" = "nightly" ]; then
+            cargo_version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' apps/Bytewarden.Gpui/Cargo.toml)
+            export BYTEWARDEN_PACKAGE_VERSION="${cargo_version}+nightly.$(date -u +%Y%m%d).${GITHUB_SHA::7}"
+          fi
+          echo "Packaging version: ${BYTEWARDEN_PACKAGE_VERSION:-cargo-default}"
+          bash scripts/package-gpui-desktop.sh linux "${{ matrix.arch }}"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Bytewarden-GPUI-linux-${{ matrix.arch }}
+          path: dist/gpui/*.deb
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: Update gh-pages APT repo
+    needs: [build-linux-debs]
+    if: >-
+      always() && (
+        (github.event_name == 'workflow_run' &&
+          github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.head_branch == 'main') ||
+        (github.event_name == 'release' && needs.build-linux-debs.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' &&
+          (inputs.run_id != '' || needs.build-linux-debs.result == 'success'))
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository scripts
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: main
+          path: repo-src
+          persist-credentials: false
+
+      - name: Checkout gh-pages branch
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: gh-pages
+          path: gh-pages
+
+      - name: Install APT packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils gnupg python3 gzip
+
+      - name: Download deb artifacts from completed workflow run
+        if: github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.run_id != '')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_RUN_ID: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.id || inputs.run_id }}
+        run: |
+          mkdir -p incoming-debs
+          gh run download "$TARGET_RUN_ID" -R "$GITHUB_REPOSITORY" \
+            -n Bytewarden-GPUI-linux-x86_64 \
+            -n Bytewarden-GPUI-linux-aarch64 \
+            -D incoming-debs
+
+      - name: Download deb artifacts from build job
+        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.run_id == '')
+        uses: actions/download-artifact@v4
+        with:
+          pattern: Bytewarden-GPUI-linux-*
+          path: incoming-debs
+
+      - name: Rebuild, sign, and push APT suite
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "$APT_GPG_PRIVATE_KEY" ]; then
+            echo "Missing repository secret APT_GPG_PRIVATE_KEY" >&2
+            exit 1
+          fi
+
+          if [ "${{ github.event_name }}" = "release" ]; then
+            suite="stable"
+          elif [ "${{ github.event_name }}" = "workflow_run" ]; then
+            suite="nightly"
+          else
+            suite="${{ inputs.suite }}"
+          fi
+
+          gnupg_tmp=$(mktemp -d)
+          pass_file=$(mktemp)
+          trap 'rm -rf -- "$gnupg_tmp" "$pass_file"' EXIT
+          chmod 700 "$gnupg_tmp"
+          chmod 600 "$pass_file"
+          export GNUPGHOME="$gnupg_tmp"
+
+          if [ -n "$APT_GPG_PASSPHRASE" ]; then
+            printf '%s' "$APT_GPG_PASSPHRASE" > "$pass_file"
+            gpg --batch --import < <(printf '%s' "$APT_GPG_PRIVATE_KEY")
+          else
+            gpg --batch --import < <(printf '%s' "$APT_GPG_PRIVATE_KEY")
+          fi
+
+          key_id=$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" {print $10; exit}')
+          if [ -z "$key_id" ]; then
+            echo "Failed to determine GPG key fingerprint from APT_GPG_PRIVATE_KEY" >&2
+            exit 1
+          fi
+
+          args=(
+            --repo-dir gh-pages
+            --suite "$suite"
+            --deb-dir incoming-debs
+            --gpg-key-id "$key_id"
+          )
+          if [ -n "$APT_GPG_PASSPHRASE" ]; then
+            args+=(--gpg-passphrase-file "$pass_file")
+          fi
+
+          bash repo-src/scripts/build-apt-repo.sh "${args[@]}"
+
+          cd gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No APT repository changes to publish."
+            exit 0
+          fi
+          git commit -m "chore(apt): update ${suite} suite (${GITHUB_SHA::7})"
+          git push origin gh-pages

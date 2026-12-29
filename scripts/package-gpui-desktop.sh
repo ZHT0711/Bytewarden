@@ -6,7 +6,8 @@ arch=$2
 root=$(cd "$(dirname "$0")/.." && pwd)
 binary="$root/apps/Bytewarden.Gpui/target/release/bytewarden-gpui-preview"
 icon="$root/apps/Bytewarden.Extension/icons/icon-128.png"
-version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$root/apps/Bytewarden.Gpui/Cargo.toml")
+cargo_version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$root/apps/Bytewarden.Gpui/Cargo.toml")
+version="${BYTEWARDEN_PACKAGE_VERSION:-$cargo_version}"
 output="$root/dist/gpui"
 font_license="$root/apps/Bytewarden.Gpui/assets/fonts/LICENSE-Font-Awesome.txt"
 xattr_licenses=("$root/vendor/xattr-0.2.3/LICENSE-APACHE" "$root/vendor/xattr-0.2.3/LICENSE-MIT")
