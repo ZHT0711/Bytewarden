@@ -1,0 +1,32 @@
+Architectures: amd64 arm64
+Codename: stable
+Components: main
+Date: Tue, 29 Dec 2026 15:30:26 +0000
+Description: Bytewarden GPUI native desktop APT repository (stable)
+Label: Bytewarden APT Repository
+Origin: Bytewarden
+Suite: stable
+MD5Sum:
+ 0a840921ca6c1b9b62c748a98f1b81b7              233 Release
+ bc7be3b2965c243f3911dd0678a6acb1              732 main/binary-amd64/Packages
+ c6dc5d03cb5c1c3029cf4c829be5d3a1              503 main/binary-amd64/Packages.gz
+ c3e0b95962426bc115a1da27da5a5945              732 main/binary-arm64/Packages
+ 39d29cb8ce89d3c8756ed834d6f5807a              506 main/binary-arm64/Packages.gz
+SHA1:
+ d87d5a9373ad40f952ecf21730af4d77d3a17e3a              233 Release
+ 3d4ac6838dc4b87e576a90ca008935316e99f128              732 main/binary-amd64/Packages
+ e50a7bc7981d6d514c7085e63b3379bb7ae86c2d              503 main/binary-amd64/Packages.gz
+ 1b59f8e9b73061f4867fc0dade0a8e0f3b23d87d              732 main/binary-arm64/Packages
+ fc037bf657e0c9636be31e9daa096d8d8267e820              506 main/binary-arm64/Packages.gz
+SHA256:
+ cdc9c9465ea9972d28921af5c348c843c4cf4a5750215e2049bb066930443e5c              233 Release
+ d749225a50cb93f20962ec6818e4efed6f8b29a8cf863b8f1be3ba1286dae750              732 main/binary-amd64/Packages
+ e9da771c7bce2449bb630ddce1b7e869e247f8a77dae816e4329040c30535f14              503 main/binary-amd64/Packages.gz
+ deb245b1bfcf37827f60773ed1dd9f4209fb75f8aba3d7eaa0024fb0134ef7c7              732 main/binary-arm64/Packages
+ ba83a3da63dd5f913158e033a6823dfb3a0abad4f5c8ff38cfd36e91b7d0a451              506 main/binary-arm64/Packages.gz
+SHA512:
+ b6703f4c9fb20adcc325256f8ddfc620908561e1cb3a2943326c54de177cb232afb72afcbf51773db39a01b2bca2bb03fc947f6fbf18e205d013e27fbcf68898              233 Release
+ 5ef3dbb21b9696aa95cb39f257291c0a6afcf83486b7da436181c89f2840b4e95aa33701fe81af9c88c1cf7faed0646ce1da550a88e8693fadbace386b4ee679              732 main/binary-amd64/Packages
+ 83ad993b3fd76130b46fc90001e7d9ca10a4c41cd87b041caa458d5f37c765ac0030b412a87be808af018ad6b9bc952aa84fd09d078972a4fb30d0e6580375c6              503 main/binary-amd64/Packages.gz
+ 86e0fb910781a9e19d0b959010fc18b08775ae81f591683106d700bdd338e38a97684e47c0c68c9bcc408295fa5f4174fc446ff674102085758ad7b512787fcb              732 main/binary-arm64/Packages
+ ada36e3afacf699df972795b0d71fa284fe2343b9e3c26163c9cf691b307b83e43e93ac4b8561b9803b98ad8afe136f03f5d4cc0573e63b18a3fa304204b14df              506 main/binary-arm64/Packages.gz
