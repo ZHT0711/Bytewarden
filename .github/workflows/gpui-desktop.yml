@@ -81,7 +81,16 @@ jobs:
         run: cargo build --locked --release --manifest-path apps/Bytewarden.Gpui/Cargo.toml
 
       - name: Package and verify desktop archives
-        run: bash scripts/package-gpui-desktop.sh "${{ matrix.platform }}" "${{ matrix.arch }}"
+        shell: bash
+        run: |
+          if [ "${{ inputs.nightly }}" = "true" ]; then
+            cargo_version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' apps/Bytewarden.Gpui/Cargo.toml)
+            build_date=$(date -u +%Y%m%d)
+            short_sha="${GITHUB_SHA::7}"
+            export BYTEWARDEN_PACKAGE_VERSION="${cargo_version}+nightly.${build_date}.${short_sha}"
+            echo "Using nightly package version: $BYTEWARDEN_PACKAGE_VERSION"
+          fi
+          bash scripts/package-gpui-desktop.sh "${{ matrix.platform }}" "${{ matrix.arch }}"
 
       - name: Smoke-test the Linux desktop window
         if: matrix.platform == 'linux'
