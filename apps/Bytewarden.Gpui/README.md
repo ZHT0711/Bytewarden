@@ -9,7 +9,39 @@
 [GPUI desktop packages](https://github.com/ZHT0711/Bytewarden/actions/workflows/gpui-desktop.yml) 为 macOS 和 Linux 各构建两种架构（x86_64、ARM64）。从成功运行的 Artifacts 下载对应平台和架构的包。
 
 - macOS 13 及以上使用 `.zip` 中的 `Bytewarden.app`。预览包使用临时签名，尚无 Developer ID 签名与 Apple 公证。
-- Ubuntu 24.04 和兼容的 Linux 发行版可安装 `.deb`，也可直接运行 `.tar.gz` 中的 `bytewarden`。图形界面支持 Wayland 和 X11，需要 Vulkan 驱动。中文显示依赖系统具备中文字体。
+- Ubuntu 24.04 和兼容的 Linux 发行版可通过第三方 APT 源安装（见下方），也可直接安装 `.deb` 或运行 `.tar.gz` 中的 `bytewarden`。图形界面支持 Wayland 和 X11，需要 Vulkan 驱动。中文显示依赖系统具备中文字体。
+
+### Ubuntu / Debian 第三方 APT 源（amd64 / arm64）
+
+仓库通过 GitHub Pages 提供 GPG 签名的 APT 源（`https://zht0711.github.io/Bytewarden`），支持 `stable`（正式版）与 `nightly`（每晚预览版）：
+
+```bash
+# 安装正式版（stable）
+curl -fsSL https://zht0711.github.io/Bytewarden/install.sh | bash
+
+# 或安装每晚预览版（nightly）
+curl -fsSL https://zht0711.github.io/Bytewarden/install.sh | bash -s -- --nightly
+```
+
+也可以手动配置 DEB822 源：
+
+```bash
+sudo curl -fsSL https://zht0711.github.io/Bytewarden/bytewarden-archive-keyring.gpg \
+  -o /usr/share/keyrings/bytewarden-archive-keyring.gpg
+
+sudo tee /etc/apt/sources.list.d/bytewarden.sources >/dev/null <<'SRC'
+Types: deb
+URIs: https://zht0711.github.io/Bytewarden
+Suites: stable
+Components: main
+Architectures: amd64 arm64
+Signed-By: /usr/share/keyrings/bytewarden-archive-keyring.gpg
+SRC
+
+sudo apt-get update && sudo apt-get install bytewarden-gpui
+```
+
+安装后即可通过 `sudo apt-get update && sudo apt-get upgrade` 自动更新。将 `Suites: stable` 改为 `Suites: nightly` 可切换至每晚预览通道。
 
 两种平台均复用 GPUI 界面和 Rust 保险库核心，支持在线登录、同步、本次进程内的锁定和主密码解锁。跨重启离线缓存、Windows Hello、PIN、原生通行密钥提供程序、Firefox 桌面联动和托盘自启仍由 Windows 版提供。
 
