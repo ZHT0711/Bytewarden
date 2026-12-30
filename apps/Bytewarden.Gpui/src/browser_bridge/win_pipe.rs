@@ -7,14 +7,14 @@ use std::{
     ffi::c_void,
     io,
     ptr::{null, null_mut},
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
+    sync::Mutex,
 };
 
-use super::matching::MAX_FRAME_BYTES;
-use super::*;
+use super::{
+    matching::MAX_FRAME_BYTES,
+    pipe_common::{BridgeHub, ClientWriter, RelayConnection},
+    *,
+};
 
 type Handle = *mut c_void;
 const INVALID_HANDLE_VALUE: Handle = (-1isize) as Handle;
@@ -62,6 +62,11 @@ impl Overlapped {
 struct OwnedHandle(Handle);
 unsafe impl Send for OwnedHandle {}
 unsafe impl Sync for OwnedHandle {}
+impl OwnedHandle {
+    fn raw(&self) -> Handle {
+        self.0
+    }
+}
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
         if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
@@ -173,22 +178,30 @@ struct PipeClientWriter {
     write_lock: Mutex<OwnedHandle>,
 }
 
-impl PipeClientWriter {
+impl ClientWriter for PipeClientWriter {
     fn send(&self, payload: &[u8]) -> bool {
         let Ok(event) = self.write_lock.lock() else {
             return false;
         };
         unsafe { write_pipe_frame(self.pipe.0, event.0, payload).is_ok() }
     }
+
+    fn close_on_exit(&self) {
+        unsafe {
+            let _ = DisconnectNamedPipe(self.pipe.0);
+        }
+    }
+
+    fn cancel_on_stop(&self) {
+        unsafe {
+            let _ = CancelIoEx(self.pipe.0, null());
+        }
+    }
 }
 
 pub struct BridgeServer {
-    stop_flag: Arc<AtomicBool>,
     stop_event: Arc<OwnedHandle>,
-    clients: Arc<Mutex<Vec<Arc<PipeClientWriter>>>>,
-    client_count: Arc<AtomicUsize>,
-    rejected: Arc<AtomicUsize>,
-    last_rejection: Arc<Mutex<Option<&'static str>>>,
+    hub: BridgeHub<PipeClientWriter>,
 }
 
 impl BridgeServer {
@@ -215,19 +228,11 @@ impl BridgeServer {
             return Err("CreateEventW failed".into());
         }
         let stop_event = Arc::new(OwnedHandle(stop_event_raw));
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let clients: Arc<Mutex<Vec<Arc<PipeClientWriter>>>> = Arc::new(Mutex::new(Vec::new()));
-        let client_count = Arc::new(AtomicUsize::new(0));
-        let rejected = Arc::new(AtomicUsize::new(0));
-        let last_rejection: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
+        let hub = BridgeHub::<PipeClientWriter>::new();
 
         let pipe_wide = wide_null(pipe_name);
-        let stop_flag_bg = stop_flag.clone();
         let stop_event_bg = stop_event.clone();
-        let clients_bg = clients.clone();
-        let count_bg = client_count.clone();
-        let rejected_bg = rejected.clone();
-        let last_rejection_bg = last_rejection.clone();
+        let hub_bg = hub.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
         std::thread::Builder::new()
@@ -239,7 +244,7 @@ impl BridgeServer {
                 unsafe {
                     let _ = ProcessIdToSessionId(GetCurrentProcessId(), &mut own_session);
                 }
-                while !stop_flag_bg.load(Ordering::Acquire) {
+                while !hub_bg.is_stopped() {
                     let pipe_raw = unsafe {
                         CreateNamedPipeW(
                             pipe_wide.as_ptr(),
@@ -278,7 +283,7 @@ impl BridgeServer {
                             let handles = [connect_ev.0, stop_event_bg.0];
                             let waited =
                                 unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) };
-                            if waited != WAIT_OBJECT_0 || stop_flag_bg.load(Ordering::Acquire) {
+                            if waited != WAIT_OBJECT_0 || hub_bg.is_stopped() {
                                 unsafe {
                                     let _ = CancelIoEx(pipe.0, &ov);
                                 }
@@ -310,21 +315,14 @@ impl BridgeServer {
                     }) {
                         Ok(browser) => browser,
                         Err(reason) => {
-                            rejected_bg.fetch_add(1, Ordering::Relaxed);
-                            if let Ok(mut last) = last_rejection_bg.lock() {
-                                *last = Some(reason);
-                            }
+                            hub_bg.record_rejection(reason);
                             unsafe {
                                 let _ = DisconnectNamedPipe(pipe.0);
                             }
                             continue;
                         }
                     };
-                    // Every client owns a thread; a flood must not exhaust them.
-                    if clients_bg
-                        .lock()
-                        .is_ok_and(|clients| clients.len() >= MAX_BRIDGE_CLIENTS)
-                    {
+                    if hub_bg.at_capacity() {
                         unsafe {
                             let _ = DisconnectNamedPipe(pipe.0);
                         }
@@ -332,121 +330,46 @@ impl BridgeServer {
                     }
 
                     let write_ev = OwnedHandle(unsafe { CreateEventW(null(), 1, 0, null()) });
-                    if write_ev.0.is_null() {
+                    let read_ev = OwnedHandle(unsafe { CreateEventW(null(), 1, 0, null()) });
+                    if write_ev.0.is_null() || read_ev.0.is_null() {
+                        unsafe {
+                            let _ = DisconnectNamedPipe(pipe.0);
+                        }
                         continue;
                     }
                     let writer = Arc::new(PipeClientWriter {
                         pipe: pipe.clone(),
                         write_lock: Mutex::new(write_ev),
                     });
-                    if let Ok(mut list) = clients_bg.lock() {
-                        list.push(writer.clone());
-                        let len = list.len();
-                        count_bg.store(len, Ordering::Release);
-                        let _ = inbound.unbounded_send(InboundBridgeEvent::ClientCount(len));
-                    }
-
-                    let inbound_client = inbound.clone();
-                    let clients_cleanup = clients_bg.clone();
-                    let count_cleanup = count_bg.clone();
-                    let stop_client = stop_flag_bg.clone();
-                    std::thread::Builder::new()
-                        .name("bw-browser-client".into())
-                        .stack_size(256 * 1024)
-                        .spawn(move || {
-                            let read_ev =
-                                OwnedHandle(unsafe { CreateEventW(null(), 1, 0, null()) });
-                            if !read_ev.0.is_null() {
-                                while !stop_client.load(Ordering::Acquire) {
-                                    let Ok(frame) = (unsafe { read_pipe_frame(pipe.0, read_ev.0) })
-                                    else {
-                                        break;
-                                    };
-                                    let Ok(req) = serde_json::from_slice::<WireRequest>(&frame)
-                                    else {
-                                        continue;
-                                    };
-                                    let (tx, rx) = oneshot::channel::<Vec<u8>>();
-                                    if inbound_client
-                                        .unbounded_send(InboundBridgeEvent::Request {
-                                            request: req,
-                                            responder: tx,
-                                            browser: browser.clone(),
-                                        })
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
-                                    if let Ok(reply) = futures::executor::block_on(rx)
-                                        && !writer.send(&reply)
-                                    {
-                                        break;
-                                    }
-                                }
-                            }
-                            unsafe {
-                                let _ = DisconnectNamedPipe(pipe.0);
-                            }
-                            if let Ok(mut list) = clients_cleanup.lock() {
-                                list.retain(|item| !Arc::ptr_eq(item, &writer));
-                                let len = list.len();
-                                count_cleanup.store(len, Ordering::Release);
-                                let _ = inbound_client
-                                    .unbounded_send(InboundBridgeEvent::ClientCount(len));
-                            }
-                        })
-                        .ok();
+                    hub_bg.spawn_client(writer, browser, inbound.clone(), move || {
+                        unsafe { read_pipe_frame(pipe.raw(), read_ev.raw()) }.ok()
+                    });
                 }
             })
             .map_err(|e| e.to_string())?;
 
         let _ = ready_rx.recv_timeout(Duration::from_secs(2));
-        Ok(Self {
-            stop_flag,
-            stop_event,
-            clients,
-            client_count,
-            rejected,
-            last_rejection,
-        })
+        Ok(Self { stop_event, hub })
     }
 
     /// How many connections were refused since the server started, and why
     /// the most recent one was. Carries no data about the peer.
     pub fn rejection_summary(&self) -> Option<(usize, &'static str)> {
-        let rejected = self.rejected.load(Ordering::Relaxed);
-        let last = self.last_rejection.lock().ok().and_then(|last| *last);
-        Some((rejected, last?))
+        self.hub.rejection_summary()
     }
 
     pub fn client_count(&self) -> usize {
-        self.client_count.load(Ordering::Acquire)
+        self.hub.client_count()
     }
 
     pub fn broadcast(&self, payload: &[u8]) {
-        let snapshot: Vec<Arc<PipeClientWriter>> = self
-            .clients
-            .lock()
-            .map(|list| list.clone())
-            .unwrap_or_default();
-        for client in snapshot {
-            let _ = client.send(payload);
-        }
+        self.hub.broadcast(payload);
     }
 
     pub fn stop(&self) {
-        self.stop_flag.store(true, Ordering::Release);
-        unsafe {
+        self.hub.stop_with(|| unsafe {
             let _ = SetEvent(self.stop_event.0);
-        }
-        if let Ok(mut list) = self.clients.lock() {
-            for client in list.drain(..) {
-                unsafe {
-                    let _ = CancelIoEx(client.pipe.0, null());
-                }
-            }
-        }
-        self.client_count.store(0, Ordering::Release);
+        });
     }
 }
 
@@ -512,13 +435,33 @@ fn spawn_desktop_app() {
     }
 }
 
+struct WinRelayWriter {
+    pipe: Arc<OwnedHandle>,
+    write_ev: OwnedHandle,
+}
+
+struct WinRelayReader {
+    pipe: Arc<OwnedHandle>,
+    read_ev: OwnedHandle,
+}
+
+impl RelayConnection for WinRelayWriter {
+    type Reader = WinRelayReader;
+
+    fn read_frame(reader: &mut Self::Reader) -> Option<Vec<u8>> {
+        unsafe { read_pipe_frame(reader.pipe.0, reader.read_ev.0) }.ok()
+    }
+
+    fn write_frame(&mut self, frame: &[u8]) -> io::Result<()> {
+        unsafe { write_pipe_frame(self.pipe.0, self.write_ev.0, frame) }
+    }
+}
+
 /// Ultra-lightweight stdio <-> Named Pipe relay for Firefox Native Messaging.
 pub fn run_stdio_relay(pipe_name: &str) -> io::Result<()> {
     let pipe_wide = wide_null(pipe_name);
-    let stdout_mutex = Arc::new(Mutex::new(io::stdout()));
-
-    let try_attach =
-        |stdout_mutex: &Arc<Mutex<io::Stdout>>| -> Option<(Arc<OwnedHandle>, OwnedHandle)> {
+    pipe_common::run_stdio_relay(
+        move || {
             let pipe = connect_pipe_once(&pipe_wide)?;
             // The desktop gets PINs, submitted passwords and clipboard text.
             // A pipe created by some other program must not see any of it.
@@ -526,125 +469,19 @@ pub fn run_stdio_relay(pipe_name: &str) -> io::Result<()> {
                 return None;
             }
             let write_ev = OwnedHandle(unsafe { CreateEventW(null(), 1, 0, null()) });
-            if write_ev.0.is_null() {
+            let read_ev = OwnedHandle(unsafe { CreateEventW(null(), 1, 0, null()) });
+            if write_ev.0.is_null() || read_ev.0.is_null() {
                 return None;
             }
-            let pipe_reader = pipe.clone();
-            let stdout_reader = stdout_mutex.clone();
-            std::thread::Builder::new()
-                .name("bw-relay-reader".into())
-                .stack_size(192 * 1024)
-                .spawn(move || {
-                    let read_ev = OwnedHandle(unsafe { CreateEventW(null(), 1, 0, null()) });
-                    if read_ev.0.is_null() {
-                        return;
-                    }
-                    while let Ok(frame) = unsafe { read_pipe_frame(pipe_reader.0, read_ev.0) } {
-                        let Ok(mut out) = stdout_reader.lock() else {
-                            break;
-                        };
-                        if write_native_frame(&mut *out, &frame).is_err() {
-                            break;
-                        }
-                    }
-                    // Notify browser immediately if Desktop exited while Firefox stayed open.
-                    if let Ok(mut out) = stdout_reader.lock() {
-                        let offline = serde_json::to_vec(&json!({
-                            "type": "event",
-                            "event": "state_changed",
-                            "data": {
-                                "desktopRunning": false,
-                                "enabled": true,
-                                "session": "offline",
-                                "accountEmail": Value::Null,
-                                "helloEnabled": false,
-                                "biometricGate": false,
-                                "itemCount": 0,
-                            }
-                        }))
-                        .unwrap_or_default();
-                        let _ = write_native_frame(&mut *out, &offline);
-                    }
-                })
-                .ok()?;
-            Some((pipe, write_ev))
-        };
-
-    let mut active_pipe = try_attach(&stdout_mutex);
-
-    let mut stdin = io::stdin().lock();
-    while let Some(frame) = read_native_frame(&mut stdin)? {
-        if let Some((pipe, write_ev)) = &active_pipe
-            && unsafe { write_pipe_frame(pipe.0, write_ev.0, &frame) }.is_ok()
-        {
-            continue;
-        }
-        // Try immediate reconnect in case Desktop was started separately.
-        active_pipe = try_attach(&stdout_mutex);
-        if let Some((pipe, write_ev)) = &active_pipe
-            && unsafe { write_pipe_frame(pipe.0, write_ev.0, &frame) }.is_ok()
-        {
-            continue;
-        }
-
-        // Desktop is offline: answer `get_status` / `launch_desktop` directly from the relay!
-        let parsed = serde_json::from_slice::<WireRequest>(&frame).ok();
-        let req_id = parsed.as_ref().map_or(0, |r| r.id);
-        let kind = parsed.as_ref().map_or("", |r| r.kind.as_str());
-        if matches!(kind, "launch_desktop" | "focus_desktop") {
-            spawn_desktop_app();
-            for _ in 0..25 {
-                std::thread::sleep(Duration::from_millis(200));
-                active_pipe = try_attach(&stdout_mutex);
-                if active_pipe.is_some() {
-                    break;
-                }
-            }
-            if let Some((pipe, write_ev)) = &active_pipe {
-                let focus_req = serde_json::to_vec(&json!({
-                    "id": req_id,
-                    "type": "focus_desktop",
-                    "payload": {}
-                }))
-                .unwrap_or_default();
-                if unsafe { write_pipe_frame(pipe.0, write_ev.0, &focus_req) }.is_ok() {
-                    continue;
-                }
-            }
-        }
-
-        let offline_reply = if matches!(
-            kind,
-            "ping" | "get_status" | "launch_desktop" | "focus_desktop"
-        ) {
-            serde_json::to_vec(&json!({
-                "id": req_id,
-                "ok": true,
-                "data": {
-                    "desktopRunning": false,
-                    "enabled": true,
-                    "session": "offline",
-                    "accountEmail": Value::Null,
-                    "helloEnabled": false,
-                    "biometricGate": false,
-                    "itemCount": 0,
-                }
-            }))
-            .unwrap_or_default()
-        } else {
-            serde_json::to_vec(&json!({
-                "id": req_id,
-                "ok": false,
-                "error": "desktopOffline",
-                "message": "Bytewarden 桌面端未运行，请点击启动桌面端"
-            }))
-            .unwrap_or_default()
-        };
-        if let Ok(mut out) = stdout_mutex.lock() {
-            write_native_frame(&mut *out, &offline_reply)?;
-        }
-    }
-    Ok(())
+            let reader = WinRelayReader {
+                pipe: pipe.clone(),
+                read_ev,
+            };
+            let writer = WinRelayWriter { pipe, write_ev };
+            Some((writer, reader))
+        },
+        spawn_desktop_app,
+    )
 }
 
 fn write_registry_host_key(
@@ -858,128 +695,46 @@ unsafe extern "system" {
 
 #[cfg(test)]
 pub(super) mod pipe_tests {
-    use super::*;
+    use super::{pipe_common::test_helpers::*, *};
+
+    struct WinTestClient {
+        pipe: Arc<OwnedHandle>,
+        write_ev: OwnedHandle,
+        read_ev: OwnedHandle,
+    }
+
+    impl WinTestClient {
+        fn connect(pipe_name: &str) -> Self {
+            let wide = wide_null(pipe_name);
+            let pipe = connect_pipe_once(&wide).expect("client connects to named pipe");
+            let write_ev = OwnedHandle(unsafe { CreateEventW(null(), 1, 0, null()) });
+            let read_ev = OwnedHandle(unsafe { CreateEventW(null(), 1, 0, null()) });
+            Self {
+                pipe,
+                write_ev,
+                read_ev,
+            }
+        }
+    }
+
+    impl TestPipeClient for WinTestClient {
+        fn write_frame(&mut self, payload: &[u8]) -> io::Result<()> {
+            unsafe { write_pipe_frame(self.pipe.0, self.write_ev.0, payload) }
+        }
+
+        fn read_frame(&mut self) -> io::Result<Vec<u8>> {
+            unsafe { read_pipe_frame(self.pipe.0, self.read_ev.0) }
+        }
+    }
 
     #[test]
     fn named_pipe_bridge_supports_rpc_and_realtime_broadcast() {
-        let tag = format!("test-{}", uuid::Uuid::new_v4().simple());
-        let pipe_name = pipe_name_for_scope(&tag);
-        let (tx, mut rx) = mpsc::unbounded();
-        let server = BridgeServer::start_with(
-            &pipe_name,
-            tx,
-            Arc::new(|_| PeerVerdict::Trusted {
-                browser: "firefox.exe".into(),
-            }),
-        )
-        .expect("bridge server starts");
-
-        // Spawn a responder thread that echoes ping requests.
-        let responder_handle = std::thread::spawn(move || {
-            while let Some(ev) = futures::executor::block_on(rx.next()) {
-                if let InboundBridgeEvent::Request {
-                    request,
-                    responder,
-                    browser,
-                } = ev
-                {
-                    // The verified browser travels with every request.
-                    assert_eq!(browser, "firefox.exe");
-                    let out = serde_json::to_vec(&json!({
-                        "id": request.id,
-                        "ok": true,
-                        "echo": request.kind,
-                    }))
-                    .unwrap();
-                    let _ = responder.send(out);
-                    break;
-                }
-            }
-        });
-
-        let wide = wide_null(&pipe_name);
-        let client = connect_pipe_once(&wide).expect("client connects to named pipe");
-        let write_ev = OwnedHandle(unsafe { CreateEventW(null(), 1, 0, null()) });
-        let read_ev = OwnedHandle(unsafe { CreateEventW(null(), 1, 0, null()) });
-
-        let req_bytes = serde_json::to_vec(&json!({
-            "id": 7,
-            "type": "ping",
-            "payload": {}
-        }))
-        .unwrap();
-        unsafe {
-            write_pipe_frame(client.0, write_ev.0, &req_bytes).expect("client writes request");
-        }
-        let reply_bytes =
-            unsafe { read_pipe_frame(client.0, read_ev.0).expect("client reads reply") };
-        let reply: Value = serde_json::from_slice(&reply_bytes).unwrap();
-        assert_eq!(reply["id"], 7);
-        assert_eq!(reply["echo"], "ping");
-
-        // Verify server-initiated push broadcast (`state_changed`) arrives immediately.
-        let push_bytes = serde_json::to_vec(&json!({
-            "type": "event",
-            "event": "state_changed",
-            "data": { "session": "locked" }
-        }))
-        .unwrap();
-        server.broadcast(&push_bytes);
-        let pushed =
-            unsafe { read_pipe_frame(client.0, read_ev.0).expect("client reads broadcast") };
-        let pushed_json: Value = serde_json::from_slice(&pushed).unwrap();
-        assert_eq!(pushed_json["event"], "state_changed");
-        assert_eq!(pushed_json["data"]["session"], "locked");
-
-        responder_handle.join().unwrap();
-        server.stop();
+        assert_bridge_rpc_and_realtime_broadcast("firefox.exe", WinTestClient::connect);
     }
 
     #[test]
     fn bridge_disconnects_a_client_that_was_not_started_by_a_browser() {
-        let tag = format!("test-{}", uuid::Uuid::new_v4().simple());
-        let pipe_name = pipe_name_for_scope(&tag);
-        let (tx, mut rx) = mpsc::unbounded();
-        // The production verifier. This test binary is its own image, so
-        // only the "started by a known browser" rule can reject it.
-        let server = BridgeServer::start(&pipe_name, tx).expect("bridge server starts");
-
-        // Answer any request that reaches the application, so a regression
-        // fails the assertion below instead of blocking the client read.
-        let responder_handle = std::thread::spawn(move || {
-            while let Some(ev) = futures::executor::block_on(rx.next()) {
-                if let InboundBridgeEvent::Request {
-                    request, responder, ..
-                } = ev
-                {
-                    let _ = responder.send(
-                        serde_json::to_vec(&json!({ "id": request.id, "ok": true })).unwrap(),
-                    );
-                }
-            }
-        });
-
-        let wide = wide_null(&pipe_name);
-        let client = connect_pipe_once(&wide).expect("client connects to named pipe");
-        let write_ev = OwnedHandle(unsafe { CreateEventW(null(), 1, 0, null()) });
-        let read_ev = OwnedHandle(unsafe { CreateEventW(null(), 1, 0, null()) });
-        let req_bytes = serde_json::to_vec(&json!({
-            "id": 8,
-            "type": "get_credentials",
-            "payload": {}
-        }))
-        .unwrap();
-        // The server may disconnect before the request is even written.
-        let _ = unsafe { write_pipe_frame(client.0, write_ev.0, &req_bytes) };
-        let reply = unsafe { read_pipe_frame(client.0, read_ev.0) };
-        assert!(
-            reply.is_err(),
-            "a client that is not the native-host relay must not be answered"
-        );
-        assert_eq!(server.rejection_summary(), Some((1, "parentNotBrowser")));
-        drop(client);
-        server.stop();
-        responder_handle.join().unwrap();
+        assert_bridge_disconnects_non_browser_client(WinTestClient::connect);
     }
 
     #[test]

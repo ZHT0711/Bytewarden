@@ -44,6 +44,7 @@ mod extension;
 mod manifest;
 mod matching;
 mod peer;
+mod pipe_common;
 mod ui;
 #[cfg(unix)]
 mod unix_pipe;
