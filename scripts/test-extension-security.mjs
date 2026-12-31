@@ -779,3 +779,111 @@ test('locked quick fill uses one scoped Hello result and refuses account changes
     assert.equal(vm.runInContext('bridgeState.helloTicket', h.context), undefined);
   }
 });
+
+test('popup disabled-integration state hides launch button and offers focus_desktop', async () => {
+  const h = await popupHarness();
+  h.state({ ...popupUnlocked, enabled: false });
+  const classes = id => {
+    const el = h.node(id);
+    const seen = new Set();
+    return { el, seen };
+  };
+  let launchHidden = false, openHidden = false;
+  const origLaunch = h.node('btn-launch-desktop').classList;
+  const origOpen = h.node('btn-open-desktop-settings').classList;
+  h.node('btn-launch-desktop').classList = {
+    add(c) { if (c === 'hidden') launchHidden = true; origLaunch.add(c); },
+    remove(c) { if (c === 'hidden') launchHidden = false; origLaunch.remove(c); },
+    toggle(c, on) { if (c === 'hidden') launchHidden = Boolean(on); origLaunch.toggle(c, on); },
+  };
+  h.node('btn-open-desktop-settings').classList = {
+    add(c) { if (c === 'hidden') openHidden = true; origOpen.add(c); },
+    remove(c) { if (c === 'hidden') openHidden = false; origOpen.remove(c); },
+    toggle(c, on) { if (c === 'hidden') openHidden = Boolean(on); origOpen.toggle(c, on); },
+  };
+  h.state({ ...popupUnlocked, enabled: false });
+  assert.equal(launchHidden, true);
+  assert.equal(openHidden, false);
+  h.state({ ...popupUnlocked, desktopRunning: false, session: 'offline', enabled: true });
+  assert.equal(launchHidden, false);
+  assert.equal(openHidden, true);
+});
+
+test('popup vault and profile query failures show inline errors and recover on retry', async () => {
+  const h = await popupHarness();
+  h.state(popupUnlocked);
+  h.browser.runtime.sendMessage = async () => ({ ok: false, message: '原生通信断开' });
+  await h.context.refreshVaultList();
+  assert.equal(h.node('vault-error-msg').textContent, '原生通信断开');
+  await h.context.refreshProfilesList();
+  assert.equal(h.node('profiles-error-msg').textContent, '原生通信断开');
+
+  h.browser.runtime.sendMessage = async (msg) => {
+    if (msg.command === 'query_logins') return { ok: true, data: { results: [{ id: '1', name: 'Recovered' }] } };
+    return { ok: true, data: { cards: [{ id: 'c1', name: 'Card' }], identities: [] } };
+  };
+  await h.node('btn-retry-vault').handlers.click();
+  assert.equal(h.node('list-results').children[0].children[0].children[0].textContent, 'Recovered');
+  await h.node('btn-retry-profiles').handlers.click();
+  assert.equal(h.node('list-cards').children.length, 1);
+});
+
+test('popup create-login validates required fields with ARIA and resets all four fields on save', async () => {
+  const h = await popupHarness();
+  h.state(popupUnlocked);
+  h.node('create-form-error').id = 'create-form-error';
+  await h.node('btn-save-login').handlers.click();
+  assert.equal(h.node('new-name')['aria-invalid'], 'true');
+  assert.equal(h.node('new-name')['aria-describedby'], 'create-form-error');
+  assert.equal(h.nativeCalls.some(c => c.command === 'create_login'), false);
+
+  h.node('new-name').value = 'GitHub';
+  h.node('new-name').handlers.input();
+  assert.equal(h.node('new-name')['aria-invalid'], undefined);
+  h.node('new-username').value = 'alex@example.com';
+  h.node('new-password').value = 'StrongPass!123';
+  h.node('new-uri').value = 'https://github.com';
+  await h.node('btn-save-login').handlers.click();
+  assert.equal(h.nativeCalls.some(c => c.command === 'create_login'), true);
+  for (const id of ['new-name', 'new-username', 'new-password', 'new-uri']) {
+    assert.equal(h.node(id).value, '', id);
+  }
+});
+
+test('background keeps pending save entry on write failure so retry succeeds', async () => {
+  const h = await backgroundHarness();
+  assert.equal((await h.send({ type: 'bw:form_submitted', url: h.sender.url, password: 'synthetic' })).ok, true);
+  let failOnce = true;
+  const origPost = h.port.postMessage.bind(h.port);
+  h.port.postMessage = request => {
+    if (request.type === 'create_login' && failOnce) {
+      failOnce = false;
+      h.nativeCalls.push(request);
+      queueMicrotask(() => h.port.onMessage.listener({ id: request.id, ok: false, message: '桌面端已取消' }));
+      return;
+    }
+    origPost(request);
+  };
+  const first = await h.send({ type: 'bw:confirm_save_banner' });
+  assert.equal(first.ok, false);
+  const retry = await h.send({ type: 'bw:confirm_save_banner' });
+  assert.equal(retry.ok, true);
+});
+
+test('background surfaces shortcut and context-menu errors via inline toast or toolbar badge', async () => {
+  const h = await backgroundHarness();
+  let badgeText = '';
+  h.browser.action.setBadgeText = async ({ text }) => { badgeText = text; };
+  h.browser.tabs.sendMessage = async (tabId, message) => {
+    h.deliveries.push({ tabId, message });
+    if (message.type === 'bw:show_toast') return { ok: true };
+    return { ok: false };
+  };
+  await h.browser.contextMenus.onClicked.listener({ menuItemId: 'bw-generate-fill' }, { id: 7, url: 'file:///private' });
+  assert.ok(h.deliveries.some(d => d.message.type === 'bw:show_toast' && d.message.isError));
+
+  h.browser.tabs.sendMessage = async () => { throw new Error('no content script'); };
+  await h.browser.contextMenus.onClicked.listener({ menuItemId: 'bw-generate-fill' }, { id: 7, url: 'file:///private' });
+  assert.equal(badgeText, '!');
+});
+

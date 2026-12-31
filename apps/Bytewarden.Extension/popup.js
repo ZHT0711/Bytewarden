@@ -58,26 +58,30 @@ function showPanel(panel) {
   if (activePanel === "generator" && panel !== activePanel) {
     generatorRequest++;
     $("gen-output").textContent = "";
+    const genStatus = $("gen-status");
+    if (genStatus) genStatus.textContent = "";
   }
   activePanel = panel;
   for (const name of ["vault", "profiles", "generator", "create"]) {
     $("tab-" + name).classList.toggle("hidden", panel !== name);
   }
   for (const btn of document.querySelectorAll(".seg-btn")) {
-    const active = btn.dataset.tab === panel;
+    const isBackBtn = btn.dataset.tab === "vault";
+    const active = !isBackBtn && btn.dataset.tab === panel;
     btn.classList.toggle("active", active);
-    btn.ariaPressed = String(active);
+    removeAttr(btn, "aria-pressed");
+    if (active) {
+      setAttr(btn, "aria-current", "page");
+    } else {
+      removeAttr(btn, "aria-current");
+    }
   }
+  const searchWrap = $("search-wrap");
+  if (searchWrap) searchWrap.classList.toggle("hidden", panel !== "vault");
   $("subpage-head").classList.toggle("hidden", panel === "vault");
   $("subpage-title").textContent = {
     profiles: "银行卡与身份", generator: "密码生成器", create: "新增登录项",
   }[panel] || "";
-  // Move the one tools group between hosts; existing nodes and listeners stay intact.
-  const tools = $("tools");
-  const toolsHost = panel === "vault" ? $("search-row") : $("subpage-head");
-  if (tools && toolsHost && toolsHost.children[toolsHost.children.length - 1] !== tools) {
-    toolsHost.append(tools);
-  }
   fitPopupHeight();
 }
 
@@ -145,13 +149,55 @@ function removeAttr(el, name) {
   else delete el[name];
 }
 
+function setFieldError(inputEl, errorEl, message) {
+  if (inputEl) {
+    setAttr(inputEl, "aria-invalid", "true");
+    if (errorEl && errorEl.id) setAttr(inputEl, "aria-describedby", errorEl.id);
+  }
+  if (errorEl) {
+    errorEl.textContent = message || "";
+    errorEl.classList.toggle("hidden", !message);
+  }
+  fitPopupHeight();
+}
+
+function clearFieldError(inputEl, errorEl) {
+  if (inputEl) {
+    removeAttr(inputEl, "aria-invalid");
+    removeAttr(inputEl, "aria-describedby");
+  }
+  if (errorEl) {
+    errorEl.textContent = "";
+    errorEl.classList.add("hidden");
+  }
+}
+
+function clearAllFieldErrors() {
+  clearFieldError($("pin-unlock-input"), $("pin-unlock-error"));
+  const createErr = $("create-form-error");
+  for (const id of ["new-name", "new-username", "new-password", "new-uri"]) {
+    clearFieldError($(id), createErr);
+  }
+}
+
 function clearPrivateView() {
   clearTimeout(searchDebounce);
   clearTimeout(toastTimer);
   clearTimeout(toastClearTimer);
   displayedQuery = null;
+  clearAllFieldErrors();
   showPanel("vault");
-  for (const id of ["search-clear", "section-tab-matches", "section-results", "vault-empty"]) {
+  for (const id of [
+    "search-clear",
+    "section-tab-matches",
+    "section-results",
+    "vault-empty",
+    "vault-loading",
+    "vault-error",
+    "profiles-loading",
+    "profiles-error",
+    "profiles-empty",
+  ]) {
     $(id).classList.add("hidden");
   }
   for (const id of ["list-tab-matches", "list-results", "list-cards", "list-identities"]) {
@@ -160,11 +206,10 @@ function clearPrivateView() {
   for (const id of ["search-input", "new-name", "new-username", "new-password", "new-uri", "pin-unlock-input"]) {
     $(id).value = "";
   }
-  const searchInput = $("search-input");
-  removeAttr(searchInput, "aria-activedescendant");
-  setAttr(searchInput, "aria-expanded", "false");
   $("new-password").type = "password";
   $("gen-output").textContent = "";
+  const genStatus = $("gen-status");
+  if (genStatus) genStatus.textContent = "";
   $("toast").textContent = "";
   $("toast").classList.remove("is-visible");
   kbSelectedIndex = 0;
@@ -172,37 +217,21 @@ function clearPrivateView() {
 }
 
 function syncKeyboardHighlight() {
-  const searchInput = $("search-input");
   const rows = Array.from(
     document.querySelectorAll("#list-tab-matches .vault-row, #list-results .vault-row")
   );
   if (rows.length === 0) {
     kbSelectedIndex = 0;
-    removeAttr(searchInput, "aria-activedescendant");
-    setAttr(searchInput, "aria-expanded", "false");
     return;
   }
   kbSelectedIndex = Math.max(0, Math.min(kbSelectedIndex, rows.length - 1));
-  let activeId = "";
   rows.forEach((row, idx) => {
-    if (!row.id) row.id = `vault-option-${idx}`;
-    setAttr(row, "role", "option");
     const active = idx === kbSelectedIndex;
     row.classList.toggle("kb-active", active);
-    setAttr(row, "aria-selected", String(active));
-    if (active) {
-      activeId = row.id;
-      if (typeof row.scrollIntoView === "function") {
-        row.scrollIntoView({ block: "nearest" });
-      }
+    if (active && typeof row.scrollIntoView === "function") {
+      row.scrollIntoView({ block: "nearest" });
     }
   });
-  setAttr(searchInput, "aria-expanded", "true");
-  if (activeId) {
-    setAttr(searchInput, "aria-activedescendant", activeId);
-  } else {
-    removeAttr(searchInput, "aria-activedescendant");
-  }
 }
 
 function showToast(text) {
@@ -259,6 +288,8 @@ function renderState(state, rawError = null) {
       $("offline-desc").textContent =
         "启动桌面端并解锁保险库后，即可搜索和填充登录项。";
     }
+    $("btn-launch-desktop").classList.remove("hidden");
+    $("btn-open-desktop-settings").classList.add("hidden");
     viewOffline.classList.remove("hidden");
     fitPopupHeight();
     return;
@@ -269,6 +300,8 @@ function renderState(state, rawError = null) {
     $("offline-title").textContent = "浏览器联动已关闭";
     $("offline-desc").textContent =
       "请在 Bytewarden 桌面端「设置 → 安全与超时 → 浏览器扩展联动」中开启开关。";
+    $("btn-launch-desktop").classList.add("hidden");
+    $("btn-open-desktop-settings").classList.remove("hidden");
     viewOffline.classList.remove("hidden");
     fitPopupHeight();
     return;
@@ -306,16 +339,16 @@ function renderState(state, rawError = null) {
 function createVaultRow(item, match = false) {
   const row = document.createElement("div");
   row.className = match ? "vault-row match-row" : "vault-row";
-  setAttr(row, "role", "option");
-  setAttr(row, "aria-selected", "false");
+  setAttr(row, "role", "listitem");
 
-  const main = document.createElement("div");
+  const main = document.createElement("button");
+  main.type = "button";
   main.className = "row-main";
   main.title = canFillPage ? "填充到当前网页" : "仅支持在 HTTPS 页面填充";
-  const title = document.createElement("div");
+  const title = document.createElement("span");
   title.className = "row-title";
   title.textContent = item.name || "未命名条目";
-  const sub = document.createElement("div");
+  const sub = document.createElement("span");
   sub.className = "row-sub";
   sub.textContent = item.username || item.host || "无用户名";
   main.appendChild(title);
@@ -416,14 +449,16 @@ function createVaultRow(item, match = false) {
 function createProfileRow(item, kind) {
   const row = document.createElement("div");
   row.className = "vault-row";
+  setAttr(row, "role", "listitem");
 
-  const main = document.createElement("div");
+  const main = document.createElement("button");
+  main.type = "button";
   main.className = "row-main";
   main.title = canFillPage ? "填表到当前网页" : "仅支持在 HTTPS 页面填充";
-  const title = document.createElement("div");
+  const title = document.createElement("span");
   title.className = "row-title";
   title.textContent = item.name || (kind === "card" ? "未命名银行卡" : "未命名身份");
-  const sub = document.createElement("div");
+  const sub = document.createElement("span");
   sub.className = "row-sub";
   sub.textContent = item.subtitle || (kind === "card" ? "点击一键填充支付卡片" : "点击一键填充姓名地址");
   main.append(title, sub);
@@ -489,9 +524,26 @@ async function refreshVaultList() {
   const generation = popupGeneration;
   const query = $("search-input").value.trim();
   const url = activeTab && activeTab.url ? activeTab.url : "";
+  $("vault-error").classList.add("hidden");
+  $("vault-empty").classList.add("hidden");
+  $("vault-loading").classList.remove("hidden");
+  fitPopupHeight();
+
   const res = await nativeCall("query_logins", { url, query, limit: 35 });
   if (request !== vaultRequest || generation !== popupGeneration ||
-      query !== $("search-input").value.trim() || !res || !res.ok || !res.data) return;
+      query !== $("search-input").value.trim()) return;
+  $("vault-loading").classList.add("hidden");
+  if (!res || !res.ok || !res.data) {
+    $("list-tab-matches").replaceChildren();
+    $("list-results").replaceChildren();
+    $("section-tab-matches").classList.add("hidden");
+    $("section-results").classList.add("hidden");
+    $("vault-empty").classList.add("hidden");
+    $("vault-error-msg").textContent = (res && res.message) || "加载登录项失败，请检查桌面端连接后重试";
+    $("vault-error").classList.remove("hidden");
+    fitPopupHeight();
+    return;
+  }
 
   displayedQuery = query;
   const tabMatches = res.data.tabMatches || [];
@@ -536,8 +588,25 @@ async function refreshProfilesList() {
   if (!currentState || currentState.session !== "unlocked") return;
   const request = ++profilesRequest;
   const generation = popupGeneration;
+  $("profiles-error").classList.add("hidden");
+  $("profiles-empty").classList.add("hidden");
+  $("profiles-loading").classList.remove("hidden");
+  fitPopupHeight();
+
   const res = await nativeCall("query_autofill_profiles", {});
-  if (request !== profilesRequest || generation !== popupGeneration || !res || !res.ok || !res.data) return;
+  if (request !== profilesRequest || generation !== popupGeneration) return;
+  $("profiles-loading").classList.add("hidden");
+  if (!res || !res.ok || !res.data) {
+    $("list-cards").replaceChildren();
+    $("list-identities").replaceChildren();
+    $("section-cards").classList.add("hidden");
+    $("section-identities").classList.add("hidden");
+    $("profiles-empty").classList.add("hidden");
+    $("profiles-error-msg").textContent = (res && res.message) || "加载银行卡与身份失败，请重试";
+    $("profiles-error").classList.remove("hidden");
+    fitPopupHeight();
+    return;
+  }
   const cards = res.data.cards || [];
   const identities = res.data.identities || [];
 
@@ -574,14 +643,20 @@ async function refreshGeneratedPassword() {
   const request = ++generatorRequest;
   const generation = popupGeneration;
   $("gen-output").textContent = "";
+  const genStatus = $("gen-status");
+  if (genStatus) genStatus.textContent = "";
   fitPopupHeight();
   const res = await requestGeneratedPassword();
   if (request !== generatorRequest || generation !== popupGeneration) return "";
   if (res && res.ok && res.data && res.data.value) {
     $("gen-output").textContent = res.data.value;
+    if (genStatus) {
+      genStatus.textContent = $("gen-passphrase").checked ? "已生成新助记词短语" : "已生成新密码";
+    }
     fitPopupHeight();
     return res.data.value;
   }
+  showToast((res && res.message) || "生成密码失败，请检查桌面端连接");
   return "";
 }
 
@@ -605,13 +680,19 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (panel === "profiles") refreshProfilesList();
     if (panel === "generator") refreshGeneratedPassword();
     if (panel === "create") prefillCreateTab();
-    if (panel === "vault") $("search-input").focus();
+    if (panel === "vault") {
+      $("search-input")?.focus?.();
+    } else {
+      $("subpage-title")?.focus?.();
+    }
   }
   for (const btn of document.querySelectorAll(".seg-btn")) {
     btn.addEventListener("click", () => {
       navigate(activePanel === btn.dataset.tab ? "vault" : btn.dataset.tab);
     });
   }
+  $("btn-retry-vault").addEventListener("click", refreshVaultList);
+  $("btn-retry-profiles").addEventListener("click", refreshProfilesList);
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && !e.isComposing && activePanel !== "vault") {
       e.preventDefault();
@@ -627,27 +708,18 @@ document.addEventListener("DOMContentLoaded", async () => {
     clearTimeout(searchDebounce);
     searchDebounce = setTimeout(refreshVaultList, 90);
   });
-  searchInput.addEventListener("compositionstart", () => {
-    removeAttr(searchInput, "aria-activedescendant");
-  });
   searchInput.addEventListener("compositionend", () => {
     if (displayedQuery === searchInput.value.trim()) {
       syncKeyboardHighlight();
     }
   });
   searchInput.addEventListener("keydown", (e) => {
-    if (e.isComposing) {
-      removeAttr(searchInput, "aria-activedescendant");
-      return;
-    }
+    if (e.isComposing) return;
     if (displayedQuery !== searchInput.value.trim()) return;
     const rows = Array.from(
       document.querySelectorAll("#list-tab-matches .vault-row, #list-results .vault-row")
     );
-    if (rows.length === 0) {
-      removeAttr(searchInput, "aria-activedescendant");
-      return;
-    }
+    if (rows.length === 0) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       kbSelectedIndex = (kbSelectedIndex + 1) % rows.length;
@@ -667,35 +739,82 @@ document.addEventListener("DOMContentLoaded", async () => {
     e.preventDefault();
     searchInput.value = "";
     clearBtn.classList.add("hidden");
-    searchInput.focus();
+    searchInput?.focus?.();
     refreshVaultList();
   });
 
   // Topbar & Auth buttons
   $("btn-launch-desktop").addEventListener("click", async () => {
-    $("btn-launch-desktop").textContent = "正在启动…";
-    const res = await nativeCall("launch_desktop");
-    $("btn-launch-desktop").textContent = "启动 Bytewarden 桌面端";
-    if (res && res.ok && res.data) renderState(res.data);
+    const btn = $("btn-launch-desktop");
+    if (btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = "正在启动…";
+    try {
+      const res = await nativeCall("launch_desktop");
+      if (res && res.ok && res.data) {
+        renderState(res.data);
+      } else if (!res || !res.ok) {
+        showToast((res && res.message) || "无法启动 Bytewarden 桌面端");
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "启动 Bytewarden 桌面端";
+    }
+  });
+
+  $("btn-open-desktop-settings").addEventListener("click", async () => {
+    const btn = $("btn-open-desktop-settings");
+    if (btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = "正在打开…";
+    try {
+      const res = await nativeCall("focus_desktop");
+      if (res && res.ok) {
+        window?.close?.();
+      } else {
+        showToast((res && res.message) || "无法切换到 Bytewarden 桌面端");
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "打开 Bytewarden 桌面端";
+    }
   });
 
   const submitPinUnlock = async () => {
     const pinInput = $("pin-unlock-input");
+    const pinErr = $("pin-unlock-error");
+    const pinBtn = $("btn-pin-unlock");
+    if (pinBtn.disabled) return;
     const pin = pinInput.value.trim();
-    if (!pin) return;
+    if (!pin) {
+      setFieldError(pinInput, pinErr, "请输入本地 PIN 码");
+      pinInput?.focus?.();
+      return;
+    }
+    clearFieldError(pinInput, pinErr);
     pinInput.value = "";
-    $("btn-pin-unlock").textContent = "验证中…";
-    const res = await nativeCall("unlock_pin", { pin });
-    $("btn-pin-unlock").textContent = "PIN 解锁";
-    if (res && res.ok && res.data) {
-      renderState(res.data);
-    } else {
-      showToast((res && res.message) || "PIN 码错误");
-      const refreshed = await browser.runtime.sendMessage({ type: "bw:get_state" }).catch(() => null);
-      if (refreshed && refreshed.state) renderState(refreshed.state);
+    pinBtn.disabled = true;
+    pinBtn.textContent = "验证中…";
+    try {
+      const res = await nativeCall("unlock_pin", { pin });
+      if (res && res.ok && res.data) {
+        renderState(res.data);
+      } else {
+        const msg = (res && res.message) || "PIN 码错误";
+        setFieldError(pinInput, pinErr, msg);
+        showToast(msg);
+        const refreshed = await browser.runtime.sendMessage({ type: "bw:get_state" }).catch(() => null);
+        if (refreshed && refreshed.state) renderState(refreshed.state);
+      }
+    } finally {
+      pinBtn.disabled = false;
+      pinBtn.textContent = "PIN 解锁";
     }
   };
   $("btn-pin-unlock").addEventListener("click", submitPinUnlock);
+  $("pin-unlock-input").addEventListener("input", () => {
+    clearFieldError($("pin-unlock-input"), $("pin-unlock-error"));
+  });
   $("pin-unlock-input").addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
@@ -704,28 +823,67 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   $("btn-hello-unlock").addEventListener("click", async () => {
-    $("btn-hello-unlock").textContent = "请在系统生物识别弹窗验证…";
-    const res = await nativeCall("unlock_hello");
-    $("btn-hello-unlock").textContent = "系统生物识别 / Hello 解锁";
-    if (res && res.ok && res.data) {
-      renderState(res.data);
-    } else if (res && res.message) {
-      showToast(res.message);
+    const btn = $("btn-hello-unlock");
+    if (btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = "请在系统生物识别弹窗验证…";
+    try {
+      const res = await nativeCall("unlock_hello");
+      if (res && res.ok && res.data) {
+        renderState(res.data);
+      } else if (!res || !res.ok) {
+        showToast((res && res.message) || "生物识别解锁已取消或失败");
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "系统生物识别 / Hello 解锁";
     }
   });
 
   $("btn-open-desktop-unlock").addEventListener("click", async () => {
-    await nativeCall("focus_desktop");
-    window.close();
+    const btn = $("btn-open-desktop-unlock");
+    if (btn.disabled) return;
+    btn.disabled = true;
+    try {
+      const res = await nativeCall("focus_desktop");
+      if (res && res.ok) {
+        window?.close?.();
+      } else {
+        showToast((res && res.message) || "无法切换到 Bytewarden 桌面端");
+      }
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   $("btn-lock").addEventListener("click", async () => {
-    await nativeCall("lock_vault");
+    const btn = $("btn-lock");
+    if (btn.disabled) return;
+    btn.disabled = true;
+    try {
+      const res = await nativeCall("lock_vault");
+      if (!res || !res.ok) {
+        showToast((res && res.message) || "锁定保险库失败，请检查桌面端连接");
+      }
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   $("btn-sync").addEventListener("click", async () => {
-    const res = await nativeCall("sync_vault");
-    if (res && res.ok) showToast("已在桌面端触发同步");
+    const btn = $("btn-sync");
+    if (btn.disabled) return;
+    btn.disabled = true;
+    try {
+      const res = await nativeCall("sync_vault");
+      if (res && res.ok) {
+        showToast("已在桌面端触发同步");
+      } else {
+        showToast((res && res.message) || "同步失败，请检查桌面端连接");
+      }
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   // Generator controls
@@ -783,7 +941,12 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   // Create new login controls
-  $("new-password").addEventListener("input", () => { draftPasswordRequest++; });
+  for (const id of ["new-name", "new-username", "new-password", "new-uri"]) {
+    $(id).addEventListener("input", () => {
+      if (id === "new-password") draftPasswordRequest++;
+      clearFieldError($(id), $("create-form-error"));
+    });
+  }
   $("btn-new-gen").addEventListener("click", async () => {
     const request = ++draftPasswordRequest;
     const generation = popupGeneration;
@@ -792,6 +955,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (res?.ok && res.data?.value) {
       // Keep the draft masked and independent from the generator tab's output.
       $("new-password").value = res.data.value;
+      clearFieldError($("new-password"), $("create-form-error"));
       showToast("已生成强密码");
     } else {
       showToast("未能生成密码，请检查桌面端连接后重试");
@@ -810,29 +974,62 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (snap.password) $("new-password").value = snap.password;
       if (snap.url) $("new-uri").value = snap.url;
       if (snap.title && !$("new-name").value) $("new-name").value = snap.title.split(" - ")[0];
+      clearAllFieldErrors();
       showToast("已读取网页表单内容");
     } else {
       showToast("当前页面无可读取表单");
     }
   });
   $("btn-save-login").addEventListener("click", async () => {
+    const saveBtn = $("btn-save-login");
+    if (saveBtn.disabled) return;
     draftPasswordRequest++;
+    const createErr = $("create-form-error");
+    const nameInput = $("new-name");
+    const usernameInput = $("new-username");
+    const passwordInput = $("new-password");
+    const uriInput = $("new-uri");
+    clearAllFieldErrors();
+
     const payload = {
-      name: $("new-name").value.trim(),
-      username: $("new-username").value.trim(),
-      password: $("new-password").value,
-      uri: $("new-uri").value.trim(),
+      name: nameInput.value.trim(),
+      username: usernameInput.value.trim(),
+      password: passwordInput.value,
+      uri: uriInput.value.trim(),
     };
-    const res = await nativeCall("create_login", payload);
-    if (res && res.ok) {
-      $("new-username").value = "";
-      $("new-password").value = "";
-      $("new-password").type = "password";
-      showToast("已保存到桌面端保险库");
-      navigate("vault");
-      refreshVaultList();
-    } else {
-      showToast((res && res.message) || "保存失败");
+    if (!payload.name) {
+      setFieldError(nameInput, createErr, "请输入登录项名称");
+      nameInput?.focus?.();
+      return;
+    }
+    if (!payload.username && !payload.password) {
+      setFieldError(passwordInput, createErr, "请至少填写用户名或密码");
+      passwordInput?.focus?.();
+      return;
+    }
+
+    saveBtn.disabled = true;
+    saveBtn.textContent = "正在保存…";
+    try {
+      const res = await nativeCall("create_login", payload);
+      if (res && res.ok) {
+        nameInput.value = "";
+        usernameInput.value = "";
+        passwordInput.value = "";
+        uriInput.value = "";
+        passwordInput.type = "password";
+        clearAllFieldErrors();
+        showToast("已保存到桌面端保险库");
+        navigate("vault");
+        refreshVaultList();
+      } else {
+        const msg = (res && res.message) || "保存失败，请检查桌面端后重试";
+        setFieldError(nameInput, createErr, msg);
+        showToast(msg);
+      }
+    } finally {
+      saveBtn.disabled = false;
+      saveBtn.textContent = "保存到保险库";
     }
   });
 
