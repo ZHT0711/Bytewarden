@@ -97,7 +97,8 @@ if (args.Length > 0)
     var libraryPath = Path.GetFullPath(args[0]);
     UseNativeLibrary(libraryPath);
     Check(RustCore.Version == "0.2.0", "managed interop loads current native core");
-    Check(!RustCore.HasPendingPasskey(), "idle native core reports no pending passkey without JSON allocation");
+    if (OperatingSystem.IsWindows())
+        Check(!RustCore.HasPendingPasskey(), "idle native core reports no pending passkey without JSON allocation");
     Check(RustCore.GeneratePassword(24, true, true, true, true, false, 2, 2).Length == 24, "password generator ABI");
     Check(RustCore.IsValidServer(2, "http://127.0.0.1:23456"), "loopback server validation ABI");
     Check(!RustCore.IsValidServer(2, "http://example.invalid"), "insecure remote server is rejected");

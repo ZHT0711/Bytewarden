@@ -561,6 +561,12 @@ impl CacheWrite {
             }
             return;
         }
+        if !self.new_marker {
+            // An older pending marker exists from a previous failed persistence; only a full
+            // snapshot rewrite can safely reconcile disk state and clear it.
+            persist_cached_vault_with_meta(meta, vault);
+            return;
+        }
         let Ok(encoded) = serde_json::to_vec(entry).map(Zeroizing::new) else {
             persist_cached_vault_with_meta(meta, vault);
             return;
@@ -1894,6 +1900,7 @@ fn vault_sync<T>(request_id: u64, project: impl FnOnce(&VaultOverview) -> T) -> 
                 }) {
                     session.unlock_data = None;
                     session.bump_epoch();
+                    snapshot.session_epoch = session.session_epoch;
                     pin::clear_session(session);
                 }
             }
@@ -2529,6 +2536,7 @@ fn write_vault(command: VaultWriteCommand, request_id: u64) -> Result<VaultMutat
                 }) {
                     session.unlock_data = None;
                     session.bump_epoch();
+                    snapshot.session_epoch = session.session_epoch;
                     pin::clear_session(session);
                 }
             }
