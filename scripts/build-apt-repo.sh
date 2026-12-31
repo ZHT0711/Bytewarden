@@ -65,9 +65,19 @@ mkdir -p "$repo_dir/pool/$suite" "$repo_dir/dists/$suite"
 repo_dir=$(cd "$repo_dir" && pwd)
 deb_dir=$(cd "$deb_dir" && pwd)
 
-# Copy incoming .deb packages into pool/<suite>/<prefix>/<pkg>/<pkg>_<version>_<arch>.deb
-copied=0
+# Validate every incoming .deb before copying any into pool/<suite>
+allowed_package="bytewarden-gpui"
+deb_files=()
 while IFS= read -r -d '' deb_file; do
+  deb_files+=("$deb_file")
+done < <(find "$deb_dir" -type f -name '*.deb' -print0 | sort -z)
+
+if [ "${#deb_files[@]}" -eq 0 ]; then
+  printf 'No .deb files found under %s\n' "$deb_dir" >&2
+  exit 1
+fi
+
+for deb_file in "${deb_files[@]}"; do
   pkg=$(dpkg-deb -f "$deb_file" Package)
   ver=$(dpkg-deb -f "$deb_file" Version)
   arch=$(dpkg-deb -f "$deb_file" Architecture)
@@ -76,6 +86,30 @@ while IFS= read -r -d '' deb_file; do
     printf 'Invalid deb control metadata in %s\n' "$deb_file" >&2
     exit 1
   fi
+
+  if [ "$pkg" != "$allowed_package" ]; then
+    printf 'Unexpected package name "%s" in %s (expected %s)\n' "$pkg" "$deb_file" "$allowed_package" >&2
+    exit 1
+  fi
+
+  arch_allowed=false
+  for allowed_arch in "${arches[@]}"; do
+    if [ "$arch" = "$allowed_arch" ]; then
+      arch_allowed=true
+      break
+    fi
+  done
+  if [ "$arch_allowed" != true ]; then
+    printf 'Unsupported architecture "%s" in %s (expected one of: %s)\n' "$arch" "$deb_file" "${arches[*]}" >&2
+    exit 1
+  fi
+done
+
+# Copy validated .deb packages into pool/<suite>/<prefix>/<pkg>/<pkg>_<version>_<arch>.deb
+for deb_file in "${deb_files[@]}"; do
+  pkg=$(dpkg-deb -f "$deb_file" Package)
+  ver=$(dpkg-deb -f "$deb_file" Version)
+  arch=$(dpkg-deb -f "$deb_file" Architecture)
 
   case "$pkg" in
     lib*) prefix="${pkg:0:4}" ;;
@@ -89,13 +123,7 @@ while IFS= read -r -d '' deb_file; do
   cp -f "$deb_file" "$target_file"
   chmod 644 "$target_file"
   printf 'Added %s (%s, %s) -> %s\n' "$pkg" "$ver" "$arch" "${target_file#"$repo_dir/"}"
-  copied=$((copied + 1))
-done < <(find "$deb_dir" -type f -name '*.deb' -print0 | sort -z)
-
-if [ "$copied" -eq 0 ]; then
-  printf 'No .deb files found under %s\n' "$deb_dir" >&2
-  exit 1
-fi
+done
 
 # Prune older versions per (Package, Architecture) in pool/<suite>
 python3 - "$repo_dir/pool/$suite" "$keep_versions" <<'PY'
