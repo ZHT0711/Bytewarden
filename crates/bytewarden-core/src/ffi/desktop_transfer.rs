@@ -1,6 +1,9 @@
 //! In-process typed adapter support for account-scoped sharing and backup.
 use super::desktop::{self, Error, Mutation, Request};
 use super::{export, sends};
+pub use crate::vault::importers::{
+    ImportFormat, ImportFormatInfo, ImportPreview, SUPPORTED_FORMATS as IMPORT_FORMATS,
+};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
@@ -124,6 +127,8 @@ pub enum ExportFormat {
     Csv,
     AccountJson,
     PasswordJson,
+    PlainZip,
+    PasswordZip,
 }
 
 impl Request {
@@ -199,14 +204,58 @@ impl Request {
     }
 
     pub fn import(self, account: &str, source: &Path, password: &str) -> Result<Mutation, Error> {
+        self.import_with_format(account, source, None, password)
+    }
+
+    pub fn import_with_format(
+        self,
+        account: &str,
+        source: &Path,
+        format: Option<ImportFormat>,
+        password: &str,
+    ) -> Result<Mutation, Error> {
         let account = desktop::checked_argument(account)?;
         let source = desktop::checked_argument(source.to_str().ok_or_else(Error::validation)?)?;
         let password = desktop::checked_argument(password)?;
         let account_id = uuid::Uuid::parse_str(account).map_err(|_| Error::validation())?;
-        let command =
-            export::import_command(account_id, source.into(), Zeroizing::new(password.into()))
-                .map_err(Error::from_code)?;
+        let command = export::import_command(
+            account_id,
+            source.into(),
+            format,
+            Zeroizing::new(password.into()),
+        )
+        .map_err(Error::from_code)?;
         self.write(command)
+    }
+
+    pub fn preview_import(
+        self,
+        account: &str,
+        source: &Path,
+        format: Option<ImportFormat>,
+        password: &str,
+    ) -> Result<ImportPreview, Error> {
+        let account = desktop::argument(account)?;
+        let source = desktop::argument(source.to_str().ok_or_else(Error::validation)?)?;
+        let fmt_str = format
+            .map(|f| {
+                serde_json::to_value(f)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        let fmt_arg = desktop::argument(&fmt_str)?;
+        let password = desktop::argument(password)?;
+        desktop::read(unsafe {
+            export::bw_vault_import_preview(
+                desktop::ptr(&account),
+                desktop::ptr(&source),
+                desktop::ptr(&fmt_arg),
+                desktop::ptr(&password),
+                self.raw(),
+            )
+        })
     }
 
     pub fn export(

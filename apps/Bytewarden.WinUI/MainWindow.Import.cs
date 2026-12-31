@@ -44,22 +44,50 @@ public sealed partial class MainWindow
 
     private async Task ConfirmVaultImportAsync(SettingsPage page, VaultAccount account, string source, CancellationTokenSource request)
     {
-        var csv = string.Equals(System.IO.Path.GetExtension(source), ".csv", StringComparison.OrdinalIgnoreCase);
+        var ext = System.IO.Path.GetExtension(source).TrimStart('.').ToLowerInvariant();
+        VaultImportFormatInfo[] formats;
+        try { formats = RustCore.ListImportFormats(); }
+        catch { formats = [new("bitwarden_json", "Bitwarden JSON", "json", true), new("bitwarden_csv", "Bitwarden CSV", "csv", false)]; }
+
+        var formatCombo = new ComboBox
+        {
+            Header = "导入来源格式",
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            DisplayMemberPath = nameof(VaultImportFormatInfo.Label),
+            ItemsSource = formats,
+            SelectedItem = formats.FirstOrDefault(f => string.Equals(f.Extension, ext, StringComparison.OrdinalIgnoreCase)) ?? formats[0],
+        };
         var password = new PasswordBox { Header = "导出文件密码（仅密码保护的 JSON 需要）", MaxLength = 1024 };
         var passwordControl = PasswordVisibility.WithToggle(password);
-        passwordControl.Visibility = csv ? Visibility.Collapsed : Visibility.Visible;
+        void SyncPasswordVisibility()
+        {
+            var selected = formatCombo.SelectedItem as VaultImportFormatInfo;
+            var supportsPw = selected?.SupportsPassword ?? false;
+            passwordControl.Visibility = supportsPw ? Visibility.Visible : Visibility.Collapsed;
+            if (!supportsPw) password.Password = string.Empty;
+        }
+        SyncPasswordVisibility();
         var notice = new TextBlock { TextWrapping = TextWrapping.Wrap };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetLiveSetting(notice, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
         var panel = new StackPanel { Spacing = 10, MaxWidth = 425, Children =
         {
             new TextBlock { Text = $"将「{System.IO.Path.GetFileName(source)}」导入 {account.Email} · {account.ServerLabel} 的个人保险库。导入会新增条目和文件夹，不覆盖旧条目，重复导入会产生副本。", TextWrapping = TextWrapping.Wrap },
+            formatCombo,
             passwordControl,
-            new TextBlock { Text = "仅支持个人 Bitwarden JSON / CSV，不支持组织或其他产品的 CSV。CSV 只保留登录、安全笔记及其字段文本；同名文件夹会合并。", TextWrapping = TextWrapping.Wrap },
+            new TextBlock { Text = "支持 Bitwarden JSON / CSV 以及 Chrome/Edge/Brave、Firefox、Safari、1Password、LastPass、KeePassXC、Dashlane、Proton Pass 导出文件。提交前将先在本地校验并预览条目数。", TextWrapping = TextWrapping.Wrap },
             notice
         } };
-        var dialog = new ContentDialog { XamlRoot = NavView.XamlRoot, Title = "确认导入 Bitwarden JSON / CSV", Content = panel,
-            PrimaryButtonText = "导入", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+        var dialog = new ContentDialog { XamlRoot = NavView.XamlRoot, Title = "确认导入个人保险库", Content = panel,
+            PrimaryButtonText = "预览并导入", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
         var running = false;
+        var previewConfirmed = false;
+        formatCombo.SelectionChanged += (_, _) =>
+        {
+            previewConfirmed = false;
+            dialog.PrimaryButtonText = "预览并导入";
+            notice.Text = string.Empty;
+            SyncPasswordVisibility();
+        };
         dialog.Closing += (_, args) => { if (running) { args.Cancel = true; request.Cancel(); } };
         using var cancellation = request.Token.Register(() => DispatcherQueue.TryEnqueue(() =>
         {
@@ -70,17 +98,37 @@ public sealed partial class MainWindow
         {
             args.Cancel = true;
             if (running || request.IsCancellationRequested) return;
+            var selected = formatCombo.SelectedItem as VaultImportFormatInfo ?? formats[0];
             running = true;
-            var entered = password.Password;
-            password.Password = string.Empty;
-            dialog.IsPrimaryButtonEnabled = password.IsEnabled = false;
-            notice.Text = "正在检查文件并加密，随后提交到服务器…";
+            var entered = selected.SupportsPassword ? password.Password : string.Empty;
+            dialog.IsPrimaryButtonEnabled = password.IsEnabled = formatCombo.IsEnabled = false;
             var completed = false;
             try
             {
-                await Task.Run(() => RustCore.ImportVault(account.Id, source, entered, request.Token), request.Token);
-                completed = true;
-                if (!_closed) page.ReportVaultExport("导入已完成，已同步并确认新增条目和文件夹。");
+                if (!previewConfirmed)
+                {
+                    notice.Text = "正在本地解析并预览导入文件（不发送网络请求）…";
+                    var preview = await Task.Run(() => RustCore.PreviewImportVault(account.Id, source, selected.Id, entered, request.Token), request.Token);
+                    var warningText = preview.Warnings.Length > 0 ? $"\n提示：{string.Join("；", preview.Warnings)}" : string.Empty;
+                    if (!preview.WithinImportLimits)
+                    {
+                        notice.Text = $"本地预览：条目 {preview.Items}、文件夹 {preview.Folders}、跳过 {preview.Skipped}。文件为空或超出本客户端导入上限（7000 条 / 32 MiB），无法导入。{warningText}";
+                    }
+                    else
+                    {
+                        previewConfirmed = true;
+                        dialog.PrimaryButtonText = "确认导入";
+                        notice.Text = $"本地预览完成：将导入 {preview.Items} 个条目、{preview.Folders} 个文件夹（跳过 {preview.Skipped} 项）。再次点击「确认导入」即可加密并提交。{warningText}";
+                    }
+                }
+                else
+                {
+                    password.Password = string.Empty;
+                    notice.Text = "正在检查文件并加密，随后提交到服务器…";
+                    await Task.Run(() => RustCore.ImportVaultWithFormat(account.Id, source, selected.Id, entered, request.Token), request.Token);
+                    completed = true;
+                    if (!_closed) page.ReportVaultExport("导入已完成，已同步并确认新增条目和文件夹。");
+                }
             }
             catch (OperationCanceledException) { }
             catch (VaultException error)
@@ -111,7 +159,7 @@ public sealed partial class MainWindow
                 if (!_closed)
                 {
                     if (completed || request.IsCancellationRequested) dialog.Hide();
-                    else dialog.IsPrimaryButtonEnabled = password.IsEnabled = true;
+                    else dialog.IsPrimaryButtonEnabled = password.IsEnabled = formatCombo.IsEnabled = true;
                 }
             }
         };

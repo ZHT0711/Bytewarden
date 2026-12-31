@@ -17,11 +17,11 @@ Bytewarden is an unofficial, Bitwarden-compatible desktop client with a Rust cor
 
 ## What works in the preview
 
-- **Sign-in and accounts:** Master-password login against the US or EU cloud or a self-hosted server, with authenticator, email or YubiKey two-step login. Switch between up to five isolated accounts. Optional remembered two-step tokens are protected with Windows DPAPI. Plain HTTP is allowed only for loopback servers.
+- **Sign-in and accounts:** Master-password, Login with Device, and Enterprise SSO (PKCE S256) login against the US or EU cloud or a self-hosted server, with authenticator, email, YubiKey, Duo, Organization Duo, and browser-based WebAuthn two-step login. Switch between up to five isolated accounts. Optional remembered two-step tokens are protected with OS credential storage. Plain HTTP is allowed only for loopback servers.
 - **Vault browsing and editing:** Browse the eight SDK item types, favorites, archive, trash and nested folders. Search names and displayed subtitles by multiple terms or quoted phrases; no secrets are decrypted for search. Create and edit items, move them in bulk, and manage their lifecycle. Folder rename and deletion do not cascade to unselected descendants.
 - **Sync and offline access:** The Rust core decrypts details on demand, enforces master-password reprompts and honors password visibility permissions. Windows DPAPI protects server-encrypted snapshots at rest. The app starts locked; offline snapshots remain read-only until a successful sync. Windows Hello can unlock a local vault but does not replace server authentication or item reprompts.
 - **Windows integration:** Adaptive list/detail layouts, light and dark themes, keyboard shortcuts, optional startup and tray behavior, and per-account vault timeout policies. The app attempts to clear only the clipboard content it owns; busy or forcibly terminated processes can prevent clearing.
-- **Vault tools:** SDK password and passphrase generation, offline TOTP, encrypted attachments, text and file Send, and personal vault import/export in Bitwarden JSON and CSV. CSV cannot preserve all item data; prefer password-protected JSON for backups. Backups produced by this client do not include attachment files, trash or organization vaults.
+- **Vault tools:** SDK password, passphrase, and local username generation plus zeroizing forwarded email alias clients (SimpleLogin, Addy.io, Fastmail, Firefox Relay, DuckDuckGo, ForwardEmail), offline TOTP, encrypted attachments, text and file Send, personal vault export in Bitwarden JSON, CSV, and plaintext/AES-256 encrypted ZIP (including personal attachments), and multi-format import (Bitwarden JSON/CSV plus Chrome/Edge/Brave, Firefox, Safari, 1Password, LastPass, KeePassXC, Dashlane, and Proton Pass) with local dry-run preview. JSON/CSV exports omit attachments; ZIP exports include personal attachments. Backups do not include trash or organization vaults.
 - **Passkeys:** View metadata for saved passkeys. The experimental Windows provider still needs end-to-end validation on real websites. Passkey private material is not returned to the WinUI detail view.
 
 ## Project layout and scope
@@ -35,7 +35,7 @@ Bytewarden is an unofficial, Bitwarden-compatible desktop client with a Rust cor
 | [`tests`](tests) | Managed checks, native interop and the local synthetic fixture server |
 | [`scripts`](scripts) | Build, UI acceptance and performance tooling |
 
-The current comparison baseline is Bitwarden Desktop 2026.11.0. This does not imply full parity: SSO, Duo/WebAuthn login, V2 login and reprompts, live cloud and organization testing, and Firefox integration remain open. See the [desktop parity matrix](docs/PARITY.md) and [performance notes](docs/PERFORMANCE.md) (Chinese) for details and test limits. The upstream Rust SDK is pinned to `56c7617b23501af70221094cdee59e10b2a9d8d2`; see [third-party notices](THIRD_PARTY_NOTICES.md).
+The current comparison baseline is Bitwarden Desktop 2026.11.0. This does not imply full parity: V2 login and reprompts, live cloud and organization testing, and Firefox integration remain open. See the [desktop parity matrix](docs/PARITY.md) and [performance notes](docs/PERFORMANCE.md) (Chinese) for details and test limits. The upstream Rust SDK is pinned to `56c7617b23501af70221094cdee59e10b2a9d8d2`; see [third-party notices](THIRD_PARTY_NOTICES.md).
 
 ## Build and run on Windows x64
 

@@ -71,6 +71,8 @@ fn account_cleanup_zeros_username_inputs_kept_alive_by_ime_or_hidden_frames(
             fields.email.clone(),
             fields.domain.clone(),
             fields.website.clone(),
+            fields.forwarder_api_key.clone(),
+            fields.forwarder_base_url.clone(),
         ];
         for input in &retained {
             input.update(cx, |input, cx| {
@@ -84,5 +86,21 @@ fn account_cleanup_zeros_username_inputs_kept_alive_by_ime_or_hidden_frames(
                 .iter()
                 .all(|input| input.read(cx).value().is_empty())
         );
+    });
+}
+
+#[gpui::test]
+fn forwarded_mode_never_auto_schedules_generation_on_edits(gpui: &mut TestAppContext) {
+    let (view, cx) = crate::workflow_tests::window(gpui);
+    view.update(cx, |view, cx| {
+        crate::workflow_tests::ready(view);
+        view.page = Page::Generator;
+        view.generator.username = true;
+        view.generator.username_kind = UsernameKind::Forwarded;
+        view.ensure_username_fields(cx);
+        view.schedule_generation(cx);
+        assert!(view.generator.regeneration.is_none());
+        assert!(view.generator.worker.is_none());
+        assert!(view.generator.request.is_none());
     });
 }

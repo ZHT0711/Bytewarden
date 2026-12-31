@@ -18,7 +18,7 @@ async fn prepare_one(
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("synthetic.json");
     std::fs::write(&file, serde_json::to_vec(doc).unwrap()).unwrap();
-    let body = import::prepare(cache, client, &file, PASSWORD, request).await?;
+    let body = import::prepare(cache, client, &file, None, PASSWORD, request).await?;
     let models = body.ciphers.unwrap();
     assert_eq!(models.len(), 1);
     let mut row = serde_json::to_value(&models[0]).unwrap();
@@ -93,7 +93,7 @@ async fn verify_ssh_json(blob: bool) {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("export.json");
         cache
-            .export_personal(&client, format, &file, request)
+            .export_personal(&client, "https://api.bitwarden.com", format, &file, request)
             .await
             .unwrap();
         let doc: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();

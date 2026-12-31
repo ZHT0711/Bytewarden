@@ -31,6 +31,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod auth_status_tests;
+mod browser_auth;
 pub mod desktop;
 mod desktop_transfer;
 mod export;
@@ -74,7 +75,9 @@ const AUTH_REJECTED: u32 = 13;
 const TWO_FACTOR_MASK_SHIFT: u32 = 8;
 const TWO_FACTOR_AUTHENTICATOR: u32 = 1 << 0;
 const TWO_FACTOR_EMAIL: u32 = 1 << 1;
+const TWO_FACTOR_DUO: u32 = 1 << 2;
 const TWO_FACTOR_YUBIKEY: u32 = 1 << 3;
+const TWO_FACTOR_ORGANIZATION_DUO: u32 = 1 << 6;
 const TWO_FACTOR_WEBAUTHN: u32 = 1 << 7;
 
 const SESSION_SIGNED_OUT: u8 = 0;
@@ -108,6 +111,7 @@ pub(super) struct AuthSession {
     open_detail: Option<OpenDetail>,
     offline_only: bool,
     send_write_uncertain: bool,
+    two_factor_challenge: Option<browser_auth::TwoFactorChallengeData>,
     #[cfg(any(windows, unix))]
     pin_enrollment: Option<pin::PinEnrollment>,
     #[cfg(any(windows, unix))]
@@ -288,6 +292,7 @@ pub(super) fn restore_persisted_sessions(limit: usize) -> Vec<AuthSession> {
                 open_detail: None,
                 offline_only,
                 send_write_uncertain: false,
+                two_factor_challenge: None,
                 pin_enrollment: None,
                 restored_tokens,
             })
@@ -708,6 +713,7 @@ fn auth_client_for_server<'a>(
             open_detail: None,
             offline_only: false,
             send_write_uncertain: false,
+            two_factor_challenge: None,
             #[cfg(any(windows, unix))]
             pin_enrollment: None,
             #[cfg(any(windows, unix))]
@@ -733,7 +739,10 @@ fn two_factor_provider(value: u32) -> Option<TwoFactorProvider> {
     match value {
         0 => Some(TwoFactorProvider::Authenticator),
         1 => Some(TwoFactorProvider::Email),
+        2 => Some(TwoFactorProvider::Duo),
         3 => Some(TwoFactorProvider::Yubikey),
+        6 => Some(TwoFactorProvider::OrganizationDuo),
+        7 => Some(TwoFactorProvider::WebAuthn),
         _ => None,
     }
 }
@@ -748,8 +757,14 @@ fn advertised_two_factor_methods(
     if response.email.is_some() {
         methods |= TWO_FACTOR_EMAIL;
     }
+    if response.duo.is_some() {
+        methods |= TWO_FACTOR_DUO;
+    }
     if response.yubi_key.is_some() {
         methods |= TWO_FACTOR_YUBIKEY;
+    }
+    if response.organization_duo.is_some() {
+        methods |= TWO_FACTOR_ORGANIZATION_DUO;
     }
     if response.web_authn.is_some() {
         methods |= TWO_FACTOR_WEBAUTHN;
@@ -952,7 +967,7 @@ fn generator() -> &'static GeneratorClient {
     GENERATOR.get_or_init(|| Client::new(None).generator())
 }
 
-fn risk_client() -> &'static Client {
+pub(crate) fn risk_client() -> &'static Client {
     // Shared credential-free client for zxcvbn strength & k-anonymity HIBP range checks.
     RISK_CLIENT.get_or_init(|| Client::new(None))
 }
@@ -1212,6 +1227,7 @@ pub unsafe extern "C" fn bw_auth_login_with_remember(
                             .pending
                             .take()
                             .expect("successful login has a client");
+                        authenticated.two_factor_challenge = None;
                         authenticated.unlock_data = unlock_data;
                         authenticated.state = SESSION_UNLOCKED;
                         #[cfg(any(windows, unix))]
@@ -1224,8 +1240,13 @@ pub unsafe extern "C" fn bw_auth_login_with_remember(
                             return AUTH_CANCELLED;
                         }
                         session.activate(authenticated);
-                    } else if response.two_factor.is_some() {
+                    } else if let Some(providers) = response.two_factor.as_ref() {
                         remembered_two_factor::clear(&remember_identity);
+                        if let Some(pending) = session.pending.as_mut() {
+                            pending.two_factor_challenge = Some(
+                                browser_auth::TwoFactorChallengeData::from_providers(providers),
+                            );
+                        }
                     }
                     login_status(Ok(response))
                 }
@@ -1953,6 +1974,7 @@ enum VaultWriteCommand {
     Import {
         account_id: uuid::Uuid,
         source: String,
+        format: Option<crate::vault::importers::ImportFormat>,
         password: Zeroizing<String>,
     },
     Action {
@@ -2077,8 +2099,16 @@ fn write_vault(command: VaultWriteCommand, request_id: u64) -> Result<VaultMutat
                         .await
                     }
                     VaultWriteCommand::Import {
-                        source, password, ..
-                    } => Box::pin(export::import(session, &source, &password, request_id)).await,
+                        source,
+                        format,
+                        password,
+                        ..
+                    } => {
+                        Box::pin(export::import(
+                            session, &source, format, &password, request_id,
+                        ))
+                        .await
+                    }
                     VaultWriteCommand::Action {
                         id,
                         action,
@@ -2692,7 +2722,7 @@ mod tests {
             super::bw_auth_login(
                 email.as_ptr(),
                 password.as_ptr(),
-                2,
+                99,
                 token.as_ptr(),
                 0,
                 server_url.as_ptr(),
@@ -2936,6 +2966,7 @@ mod tests {
                 open_detail: None,
                 offline_only: false,
                 send_write_uncertain: false,
+                two_factor_challenge: None,
                 #[cfg(any(windows, unix))]
                 pin_enrollment: None,
                 #[cfg(any(windows, unix))]
