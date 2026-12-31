@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 
@@ -5,14 +6,18 @@ namespace Bytewarden.WinUI.Interop;
 
 internal static partial class RustCore
 {
-    [DllImport(LibraryName, EntryPoint = "bw_folder_create", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr FolderCreateNative(IntPtr name, ulong requestId);
-    [DllImport(LibraryName, EntryPoint = "bw_folder_rename", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr FolderRenameNative(IntPtr id, IntPtr name, ulong requestId);
-    [DllImport(LibraryName, EntryPoint = "bw_folders_delete", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr FoldersDeleteNative(IntPtr ids, ulong requestId);
-    [DllImport(LibraryName, EntryPoint = "bw_vault_move_items", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr VaultMoveItemsNative(IntPtr data, ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_folder_create")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr FolderCreateNative(IntPtr name, ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_folder_rename")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr FolderRenameNative(IntPtr id, IntPtr name, ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_folders_delete")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr FoldersDeleteNative(IntPtr ids, ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_vault_move_items")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr VaultMoveItemsNative(IntPtr data, ulong requestId);
 
     internal static VaultMutationResult CreateFolder(string name, CancellationToken token)
     {

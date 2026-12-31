@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 
@@ -41,18 +42,24 @@ internal sealed record VaultAccountTimeout(string Id, bool LogOut);
 
 internal static partial class RustCore
 {
-    [DllImport(LibraryName, EntryPoint = "bw_auth_accounts", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr AccountsNative();
-    [DllImport(LibraryName, EntryPoint = "bw_auth_switch_account", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr SwitchAccountNative(IntPtr id);
-    [DllImport(LibraryName, EntryPoint = "bw_auth_cancel_login", CallingConvention = CallingConvention.Cdecl)]
-    private static extern void CancelLoginNative();
-    [DllImport(LibraryName, EntryPoint = "bw_auth_logout_all", CallingConvention = CallingConvention.Cdecl)]
-    private static extern byte LogoutAllNative();
-    [DllImport(LibraryName, EntryPoint = "bw_auth_shutdown", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void Shutdown();
-    [DllImport(LibraryName, EntryPoint = "bw_auth_apply_timeouts", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr ApplyTimeoutsNative(IntPtr actions, byte interrupt);
+    [LibraryImport(LibraryName, EntryPoint = "bw_auth_accounts")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr AccountsNative();
+    [LibraryImport(LibraryName, EntryPoint = "bw_auth_switch_account")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr SwitchAccountNative(IntPtr id);
+    [LibraryImport(LibraryName, EntryPoint = "bw_auth_cancel_login")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial void CancelLoginNative();
+    [LibraryImport(LibraryName, EntryPoint = "bw_auth_logout_all")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial byte LogoutAllNative();
+    [LibraryImport(LibraryName, EntryPoint = "bw_auth_shutdown")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void Shutdown();
+    [LibraryImport(LibraryName, EntryPoint = "bw_auth_apply_timeouts")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr ApplyTimeoutsNative(IntPtr actions, byte interrupt);
 
     internal static VaultAccount[] GetAccounts() => ReadJson<VaultAccount[]>(AccountsNative());
 

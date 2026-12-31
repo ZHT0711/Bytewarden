@@ -34,7 +34,7 @@ internal static class ClipboardClearTransaction
     internal static TimeSpan RetryDelay(int attempt) => TimeSpan.FromMilliseconds(attempt < 12 ? 250 : 1000);
 }
 
-internal sealed class NativeClipboardClearAccess : IClipboardClearAccess
+internal sealed partial class NativeClipboardClearAccess : IClipboardClearAccess
 {
     internal const string OwnershipFormat = "Bytewarden.ClipboardOwner";
     private static readonly uint OwnerFormat = RegisterClipboardFormat(OwnershipFormat);
@@ -74,15 +74,15 @@ internal sealed class NativeClipboardClearAccess : IClipboardClearAccess
         finally { Close(); }
     }
 
-    [DllImport("user32.dll")] private static extern uint GetClipboardSequenceNumber();
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)] private static extern bool OpenClipboard(IntPtr owner);
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)] private static extern bool CloseClipboard();
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)] private static extern bool EmptyClipboard();
-    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern uint RegisterClipboardFormat(string format);
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)] private static extern bool IsClipboardFormatAvailable(uint format);
+    [LibraryImport("user32.dll")] private static partial uint GetClipboardSequenceNumber();
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)] private static partial bool OpenClipboard(IntPtr owner);
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)] private static partial bool CloseClipboard();
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)] private static partial bool EmptyClipboard();
+    [LibraryImport("user32.dll")] private static partial uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [LibraryImport("user32.dll", EntryPoint = "RegisterClipboardFormatW", StringMarshalling = StringMarshalling.Utf16)] private static partial uint RegisterClipboardFormat(string format);
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)] private static partial bool IsClipboardFormatAvailable(uint format);
 }

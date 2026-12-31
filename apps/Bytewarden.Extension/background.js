@@ -367,16 +367,72 @@ function setupContextMenus() {
     .catch(() => {});
 }
 
+let errorBadgeTimer = null;
+
+async function showErrorBadge() {
+  const generation = bridgeGeneration;
+  try {
+    clearTimeout(errorBadgeTimer);
+    if (browser.action && browser.action.setBadgeBackgroundColor) {
+      await browser.action.setBadgeBackgroundColor({ color: "#DC2626" });
+    }
+    if (browser.action && browser.action.setBadgeTextColor) {
+      await browser.action.setBadgeTextColor({ color: "#FFFFFF" });
+    }
+    if (browser.action && browser.action.setBadgeText) {
+      await browser.action.setBadgeText({ text: "!" });
+    }
+    errorBadgeTimer = setTimeout(() => {
+      errorBadgeTimer = null;
+      if (generation === bridgeGeneration) {
+        updateBadgeForActiveTab();
+      }
+    }, 3000);
+  } catch {}
+}
+
+async function notifyTabError(tabId, frameId, message) {
+  const text = message || "Bytewarden 操作失败";
+  if (tabId != null) {
+    const opts = { frameId: Number.isInteger(frameId) && frameId >= 0 ? frameId : 0 };
+    const delivered = await Promise.resolve(
+      browser.tabs.sendMessage(tabId, { type: "bw:show_toast", message: text, isError: true }, opts)
+    ).catch(() => null);
+    if (delivered && delivered.ok) return;
+    if (opts.frameId !== 0) {
+      const topDelivered = await Promise.resolve(
+        browser.tabs.sendMessage(tabId, { type: "bw:show_toast", message: text, isError: true }, { frameId: 0 })
+      ).catch(() => null);
+      if (topDelivered && topDelivered.ok) return;
+    }
+  }
+  await showErrorBadge();
+}
+
 browser.contextMenus.onClicked.addListener(async (info, tab) => {
   if (!tab || tab.id == null) return;
   if (info.menuItemId === "bw-lock-now") {
-    await sendNative("lock_vault", {});
+    const res = await sendNative("lock_vault", {});
+    if (!res || !res.ok) {
+      await notifyTabError(tab.id, 0, (res && res.message) || "锁定保险库失败，请检查桌面端连接");
+    }
     return;
   }
   if (info.menuItemId === "bw-generate-fill") {
     const generation = bridgeGeneration;
     const target = await prepareFill(tab.id, info.frameId, info.frameUrl || tab.url || "");
-    if (!target || !bridgeScopeIsCurrent(generation, false)) return;
+    if (!target) {
+      await notifyTabError(tab.id, info.frameId, "仅支持在 HTTPS 页面或同源框架中填入密码");
+      return;
+    }
+    if (!bridgeScopeIsCurrent(generation, false)) {
+      await notifyTabError(
+        tab.id,
+        info.frameId,
+        bridgeState.enabled === false ? "桌面端已关闭浏览器联动，请在桌面端设置中开启" : "Bytewarden 桌面端尚未运行"
+      );
+      return;
+    }
     const { expectedOrigin, ticket, opts } = target;
     const gen = await sendNative("generate_password", {
       length: 20,
@@ -385,14 +441,26 @@ browser.contextMenus.onClicked.addListener(async (info, tab) => {
       numbers: true,
       symbols: true,
     });
-    if (bridgeScopeIsCurrent(generation, false) && gen && gen.ok && gen.data && gen.data.value) {
-      await Promise.resolve(
-        browser.tabs.sendMessage(
-          tab.id,
-          { type: "bw:fill_generated_password", password: gen.data.value, expectedOrigin, ticket },
-          opts
-        )
-      ).catch(() => null);
+    if (!bridgeScopeIsCurrent(generation, false)) return;
+    if (!gen || !gen.ok || !gen.data || !gen.data.value) {
+      await notifyTabError(tab.id, info.frameId, (gen && gen.message) || "生成密码失败，请检查桌面端连接");
+      return;
+    }
+    const filled = await Promise.resolve(
+      browser.tabs.sendMessage(
+        tab.id,
+        { type: "bw:fill_generated_password", password: gen.data.value, expectedOrigin, ticket },
+        opts
+      )
+    ).catch(() => null);
+    if (!filled || !filled.ok) {
+      await notifyTabError(
+        tab.id,
+        info.frameId,
+        filled && filled.error === "noPasswordField"
+          ? "请先点选网页中的密码框，再生成密码"
+          : "目标页面已变更或无法填入密码"
+      );
     }
     return;
   }
@@ -404,35 +472,68 @@ browser.contextMenus.onClicked.addListener(async (info, tab) => {
 async function quickFill(tabId, frameId, url) {
   let generation = bridgeGeneration;
   const target = await prepareFill(tabId, frameId, url);
-  if (!target || !bridgeScopeIsCurrent(generation, false)) return;
+  if (!target) {
+    await notifyTabError(tabId, frameId, "仅支持在 HTTPS 页面或同源框架中自动填充");
+    return;
+  }
+  if (!bridgeScopeIsCurrent(generation, false)) {
+    await notifyTabError(
+      tabId,
+      frameId,
+      bridgeState.enabled === false ? "桌面端已关闭浏览器联动，请在桌面端设置中开启" : "Bytewarden 桌面端尚未运行"
+    );
+    return;
+  }
   if (bridgeState.session !== "unlocked") {
     const account = bridgeState.accountId;
     if (bridgeState.session !== "locked" || !bridgeState.helloEnabled || !account) {
-      await sendNative("focus_desktop", {});
+      const focused = await sendNative("focus_desktop", {});
+      if (!focused || !focused.ok) {
+        await notifyTabError(tabId, frameId, (focused && focused.message) || "请先在桌面端解锁 Bytewarden");
+      }
       return;
     }
     const result = await sendNative("unlock_hello", { fillUrl: url });
-    if (!result?.ok || result.data?.accountId !== account || result.data.session !== "unlocked") return;
+    if (!result?.ok || result.data?.accountId !== account || result.data.session !== "unlocked") {
+      await notifyTabError(tabId, frameId, (result && result.message) || "生物识别解锁已取消或失败");
+      return;
+    }
     // The desktop can broadcast the unlock before its RPC response. Allow only that transition.
     const { helloTicket, fillItem, ...status } = result.data;
     if (generation === bridgeGeneration) applyBridgeState(status);
     if (!bridgeScopeIsCurrent(generation + 1) || bridgeState.accountId !== account) return;
     generation = bridgeGeneration;
     if (helloTicket && fillItem) {
-      await fillCredentialsInTab(tabId, frameId, fillItem, url, target, helloTicket);
+      const filled = await fillCredentialsInTab(tabId, frameId, fillItem, url, target, helloTicket);
+      if (!filled || !filled.ok) {
+        await notifyTabError(tabId, frameId, (filled && filled.message) || "自动填充失败");
+      }
       return;
     }
   }
   const list = await sendNative("query_logins", { url, query: "", limit: 5 });
-  if (!bridgeScopeIsCurrent(generation) || !list?.ok) return;
+  if (!bridgeScopeIsCurrent(generation)) return;
+  if (!list?.ok) {
+    await notifyTabError(tabId, frameId, (list && list.message) || "查询匹配登录项失败");
+    return;
+  }
   const matches = list.data?.tabMatches || [];
   if (matches.length === 1) {
-    await fillCredentialsInTab(tabId, frameId, matches[0].id, url, target);
+    const filled = await fillCredentialsInTab(tabId, frameId, matches[0].id, url, target);
+    if (!filled || !filled.ok) {
+      await notifyTabError(tabId, frameId, (filled && filled.message) || "自动填充失败");
+    }
   } else if (matches.length > 1) {
-    await browser.tabs.sendMessage(tabId, { type: "bw:choose_login", expectedOrigin: target.expectedOrigin,
+    const chosen = await browser.tabs.sendMessage(tabId, { type: "bw:choose_login", expectedOrigin: target.expectedOrigin,
       ticket: target.ticket }, target.opts).catch(() => null);
+    if (!chosen || !chosen.ok) {
+      await notifyTabError(tabId, frameId, "当前页面未找到可填充的登录输入框");
+    }
   } else {
-    await sendNative("focus_desktop", {});
+    const focused = await sendNative("focus_desktop", {});
+    if (!focused || !focused.ok) {
+      await notifyTabError(tabId, frameId, "当前网站暂无匹配的登录项");
+    }
   }
 }
 
@@ -599,23 +700,35 @@ function handleRuntimeMessage(msg, sender) {
       }
       // Both writes wait for the user to allow them in the desktop dialog,
       // so they get the same patience as a Windows Hello prompt.
-      if (entry.mode === "update" && entry.existingId) {
-        const updatePayload = {
-          id: entry.existingId,
-          password: entry.password,
-          tabUrl: entry.url,
-        };
-        clearPendingSaveForTab(tabId);
-        return sendNative("update_login_password", updatePayload, 120000);
+      if (entry.saving) {
+        return Promise.resolve({ ok: false, message: "正在等待桌面端确认…" });
       }
-      const payload = {
-        name: entry.name,
-        username: entry.username,
-        password: entry.password,
-        uri: entry.url,
-      };
-      clearPendingSaveForTab(tabId);
-      return sendNative("create_login", payload, 120000);
+      entry.saving = true;
+      const rpc = entry.mode === "update" && entry.existingId
+        ? sendNative("update_login_password", {
+            id: entry.existingId,
+            password: entry.password,
+            tabUrl: entry.url,
+          }, 120000)
+        : sendNative("create_login", {
+            name: entry.name,
+            username: entry.username,
+            password: entry.password,
+            uri: entry.url,
+          }, 120000);
+      return rpc.then((res) => {
+        entry.saving = false;
+        if (res && res.ok) {
+          if (pendingSaveByTab.get(tabId) === entry) {
+            clearPendingSaveForTab(tabId);
+          }
+        } else if (!bridgeScopeIsCurrent(entry.generation)) {
+          if (pendingSaveByTab.get(tabId) === entry) {
+            clearPendingSaveForTab(tabId);
+          }
+        }
+        return res || { ok: false, message: "保存失败，请重试" };
+      });
     }
 
     case "bw:dismiss_save_banner": {
@@ -629,7 +742,7 @@ function handleRuntimeMessage(msg, sender) {
       if (!bridgeState.desktopRunning || bridgeState.session === "offline") {
         return Promise.resolve({ ok: true, state: bridgeState, matches: [] });
       }
-      if (bridgeState.session !== "unlocked") {
+      if (!bridgeState.enabled || bridgeState.session !== "unlocked") {
         return Promise.resolve({ ok: true, state: bridgeState, matches: [] });
       }
       const generation = bridgeGeneration;

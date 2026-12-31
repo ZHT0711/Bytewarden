@@ -1,15 +1,19 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Bytewarden.WinUI.Interop;
 
 internal static partial class RustCore
 {
-    [DllImport(LibraryName, EntryPoint = "bw_hello_enable_for_window", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr HelloEnableNative(IntPtr account, IntPtr password, ulong windowId, ulong requestId);
-    [DllImport(LibraryName, EntryPoint = "bw_hello_disable", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr HelloDisableNative(IntPtr account);
-    [DllImport(LibraryName, EntryPoint = "bw_hello_unlock_for_window", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr HelloUnlockNative(IntPtr account, ulong windowId, ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_hello_enable_for_window")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr HelloEnableNative(IntPtr account, IntPtr password, ulong windowId, ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_hello_disable")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr HelloDisableNative(IntPtr account);
+    [LibraryImport(LibraryName, EntryPoint = "bw_hello_unlock_for_window")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr HelloUnlockNative(IntPtr account, ulong windowId, ulong requestId);
 
     internal static void EnableHello(string account, string password, CancellationToken token, ulong windowId = 0)
     {

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -42,8 +43,9 @@ internal static partial class RustCore
         public override string ToString() => Operation;
     }
 
-    [DllImport(LibraryName, EntryPoint = "bw_send_command", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr SendCommandNative(IntPtr command, ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_send_command")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr SendCommandNative(IntPtr command, ulong requestId);
 
     internal static SendOverview ListSends(string account, CancellationToken token) =>
         RunSend<SendOverview>(account, new("list"), token);

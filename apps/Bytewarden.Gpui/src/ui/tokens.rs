@@ -2,9 +2,7 @@
 //! Keeping spacing, radii, typography, icon glyphs, and sizes centralized
 //! ensures visual consistency and prevents magic numbers across views.
 
-#[allow(dead_code)]
 pub mod space {
-    pub const XS: f32 = 4.;
     pub const S: f32 = 8.;
     pub const M: f32 = 12.;
     pub const L: f32 = 16.;
@@ -12,7 +10,6 @@ pub mod space {
     pub const XXL: f32 = 32.;
 }
 
-#[allow(dead_code)]
 pub mod radius {
     pub const SM: f32 = 5.;
     pub const CONTROL: f32 = 6.;
@@ -21,25 +18,21 @@ pub mod radius {
     pub const PILL: f32 = 999.;
 }
 
-#[allow(dead_code)]
 pub mod font {
     pub const MICRO: f32 = 11.;
     pub const CAPTION: f32 = 12.;
     pub const BODY: f32 = 13.;
     pub const BODY_LG: f32 = 16.;
     pub const SUBTITLE: f32 = 20.;
-    pub const TITLE: f32 = 26.;
     pub const TOTP: f32 = 18.;
 }
 
-#[allow(dead_code)]
 pub mod size {
     pub const PANE_HEADER: f32 = 48.;
     pub const SPLITTER: f32 = 1.;
     pub const DETAIL_MIN: f32 = 320.;
     pub const TITLEBAR: f32 = 32.;
     pub const CONTROL: f32 = 32.;
-    pub const CONTROL_SM: f32 = 26.;
     pub const ICON_BTN: f32 = 28.;
     pub const ROW: f32 = 60.;
     pub const FAVICON: f32 = 32.;
@@ -92,7 +85,6 @@ pub mod family {
 }
 
 /// Segoe Fluent Icons glyphs used across Bytewarden GPUI.
-#[allow(dead_code)]
 pub mod glyph {
     pub const MENU: &str = "\u{e700}";
     pub const BACK: &str = "\u{e72b}";
@@ -140,7 +132,6 @@ pub mod glyph {
     pub const CLOCK: &str = "\u{e823}";
     pub const HISTORY: &str = "\u{e81c}";
     pub const SPARKLE: &str = "\u{e734}";
-    pub const CLOUD_OFF: &str = "\u{e753}";
     pub const LETTER: &str = "\u{e8d2}";
     pub const MAIL: &str = "\u{e715}";
     pub const GRID: &str = "\u{f0e2}";
@@ -200,7 +191,6 @@ pub fn portable_icon(code: &str) -> &str {
         "\u{e896}" => "\u{f019}",
         "\u{e823}" => "\u{f017}",
         "\u{e81c}" => "\u{f1da}",
-        "\u{e753}" => "\u{f0c2}",
         "\u{e765}" => "\u{f11c}",
         "\u{e790}" => "\u{f53f}",
         "\u{e8b5}" => "\u{f56e}",
