@@ -419,7 +419,7 @@ mod tests {
             .await
             .unwrap();
             let overview = cache.overview().unwrap();
-            let serialized = serde_json::to_value(overview).unwrap();
+            let serialized = serde_json::to_value(&overview).unwrap();
             assert!(serialized["items"][0].get("fields").is_none());
             let detail = cache
                 .detail(&client, &overview.items[0].id, "")

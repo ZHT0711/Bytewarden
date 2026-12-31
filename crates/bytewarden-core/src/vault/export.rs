@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 use super::*;
 use crate::auth_request;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ExportPolicy {
     denied: bool,
     unknown_restrictions: bool,

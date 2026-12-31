@@ -54,9 +54,14 @@ async fn single_item_projection_matches_full_rebuild_for_insert_reorder_and_repa
         cache.ciphers.set(cipher.id.unwrap(), cipher).await.unwrap();
         let result = cache.finish_write(&client, Some(id.clone())).await.unwrap();
         assert_eq!(result.id.as_deref(), Some(id.as_str()));
+        assert!(result.overview.is_none());
+        let delta = result.delta.as_ref().expect("single write emits delta");
+        assert_eq!(delta.upsert_items.len(), 1);
+        assert_eq!(delta.upsert_items[0].id, id);
         assert_eq!(
-            result
-                .overview
+            cache
+                .overview()
+                .unwrap()
                 .items
                 .iter()
                 .filter(|item| item.id == id)
@@ -115,7 +120,9 @@ async fn confirmed_removal_updates_only_its_metadata_and_failure_count() {
     assert_matches_full_rebuild(&mut cache, &client, 2).await;
     cache.ciphers.remove(id.parse().unwrap()).await.unwrap();
     let removed = cache.finish_removal(&id).unwrap();
-    assert!(removed.overview.items.is_empty());
+    assert!(removed.overview.is_none());
+    assert_eq!(removed.delta.as_ref().unwrap().remove_item_ids, vec![id]);
+    assert!(cache.overview().unwrap().items.is_empty());
     assert_matches_full_rebuild(&mut cache, &client, 2).await;
 }
 

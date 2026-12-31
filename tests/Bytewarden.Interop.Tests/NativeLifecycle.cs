@@ -179,10 +179,14 @@ internal static class NativeLifecycle
                 new() { ["username"] = "abi-user", ["password"] = "synthetic-abi-secret", ["totp"] = $"otpauth://totp/Synthetic?secret={seed}&digits=8&period=17" },
                 [new("https://example.com/abi?fixture=synthetic", 3)], [new("fixture field", "synthetic hidden value", 1, null)],
                 true, false, false, false, false);
+            var currentOverview = RustCore.GetVaultOverview();
+            VaultOverview Apply(VaultMutationResult mutation) =>
+                currentOverview = VaultMutationPatch.Apply(currentOverview, mutation, out _);
             var created = RustCore.CreateVaultItem(draft, CancellationToken.None);
             var id = created.Id ?? throw new Exception("Create returned no id.");
-            check(created.Overview.Items.Any(item => item.Id == id && item.Name == draft.Name), "create returns server-confirmed list metadata");
-            check(created.Overview.Items.Single(item => item.Id == id).WebsiteHost == "example.com",
+            var createdOverview = Apply(created);
+            check(createdOverview.Items.Any(item => item.Id == id && item.Name == draft.Name), "create returns server-confirmed list metadata");
+            check(createdOverview.Items.Single(item => item.Id == id).WebsiteHost == "example.com",
                 "icon projection exposes only the validated hostname");
             ExpectCode(() => RustCore.GetVaultDetail(id, string.Empty, CancellationToken.None), "passwordRequired", "TOTP requires item reprompt");
             var detail = RustCore.GetVaultDetail(id, FixturePassword, CancellationToken.None);
@@ -200,51 +204,55 @@ internal static class NativeLifecycle
             check(!projection.Contains("\"key\":", StringComparison.Ordinal) && !projection.Contains("keyValue", StringComparison.Ordinal) &&
                 !projection.Contains("passwordHistory", StringComparison.Ordinal), "editor ABI excludes native keys, passkey material and password history");
             var changed = editor with { Name = "ABI edited login", Values = new(editor.Values) { ["password"] = "synthetic-abi-updated" } };
-            var saved = RustCore.UpdateVaultItem(changed, FixturePassword, CancellationToken.None);
-            check(saved.Overview.Items.Single(item => item.Id == id).Name == changed.Name, "full SDK edit acknowledged through ABI");
+            var saved = Apply(RustCore.UpdateVaultItem(changed, FixturePassword, CancellationToken.None));
+            check(saved.Items.Single(item => item.Id == id).Name == changed.Name, "full SDK edit acknowledged through ABI");
             ExpectCode(() => RustCore.UpdateVaultItem(changed, FixturePassword, CancellationToken.None), "conflict", "stale editor revision cannot overwrite newer local data");
             var latest = RustCore.GetVaultEditor(id, FixturePassword, CancellationToken.None);
             check(latest.Values["password"] == "synthetic-abi-updated" && latest.CustomFields.Single().Value == "synthetic hidden value", "edit retains hidden custom fields and changed password");
 
             var createdFolder = RustCore.CreateFolder("Synthetic folder", CancellationToken.None);
             var folderId = createdFolder.Id ?? throw new Exception("Folder create returned no id.");
-            check(createdFolder.Overview.Folders.Any(folder => folder.Id == folderId && folder.Name == "Synthetic folder"),
+            check(Apply(createdFolder).Folders.Any(folder => folder.Id == folderId && folder.Name == "Synthetic folder"),
                 "folder creation returns server-confirmed decrypted metadata");
-            var renamedFolder = RustCore.RenameFolder(folderId, "Renamed synthetic folder", CancellationToken.None);
-            check(renamedFolder.Overview.Folders.Any(folder => folder.Id == folderId && folder.Name == "Renamed synthetic folder"),
+            var renamedFolder = Apply(RustCore.RenameFolder(folderId, "Renamed synthetic folder", CancellationToken.None));
+            check(renamedFolder.Folders.Any(folder => folder.Id == folderId && folder.Name == "Renamed synthetic folder"),
                 "folder rename updates SDK repository and overview");
             var assigned = RustCore.GetVaultEditor(id, FixturePassword, CancellationToken.None) with { FolderId = folderId };
-            var assignment = RustCore.UpdateVaultItem(assigned, FixturePassword, CancellationToken.None);
-            check(assignment.Overview.Items.Single(item => item.Id == id).FolderId == folderId,
+            var assignment = Apply(RustCore.UpdateVaultItem(assigned, FixturePassword, CancellationToken.None));
+            check(assignment.Items.Single(item => item.Id == id).FolderId == folderId,
                 "an item can be assigned to a newly created folder");
-            var deletedFolder = RustCore.DeleteFolders([folderId], CancellationToken.None);
-            check(!deletedFolder.Overview.Folders.Any(folder => folder.Id == folderId) &&
-                deletedFolder.Overview.Items.Single(item => item.Id == id) is { FolderId: null, Name: "ABI edited login" },
+            var deletedFolder = Apply(RustCore.DeleteFolders([folderId], CancellationToken.None));
+            check(!deletedFolder.Folders.Any(folder => folder.Id == folderId) &&
+                deletedFolder.Items.Single(item => item.Id == id) is { FolderId: null, Name: "ABI edited login" },
                 "folder deletion keeps its item and clears its folder assignment");
-            var reconciledFolderDelete = RustCore.SyncVault(CancellationToken.None);
+            var reconciledFolderDelete = currentOverview = RustCore.SyncVault(CancellationToken.None);
             check(!reconciledFolderDelete.Folders.Any(folder => folder.Id == folderId) &&
                 reconciledFolderDelete.Items.Single(item => item.Id == id).FolderId is null,
                 "a full server sync confirms the deleted folder and retained unassigned item");
 
-            string CreateFolderId(string name) =>
-                RustCore.CreateFolder(name, CancellationToken.None).Id ?? throw new Exception("Folder create returned no id.");
+            string CreateFolderId(string name)
+            {
+                var createdF = RustCore.CreateFolder(name, CancellationToken.None);
+                Apply(createdF);
+                return createdF.Id ?? throw new Exception("Folder create returned no id.");
+            }
             var a = CreateFolderId("Synthetic batch A");
             var b = CreateFolderId("Synthetic batch B");
             var retainedFolder = CreateFolderId("Synthetic batch retained");
             var batchItem = RustCore.GetVaultEditor(id, FixturePassword, CancellationToken.None) with { FolderId = a };
-            RustCore.UpdateVaultItem(batchItem, FixturePassword, CancellationToken.None);
+            Apply(RustCore.UpdateVaultItem(batchItem, FixturePassword, CancellationToken.None));
             ExpectCode(() => RustCore.DeleteFolders([a, a], CancellationToken.None), "validation", "duplicate folder IDs are rejected before deleting");
-            var batchDelete = RustCore.DeleteFolders([a, b], CancellationToken.None);
-            check(batchDelete.Overview.Folders.All(folder => folder.Id != a && folder.Id != b) &&
-                batchDelete.Overview.Folders.Any(folder => folder.Id == retainedFolder) &&
-                batchDelete.Overview.Items.Single(item => item.Id == id).FolderId is null &&
+            var batchDelete = Apply(RustCore.DeleteFolders([a, b], CancellationToken.None));
+            check(batchDelete.Folders.All(folder => folder.Id != a && folder.Id != b) &&
+                batchDelete.Folders.Any(folder => folder.Id == retainedFolder) &&
+                batchDelete.Items.Single(item => item.Id == id).FolderId is null &&
                 RustCore.GetVaultEditor(id, FixturePassword, CancellationToken.None).FolderId is null,
                 "bulk delete clears the assigned folder in both item metadata and the encrypted cache");
 
-            var otherItem = batchDelete.Overview.Items.Single(item => item.Name == "Synthetic login").Id;
+            var otherItem = batchDelete.Items.Single(item => item.Name == "Synthetic login").Id;
             var movedIds = new[] { id, otherItem };
-            var moved = RustCore.MoveVaultItems(movedIds, retainedFolder, CancellationToken.None);
-            check(moved.Overview.Items.Where(item => movedIds.Contains(item.Id))
+            var moved = Apply(RustCore.MoveVaultItems(movedIds, retainedFolder, CancellationToken.None));
+            check(moved.Items.Where(item => movedIds.Contains(item.Id))
                 .All(item => item.FolderId == retainedFolder),
                 "bulk move changes personal folder metadata without requiring an item password");
             var movedEditor = RustCore.GetVaultEditor(id, FixturePassword, CancellationToken.None);
@@ -271,13 +279,13 @@ internal static class NativeLifecycle
             ExpectCode(() => RustCore.DeleteFolders([first, second], CancellationToken.None), "writeUncertain",
                 "partial deletion on a server without bulk support requires reconciliation");
             ExpectCode(() => RustCore.GetVaultOverview(), "notSynced", "partial folder delete blocks stale overview reads");
-            var reconciledFolders = RustCore.SyncVault(CancellationToken.None);
+            var reconciledFolders = currentOverview = RustCore.SyncVault(CancellationToken.None);
             check(reconciledFolders.Folders.All(folder => folder.Id != first) &&
                 reconciledFolders.Folders.Any(folder => folder.Id == second),
                 "sync reconciles the individually confirmed deletion after a partial failure");
             await Control("reject-folder-batch");
-            var fallback = RustCore.DeleteFolders([second, retainedFolder], CancellationToken.None);
-            check(fallback.Overview.Folders.All(folder => folder.Id != second && folder.Id != retainedFolder),
+            var fallback = Apply(RustCore.DeleteFolders([second, retainedFolder], CancellationToken.None));
+            check(fallback.Folders.All(folder => folder.Id != second && folder.Id != retainedFolder),
                 "individual fallback deletes all selected folders when the bulk route is unavailable");
             var lastConfirmedSync = RustCore.SyncVault(CancellationToken.None).LastSync;
 
@@ -308,16 +316,16 @@ internal static class NativeLifecycle
             check(freeDetail.Totp is { Status: "premiumRequired", Value: null } && freeDetail.TotpRequestId is null,
                 "a free account can store its key while code generation requires its entitlement");
             await Control("enable-premium");
-            RustCore.SyncVault(CancellationToken.None);
+            currentOverview = RustCore.SyncVault(CancellationToken.None);
 
-            var favored = Action("favorite", string.Empty);
-            check(favored.Overview.Items.Single(item => item.Id == id).Favorite, "favorite on reprompt item requires no password");
-            var unfavored = Action("unfavorite", string.Empty);
-            check(!unfavored.Overview.Items.Single(item => item.Id == id).Favorite, "unfavorite uses partial metadata endpoint");
-            var archived = Action("archive", FixturePassword);
-            check(archived.Overview.Items.Single(item => item.Id == id).Archived, "archive uses actual native API path");
-            var unarchived = Action("unarchive", FixturePassword);
-            check(!unarchived.Overview.Items.Single(item => item.Id == id).Archived, "unarchive returns item to active vault");
+            var favored = Apply(Action("favorite", string.Empty));
+            check(favored.Items.Single(item => item.Id == id).Favorite, "favorite on reprompt item requires no password");
+            var unfavored = Apply(Action("unfavorite", string.Empty));
+            check(!unfavored.Items.Single(item => item.Id == id).Favorite, "unfavorite uses partial metadata endpoint");
+            var archived = Apply(Action("archive", FixturePassword));
+            check(archived.Items.Single(item => item.Id == id).Archived, "archive uses actual native API path");
+            var unarchived = Apply(Action("unarchive", FixturePassword));
+            check(!unarchived.Items.Single(item => item.Id == id).Archived, "unarchive returns item to active vault");
 
             var conflictDraft = RustCore.GetVaultEditor(id, FixturePassword, CancellationToken.None) with { Name = "Uncommitted conflict draft" };
             await Control("conflict-next-write");
@@ -337,13 +345,13 @@ internal static class NativeLifecycle
             RustCore.Unlock(FixturePassword, CancellationToken.None);
             ExpectCode(() => RustCore.GetVaultOverview(), "notSynced", "lock and unlock preserve write reconciliation");
             check(await Count() == before + 1, "ambiguous create committed exactly once despite retry attempt");
-            var reconciled = RustCore.SyncVault(CancellationToken.None);
+            var reconciled = currentOverview = RustCore.SyncVault(CancellationToken.None);
             check(reconciled.Items.Count(item => item.Name == ambiguous.Name) == 1, "sync discovers single committed ambiguous create");
 
-            check(Action("trash", FixturePassword).Overview.Items.Single(item => item.Id == id).Deleted, "soft-delete moves item to trash through ABI");
-            check(!Action("restore", FixturePassword).Overview.Items.Single(item => item.Id == id).Deleted, "restore returns trashed item through ABI");
-            Action("trash", FixturePassword);
-            check(Action("delete", FixturePassword).Overview.Items.All(item => item.Id != id), "permanent delete removes server-confirmed item");
+            check(Apply(Action("trash", FixturePassword)).Items.Single(item => item.Id == id).Deleted, "soft-delete moves item to trash through ABI");
+            check(!Apply(Action("restore", FixturePassword)).Items.Single(item => item.Id == id).Deleted, "restore returns trashed item through ABI");
+            Apply(Action("trash", FixturePassword));
+            check(Apply(Action("delete", FixturePassword)).Items.All(item => item.Id != id), "permanent delete removes server-confirmed item");
 
             var passkeyId = RustCore.GetVaultOverview().Items.Single(item => item.Name == "Synthetic login").Id;
             var passkeyDetail = RustCore.GetVaultDetail(passkeyId, string.Empty, CancellationToken.None);
@@ -383,14 +391,14 @@ internal static class NativeLifecycle
             var bulk2 = RustCore.CreateVaultItem(noteDraft with { Name = "Bulk note 2" }, CancellationToken.None).Id ?? throw new Exception("Bulk create 2 returned no id.");
             string[] bulkIds = [bulk1, bulk2];
             var bulkTrashed = RustCore.BulkVaultAction(bulkIds, "trash", string.Empty, CancellationToken.None);
-            check(bulkTrashed.Overview.Items.Count(candidate => bulkIds.Contains(candidate.Id) && candidate.Deleted) == 2,
+            check(bulkTrashed.Overview!.Items.Count(candidate => bulkIds.Contains(candidate.Id) && candidate.Deleted) == 2,
                 "bulk trash moves all selected items to trash");
             var bulkRestored = RustCore.BulkVaultAction(bulkIds, "restore", string.Empty, CancellationToken.None);
-            check(bulkRestored.Overview.Items.Count(candidate => bulkIds.Contains(candidate.Id) && !candidate.Deleted) == 2,
+            check(bulkRestored.Overview!.Items.Count(candidate => bulkIds.Contains(candidate.Id) && !candidate.Deleted) == 2,
                 "bulk restore returns all selected items");
             RustCore.BulkVaultAction(bulkIds, "trash", string.Empty, CancellationToken.None);
             var bulkDeleted = RustCore.BulkVaultAction(bulkIds, "delete", string.Empty, CancellationToken.None);
-            check(bulkDeleted.Overview.Items.All(candidate => !bulkIds.Contains(candidate.Id)),
+            check(bulkDeleted.Overview!.Items.All(candidate => !bulkIds.Contains(candidate.Id)),
                 "bulk permanent delete removes all selected items");
 
             var accountId = RustCore.GetAccounts().Single().Id;

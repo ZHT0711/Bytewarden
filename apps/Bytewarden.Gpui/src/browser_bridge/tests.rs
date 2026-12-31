@@ -205,3 +205,248 @@ fn a_password_change_has_to_name_the_page_it_comes_from() {
     ));
     assert_eq!(page, "example.com");
 }
+
+fn test_login(id: &str, name: &str, subtitle: &str, host: Option<&str>, favorite: bool) -> Item {
+    Item {
+        id: id.into(),
+        name: name.into(),
+        subtitle: subtitle.into(),
+        item_type: 1,
+        favorite,
+        folder_id: None,
+        organization_id: None,
+        deleted: false,
+        archived: false,
+        reprompt: false,
+        restricted: false,
+        revision_date: "2026-11-25T00:00:00Z".into(),
+        website_host: host.map(str::to_owned),
+        has_passkey: false,
+    }
+}
+
+fn legacy_query_logins(
+    items: &[Item],
+    url: &str,
+    query: &str,
+    limit: usize,
+) -> (Vec<String>, Vec<String>) {
+    let tab_host = secure_page_host(url);
+    let mut tab_matches: Vec<(u32, BridgeItemSummary)> = Vec::new();
+    let mut results: Vec<BridgeItemSummary> = Vec::new();
+    for item in items {
+        if item.deleted || item.restricted || item.item_type != 1 {
+            continue;
+        }
+        if let Some(th) = tab_host.as_deref()
+            && !item.archived
+            && let Some(ih) = item.website_host.as_deref()
+            && ih == th
+        {
+            let score = domain_match_score(th, ih, item.favorite);
+            if score > 0 {
+                tab_matches.push((score, BridgeItemSummary::from_item(item)));
+            }
+        }
+        if !query.is_empty() && results.len() < limit {
+            let matched = contains_ignore_case(&item.name, query)
+                || contains_ignore_case(&item.subtitle, query)
+                || item
+                    .website_host
+                    .as_deref()
+                    .is_some_and(|h| contains_ignore_case(h, query));
+            if matched {
+                results.push(BridgeItemSummary::from_item(item));
+            }
+        } else if query.is_empty() && url.is_empty() && results.len() < limit {
+            results.push(BridgeItemSummary::from_item(item));
+        }
+    }
+    tab_matches.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
+    });
+    let tab_ids = tab_matches
+        .into_iter()
+        .take(limit)
+        .map(|(_, item)| item.id)
+        .collect();
+    let res_ids = results.into_iter().map(|item| item.id).collect();
+    (tab_ids, res_ids)
+}
+
+#[test]
+fn indexed_query_logins_matches_legacy_linear_scan_across_edge_cases() {
+    let mut items = vec![
+        test_login(
+            "1",
+            "GitHub Personal",
+            "alice@example.com",
+            Some("github.com"),
+            false,
+        ),
+        test_login("2", "github Work", "bob@corp.com", Some("github.com"), true),
+        test_login("3", "Équipe Portal", "Éditeur", Some("github.com"), false),
+        test_login(
+            "4",
+            "微信企业邮箱",
+            "zhang@wechat.cn",
+            Some("exmail.qq.com"),
+            false,
+        ),
+        test_login(
+            "5",
+            "Archived GitHub",
+            "old@example.com",
+            Some("github.com"),
+            true,
+        ),
+        test_login(
+            "6",
+            "Deleted GitHub",
+            "del@example.com",
+            Some("github.com"),
+            true,
+        ),
+        test_login(
+            "7",
+            "Restricted GitHub",
+            "res@example.com",
+            Some("github.com"),
+            true,
+        ),
+        test_login("8", "Secure Note", "github.com", Some("github.com"), false),
+        test_login("9", "Alpha", "user1", Some("alpha.example"), false),
+        test_login("10", "Beta", "user2", None, false),
+    ];
+    items[4].archived = true;
+    items[5].deleted = true;
+    items[6].restricted = true;
+    items[7].item_type = 2;
+
+    let mut index = crate::vault_list::Index::new(&items);
+
+    let cases = [
+        ("https://github.com/login", "", 30),
+        ("https://github.com/login", "", 2),
+        ("https://github.com/login", "équipe", 30),
+        ("https://github.com/login", "微信", 30),
+        ("https://github.com/login", "exmail.qq", 30),
+        ("http://github.com/login", "", 30),
+        ("", "", 3),
+        ("", "github", 2),
+        ("https://unknown.example/", "alpha", 10),
+    ];
+
+    for (url, query, limit) in cases {
+        let (tab_indexed, res_indexed) =
+            query_logins_indexed(&items, &mut index, url, query, limit);
+        let (tab_expected, res_expected) = legacy_query_logins(&items, url, query, limit);
+        let tab_ids: Vec<String> = tab_indexed.into_iter().map(|s| s.id).collect();
+        let res_ids: Vec<String> = res_indexed.into_iter().map(|s| s.id).collect();
+        assert_eq!(
+            tab_ids, tab_expected,
+            "tabMatches mismatch for url={url} query={query} limit={limit}"
+        );
+        assert_eq!(
+            res_ids, res_expected,
+            "results mismatch for url={url} query={query} limit={limit}"
+        );
+    }
+
+    // Verify favorite tie-breaking and case-insensitive name order on github.com:
+    // "2" (favorite) comes first, then "1" ("github personal"), then "3" ("équipe portal").
+    let (tabs, _) = query_logins_indexed(&items, &mut index, "https://github.com/", "", 10);
+    let tab_ids: Vec<&str> = tabs.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(tab_ids, vec!["2", "1", "3"]);
+
+    // Verify index rebuild after a vault mutation reflects new/updated items.
+    items.push(test_login(
+        "11",
+        "AAAA GitHub",
+        "new@example.com",
+        Some("github.com"),
+        true,
+    ));
+    let mut rebuilt = crate::vault_list::Index::new(&items);
+    let (tabs_after, _) = query_logins_indexed(&items, &mut rebuilt, "https://github.com/", "", 10);
+    let tab_ids_after: Vec<&str> = tabs_after.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(tab_ids_after, vec!["11", "2", "1", "3"]);
+}
+
+#[test]
+#[ignore = "benchmark; run explicitly in release mode with -- --ignored --nocapture"]
+fn bench_query_logins_5000_mixed_ascii_cjk() {
+    let mut items = Vec::with_capacity(5000);
+    for i in 0..5000usize {
+        let (name, sub, host) = match i % 4 {
+            0 => (
+                format!("企业邮箱账户 {i} GitHub"),
+                format!("用户{i}@example.cn"),
+                Some(format!("site{}.example.com", i % 250)),
+            ),
+            1 => (
+                format!("Équipe Service {i}"),
+                format!("Éditeur_{i}@corp.example"),
+                Some(format!("app{}.internal.example", i % 250)),
+            ),
+            2 => (
+                format!("GitHub Enterprise {i}"),
+                format!("dev{i}@github.com"),
+                Some("github.com".to_owned()),
+            ),
+            _ => (
+                format!("Cloud Console {i}"),
+                format!("admin{i}@cloud.example"),
+                Some(format!("console{}.cloud.example", i % 500)),
+            ),
+        };
+        items.push(test_login(
+            &format!("id-{i}"),
+            &name,
+            &sub,
+            host.as_deref(),
+            i % 17 == 0,
+        ));
+    }
+
+    let mut index = crate::vault_list::Index::new(&items);
+    // Warm lazy host bucket map once (amortized across queries on the same snapshot).
+    let _ = query_logins_indexed(&items, &mut index, "https://github.com/", "", 30);
+
+    let iters = 200u32;
+
+    let t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        let (tabs, _) = query_logins_indexed(&items, &mut index, "https://github.com/", "", 30);
+        std::hint::black_box(tabs.len());
+    }
+    let indexed_tab_us = t0.elapsed().as_micros() as f64 / f64::from(iters);
+
+    let t1 = std::time::Instant::now();
+    for _ in 0..iters {
+        let (tabs, _) = legacy_query_logins(&items, "https://github.com/", "", 30);
+        std::hint::black_box(tabs.len());
+    }
+    let legacy_tab_us = t1.elapsed().as_micros() as f64 / f64::from(iters);
+
+    let t2 = std::time::Instant::now();
+    for _ in 0..iters {
+        let (_, res) = query_logins_indexed(&items, &mut index, "", "équipe", 30);
+        std::hint::black_box(res.len());
+    }
+    let indexed_search_us = t2.elapsed().as_micros() as f64 / f64::from(iters);
+
+    let t3 = std::time::Instant::now();
+    for _ in 0..iters {
+        let (_, res) = legacy_query_logins(&items, "", "équipe", 30);
+        std::hint::black_box(res.len());
+    }
+    let legacy_search_us = t3.elapsed().as_micros() as f64 / f64::from(iters);
+
+    println!(
+        "bench_query_logins_5000_mixed_ascii_cjk: tab_lookup indexed={indexed_tab_us:.1}us vs legacy={legacy_tab_us:.1}us ({:.1}x); cjk_unicode_search indexed={indexed_search_us:.1}us vs legacy={legacy_search_us:.1}us ({:.1}x)",
+        legacy_tab_us / indexed_tab_us.max(0.01),
+        legacy_search_us / indexed_search_us.max(0.01),
+    );
+}

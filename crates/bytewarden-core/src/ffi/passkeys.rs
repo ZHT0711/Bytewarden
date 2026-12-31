@@ -61,30 +61,30 @@ pub extern "C" fn bw_passkey_pending() -> *mut c_char {
         let mut choices = vec![];
         let mut needs_sync = false;
         if state != SESSION_SIGNED_OUT {
-            let Ok(guard) = auth_client().try_lock() else {
-                return vault_error("busy");
+            let (client, vault) = {
+                let Ok(guard) = auth_client().try_lock() else {
+                    return vault_error("busy");
+                };
+                let Some(session) = guard.active.as_ref().filter(|session| session.state == state)
+                else {
+                    return vault_error("busy");
+                };
+                if is_vault_registration(&session.server, &request.operation) {
+                    // Explain the refusal in the provider UI before returning the typed result to
+                    // Windows; otherwise Windows only shows a generic credential-save error.
+                    return vault_success(&serde_json::json!({"id": request.id, "creating": true,
+                        "sessionState": state, "relyingParty": request.operation.rp_id, "blockedReason": "ownVault"}));
+                }
+                if state != SESSION_UNLOCKED {
+                    return vault_success(&serde_json::json!({"id": request.id, "creating": request.operation.creating,
+                        "sessionState": state, "relyingParty": request.operation.rp_id}));
+                }
+                (session.client.clone(), session.vault.clone())
             };
-            let Some(session) = guard.active.as_ref().filter(|session| session.state == state) else {
-                return vault_error("busy");
-            };
-            if is_vault_registration(&session.server, &request.operation) {
-                // Explain the refusal in the provider UI before returning the typed result to
-                // Windows; otherwise Windows only shows a generic credential-save error.
-                return vault_success(&serde_json::json!({"id": request.id, "creating": true,
-                    "sessionState": state, "relyingParty": request.operation.rp_id, "blockedReason": "ownVault"}));
-            }
-            if state != SESSION_UNLOCKED {
-                return vault_success(&serde_json::json!({"id": request.id, "creating": request.operation.creating,
-                    "sessionState": state, "relyingParty": request.operation.rp_id}));
-            }
             let Some(runtime) = runtime() else {
                 return vault_error("internal");
             };
-            match runtime.block_on(
-                session
-                    .vault
-                    .passkey_choices(&session.client, &request.operation),
-            ) {
+            match runtime.block_on(vault.passkey_choices(&client, &request.operation)) {
                 Ok(result) if result.is_empty() && !request.operation.creating => {
                     request.reject_before_approval(VaultError::NotFound);
                     return vault_success(&serde_json::json!({"id":""}));
@@ -117,26 +117,26 @@ pub extern "C" fn bw_passkey_sync_metadata() -> *mut c_char {
         if bw_auth_session_state() != SESSION_UNLOCKED || passkey_provider::state() != "enabled" {
             return vault_success(&false);
         }
-        let Ok(guard) = auth_client().try_lock() else {
-            return vault_success(&false);
+        let (client, vault) = {
+            let Ok(guard) = auth_client().try_lock() else {
+                return vault_success(&false);
+            };
+            let Some(session) = guard
+                .active
+                .as_ref()
+                .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
+            else {
+                return vault_success(&false);
+            };
+            if session.vault.needs_reconciliation() || !session.vault.has_overview() {
+                return vault_success(&false);
+            }
+            (session.client.clone(), session.vault.clone())
         };
-        let Some(session) = guard
-            .active
-            .as_ref()
-            .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
-        else {
-            return vault_success(&false);
-        };
-        if session.vault.needs_reconciliation() || session.vault.overview().is_err() {
-            return vault_success(&false);
-        }
         let Some(runtime) = runtime() else {
             return vault_error("internal");
         };
-        let synced = runtime.block_on(passkey_provider::sync_metadata(
-            &session.vault,
-            &session.client,
-        ));
+        let synced = runtime.block_on(passkey_provider::sync_metadata(&vault, &client));
         vault_success(&synced)
     }))
     .unwrap_or_else(|_| vault_error("internal"))
@@ -213,32 +213,107 @@ pub unsafe extern "C" fn bw_passkey_respond(
                 if is_vault_registration(&session.server, &request.operation) { return Err(VaultError::NotFound); }
             }
             request.verify(window, request.operation.user_name.as_deref().unwrap_or(""))?;
-            let mut guard = auth_client().lock().map_err(|_| VaultError::Internal)?;
-            let session = guard.active.as_mut().filter(|_| bw_auth_session_state() == SESSION_UNLOCKED).ok_or(VaultError::NotAuthenticated)?;
-            if !request.is_current() { return Err(VaultError::NotFound); }
-            if is_vault_registration(&session.server, &request.operation) { return Err(VaultError::NotFound); }
+            let _mutation_guard = if request.operation.creating {
+                Some(
+                    super::vault_mutation_lock()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                )
+            } else {
+                None
+            };
+            let (client, mut vault, account_id, session_epoch, meta, has_cached_snapshot) = {
+                let guard = auth_client().lock().map_err(|_| VaultError::Internal)?;
+                let session = guard
+                    .active
+                    .as_ref()
+                    .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
+                    .ok_or(VaultError::NotAuthenticated)?;
+                if !request.is_current() {
+                    return Err(VaultError::NotFound);
+                }
+                if is_vault_registration(&session.server, &request.operation) {
+                    return Err(VaultError::NotFound);
+                }
+                session.vault.ensure_synced()?;
+                (
+                    session.client.clone(),
+                    session.vault.clone(),
+                    session.account_id,
+                    session.session_epoch,
+                    super::PersistedVaultMeta::from_session(session),
+                    session.vault.has_cached_snapshot(),
+                )
+            };
             let runtime = runtime().ok_or(VaultError::Internal)?;
-            session.vault.ensure_synced()?;
-            session.vault.reset_write_attempt();
-            let cache_write = request.operation.creating.then(|| super::CacheWrite::begin(session)).transpose()?;
+            vault.reset_write_attempt();
+            let cache_write = request
+                .operation
+                .creating
+                .then(|| super::CacheWrite::begin_identity(&meta.identity, has_cached_snapshot))
+                .transpose()?;
             let result = catch_unwind(AssertUnwindSafe(|| runtime.block_on(async {
                 tokio::select! {
-                    result = session.vault.perform_passkey(&session.client, &request.operation, &approval.item_id,
+                    result = vault.perform_passkey(&client, &request.operation, &approval.item_id,
                         &approval.revision, approval.credential_index, &password) => Some(result),
                     _ = async { while request.is_current() { tokio::time::sleep(std::time::Duration::from_millis(50)).await; } } => None,
                 }
             })));
-            let interrupted = !matches!(result, Ok(Some(_))) && session.vault.write_in_flight();
+            let interrupted = !matches!(result, Ok(Some(_))) && vault.write_in_flight();
             if interrupted {
-                session.vault.mark_write_uncertain();
+                vault.mark_write_uncertain();
             }
-            if let Some(cache_write) = cache_write {
-                cache_write.finish(session, matches!(result, Ok(Some(Ok(_)))));
+            if request.operation.creating {
+                let committed = {
+                    let mut guard = auth_client()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(session) = guard.active.as_mut().filter(|session| {
+                        bw_auth_session_state() == SESSION_UNLOCKED
+                            && session.account_id == account_id
+                            && session.session_epoch == session_epoch
+                    }) {
+                        if interrupted || vault.needs_reconciliation() {
+                            session.vault.mark_write_uncertain();
+                        } else if matches!(result, Ok(Some(Ok(_)))) {
+                            session.vault = vault.clone();
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if committed {
+                    if let Some(cache_write) = cache_write {
+                        let journal_entry = if matches!(result, Ok(Some(Ok(_)))) {
+                            vault
+                                .find_cipher_encrypted(&approval.item_id)
+                                .ok()
+                                .flatten()
+                                .map(|cipher| {
+                                    crate::vault::CacheJournalEntry::UpsertCipher(Box::new(cipher))
+                                })
+                        } else {
+                            None
+                        };
+                        if let Some(entry) = journal_entry {
+                            cache_write.finish_with_journal(&meta, &vault, Some(&entry));
+                        } else {
+                            cache_write.finish_full(&meta, &vault, matches!(result, Ok(Some(Ok(_)))));
+                        }
+                    }
+                } else {
+                    return if interrupted {
+                        Err(VaultError::WriteUncertain)
+                    } else {
+                        Err(VaultError::Cancelled)
+                    };
+                }
             }
             match result {
                 Ok(Some(Ok(result))) => {
                     if request.operation.creating {
-                        runtime.block_on(passkey_provider::sync_metadata(&session.vault, &session.client));
+                        runtime.block_on(passkey_provider::sync_metadata(&vault, &client));
                     }
                     passkey_provider::encode_response(result)
                 }

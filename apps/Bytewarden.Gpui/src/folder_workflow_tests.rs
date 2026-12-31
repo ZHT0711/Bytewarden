@@ -63,3 +63,59 @@ fn sync_clears_the_global_guard_but_cannot_resubmit_an_uncertain_folder_form(
         });
     }
 }
+
+#[gpui::test]
+fn item_only_delta_skips_folder_generation_bump_while_folder_delta_bumps_it(
+    gpui: &mut TestAppContext,
+) {
+    let (view, cx) = crate::workflow_tests::window(gpui);
+    view.update(cx, |view, _| {
+        crate::workflow_tests::ready(view);
+        let initial_ov_gen = view.client.overview_generation;
+        let initial_folder_gen = view.client.folder_generation;
+
+        // Apply an item-only delta (favorite toggle).
+        let mut updated = view.client.overview.as_ref().unwrap().items[0].clone();
+        updated.favorite = !updated.favorite;
+        view.client
+            .apply_mutation(bytewarden_core::desktop::Mutation {
+                overview: None,
+                delta: Some(bytewarden_core::desktop::MutationDelta {
+                    upsert_items: vec![updated],
+                    remove_item_ids: Vec::new(),
+                    upsert_folders: Vec::new(),
+                    remove_folder_ids: Vec::new(),
+                    failures: 0,
+                }),
+                id: None,
+            });
+        assert_eq!(view.client.overview_generation, initial_ov_gen + 1);
+        assert_eq!(
+            view.client.folder_generation, initial_folder_gen,
+            "item-only delta must not trigger folder tree rebuild"
+        );
+
+        // Apply a folder creation delta.
+        view.client
+            .apply_mutation(bytewarden_core::desktop::Mutation {
+                overview: None,
+                delta: Some(bytewarden_core::desktop::MutationDelta {
+                    upsert_items: Vec::new(),
+                    remove_item_ids: Vec::new(),
+                    upsert_folders: vec![Folder {
+                        id: "folder-new".into(),
+                        name: "Work/Projects".into(),
+                    }],
+                    remove_folder_ids: Vec::new(),
+                    failures: 0,
+                }),
+                id: Some("folder-new".into()),
+            });
+        assert_eq!(view.client.overview_generation, initial_ov_gen + 2);
+        assert_eq!(
+            view.client.folder_generation,
+            initial_folder_gen + 1,
+            "folder delta must bump folder_generation"
+        );
+    });
+}

@@ -28,7 +28,7 @@ fn valid_file_id(id: &str) -> bool {
 }
 
 pub(super) async fn create(
-    session: &AuthSession,
+    session: &SendSessionContext,
     mut draft: Draft,
     source: Zeroizing<String>,
     started: &Cell<bool>,
@@ -216,7 +216,7 @@ pub(super) async fn rollback(client: &Client, pending: PendingFile) -> bool {
 }
 
 struct SignedUpload<'a> {
-    session: &'a AuthSession,
+    session: &'a SendSessionContext,
     id: SendId,
     file_id: &'a str,
 }

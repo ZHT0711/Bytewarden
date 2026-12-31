@@ -58,6 +58,27 @@ internal static partial class RustCore
             "{\"ok\":true,\"data\":{\"items\":2,\"folders\":1,\"skippedRestricted\":3,\"omittedAttachments\":4,\"omittedUnsupported\":5}}")
             .Data is { Items: 2, Folders: 1, SkippedRestricted: 3, OmittedAttachments: 4, OmittedUnsupported: 5 },
             "generated export metadata retains CSV omissions in trimmed builds");
+
+        var deltaResponse = ParseJsonForChecks<NativeResponse<VaultMutationResult>>(
+            "{\"ok\":true,\"data\":{\"delta\":{\"upsertItems\":[{\"id\":\"item-1\",\"name\":\"Beta\",\"subtitle\":\"u\",\"itemType\":1,\"favorite\":true,\"folderId\":null,\"organizationId\":null,\"deleted\":false,\"archived\":false,\"reprompt\":false,\"restricted\":false,\"revisionDate\":\"2026-11-20T00:00:00Z\",\"websiteHost\":\"example.com\"}],\"failures\":0},\"id\":\"item-1\"}}");
+        check(deltaResponse.Data is { Overview: null, Id: "item-1", Delta: { UpsertItems: [{ Id: "item-1", Favorite: true, WebsiteHost: "example.com" }], Failures: 0 } },
+            "generated mutation metadata reads incremental delta payloads without reflection");
+        var baseOverview = new VaultOverview(
+            [new VaultItem("item-1", "Beta", "u", 1, false, null, null, false, false, false, false, "2026-11-19T00:00:00Z", "example.com"),
+             new VaultItem("item-2", "Alpha", "u2", 1, false, "f-1", null, false, false, false, false, "2026-11-19T00:00:00Z", null)],
+            [new VaultFolder("f-1", "Work")],
+            DateTimeOffset.UtcNow, 0);
+        var patched = VaultMutationPatch.Apply(baseOverview, deltaResponse.Data!, out var foldersChanged);
+        check(!foldersChanged && patched.Items.Length == 2 && patched.Items[0].Id == "item-1" && patched.Items[0].Favorite,
+            "favorite-only item delta patches overview in place, resorts favorite first, and reports folders unchanged");
+        var folderDel = new VaultMutationResult(null, new VaultMutationDelta(RemoveFolderIds: ["f-1"], Failures: 0), null);
+        var afterFolderDel = VaultMutationPatch.Apply(patched, folderDel, out var folderDelChanged);
+        check(folderDelChanged && afterFolderDel.Folders.Length == 0 && afterFolderDel.Items.Single(i => i.Id == "item-2").FolderId is null,
+            "folder deletion delta removes folder, clears assigned item folderId, and reports folders changed");
+        var itemDel = new VaultMutationResult(null, new VaultMutationDelta(RemoveItemIds: ["item-1"], Failures: 0), null);
+        var afterItemDel = VaultMutationPatch.Apply(afterFolderDel, itemDel, out var itemDelFoldersChanged);
+        check(!itemDelFoldersChanged && afterItemDel.Items.Length == 1 && afterItemDel.Items[0].Id == "item-2",
+            "unassigned item removal delta removes item without triggering folder rebuild");
     }
 
     private static void CheckResponseMetadata<T>(Action<bool, string> check, string label)

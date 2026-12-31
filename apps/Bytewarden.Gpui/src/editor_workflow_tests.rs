@@ -323,7 +323,11 @@ fn a_completed_save_updates_the_overview_but_a_reply_after_cleanup_is_discarded(
             };
             view.finish_editor_save(
                 form_generation,
-                Ok(bytewarden_core::desktop::Mutation { overview, id: None }),
+                Ok(bytewarden_core::desktop::Mutation {
+                    overview: Some(overview),
+                    delta: None,
+                    id: None,
+                }),
                 source(),
                 cx,
             );

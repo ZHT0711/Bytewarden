@@ -106,9 +106,13 @@ impl AuthAccounts {
             clear_active_passkeys();
         }
         if let Some(mut previous) = self.active.replace(session) {
+            previous.bump_epoch();
             previous.open_detail = None;
             self.inactive.push(previous);
             clear_active_passkeys();
+        }
+        if let Some(active) = self.active.as_mut() {
+            active.bump_epoch();
         }
         self.publish_state();
     }
@@ -334,10 +338,34 @@ pub extern "C" fn bw_auth_shutdown() {
         auth_request::begin();
         #[cfg(windows)]
         crate::passkey_provider::cancel("");
+        #[cfg(any(windows, unix))]
+        let compact_targets = {
+            let mut accounts = auth_client()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let targets = accounts
+                .iter()
+                .map(|session| {
+                    (
+                        super::PersistedVaultMeta::from_session(session),
+                        session.vault.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            accounts.clear_all(false);
+            targets
+        };
+        #[cfg(not(any(windows, unix)))]
         auth_client()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear_all(false);
+        #[cfg(any(windows, unix))]
+        if let Ok(_guard) = super::vault_mutation_lock().try_lock() {
+            for (meta, vault) in compact_targets {
+                super::compact_journal_if_needed(&meta, &vault);
+            }
+        }
     }));
 }
 
@@ -347,7 +375,29 @@ pub extern "C" fn bw_auth_lock() -> u8 {
         auth_request::begin();
         #[cfg(windows)]
         crate::passkey_provider::cancel("");
-        u8::from(sessions().lock_active())
+        #[cfg(any(windows, unix))]
+        let (locked, compact_target) = {
+            let mut accounts = sessions();
+            let target = accounts.active.as_ref().map(|session| {
+                (
+                    super::PersistedVaultMeta::from_session(session),
+                    session.vault.clone(),
+                )
+            });
+            let locked = accounts.lock_active();
+            (locked, target)
+        };
+        #[cfg(not(any(windows, unix)))]
+        let locked = sessions().lock_active();
+        #[cfg(any(windows, unix))]
+        if locked {
+            if let Some((meta, vault)) = compact_target {
+                if let Ok(_guard) = super::vault_mutation_lock().try_lock() {
+                    super::compact_journal_if_needed(&meta, &vault);
+                }
+            }
+        }
+        u8::from(locked)
     }))
     .unwrap_or(0)
 }

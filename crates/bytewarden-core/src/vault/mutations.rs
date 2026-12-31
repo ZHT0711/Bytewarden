@@ -53,10 +53,52 @@ pub(super) struct VaultCustomField {
     pub(super) linked_id: Option<u32>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MutationImpact {
+    pub items_changed: bool,
+    pub folders_changed: bool,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultMutationDelta {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upsert_items: Vec<VaultItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_item_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upsert_folders: Vec<VaultFolder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_folder_ids: Vec<String>,
+    pub failures: usize,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VaultMutationResult {
-    pub overview: VaultOverview,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overview: Option<VaultOverview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<VaultMutationDelta>,
     pub id: Option<String>,
+}
+
+impl VaultMutationResult {
+    pub fn from_overview(overview: VaultOverview, id: Option<String>) -> Self {
+        Self {
+            overview: Some(overview),
+            delta: None,
+            id,
+        }
+    }
+
+    pub fn from_delta(delta: VaultMutationDelta, id: Option<String>) -> Self {
+        Self {
+            overview: None,
+            delta: Some(delta),
+            id,
+        }
+    }
 }
 
 impl VaultCache {
@@ -83,14 +125,14 @@ impl VaultCache {
                 return Err(VaultError::NotFound);
             }
         }
-        let overview = self.overview.as_ref().ok_or(VaultError::NotSynced)?;
-        if overview
-            .items
-            .iter()
-            .filter(|item| !item.deleted && selected.contains(&item.id))
-            .count()
-            != ids.len()
-        {
+        let matched_count = self.with_overview(|overview| {
+            overview
+                .items
+                .iter()
+                .filter(|item| !item.deleted && selected.contains(&item.id))
+                .count()
+        })?;
+        if matched_count != ids.len() {
             return Err(VaultError::NotFound);
         }
 
@@ -105,17 +147,25 @@ impl VaultCache {
             .map_err(|_| self.uncertain())?;
 
         let folder_id = folder_id.map(|id| id.to_string());
-        let overview = self.overview.as_mut().ok_or(VaultError::NotSynced)?;
-        for item in &mut overview.items {
-            if selected.contains(&item.id) {
-                item.folder_id.clone_from(&folder_id);
+        let (upsert_items, failures) = self.with_overview_mut(|overview| {
+            let mut changed = Vec::with_capacity(selected.len());
+            for item in &mut overview.items {
+                if selected.contains(&item.id) {
+                    item.folder_id.clone_from(&folder_id);
+                    changed.push(item.clone());
+                }
             }
-        }
+            (changed, overview.failures)
+        })?;
         self.write_started = false;
-        Ok(VaultMutationResult {
-            overview: overview.clone(),
-            id: None,
-        })
+        Ok(VaultMutationResult::from_delta(
+            VaultMutationDelta {
+                upsert_items,
+                failures,
+                ..Default::default()
+            },
+            None,
+        ))
     }
 
     pub(crate) async fn bulk_action(
@@ -204,10 +254,10 @@ impl VaultCache {
             .await
             .map_err(|_| self.uncertain())?;
         self.write_started = false;
-        Ok(VaultMutationResult {
-            overview: self.overview()?.clone(),
-            id: None,
-        })
+        Ok(VaultMutationResult::from_overview(
+            self.with_overview(Clone::clone)?,
+            None,
+        ))
     }
 
     fn validate_folder_name(name: &str) -> Result<(), VaultError> {
@@ -285,24 +335,36 @@ impl VaultCache {
             return Err(self.uncertain());
         }
         let id = id.to_string();
-        let overview = self.overview.as_mut().ok_or(VaultError::NotSynced)?;
-        let previous = overview.folders.iter().position(|folder| folder.id == id);
-        match (previous_id, previous) {
-            (Some(_), Some(index)) => overview.folders[index].name = folder.name,
-            (None, None) => overview.folders.push(VaultFolder {
-                id: id.clone(),
-                name: folder.name,
-            }),
-            _ => return Err(self.uncertain()),
-        }
-        overview
-            .folders
-            .sort_by_cached_key(|folder| folder.name.to_lowercase());
+        let updated_folder = VaultFolder {
+            id: id.clone(),
+            name: folder.name,
+        };
+        let failures = self.with_overview_mut(|overview| {
+            let previous = overview.folders.iter().position(|folder| folder.id == id);
+            match (previous_id, previous) {
+                (Some(_), Some(index)) => {
+                    overview.folders[index]
+                        .name
+                        .clone_from(&updated_folder.name);
+                }
+                (None, None) => overview.folders.push(updated_folder.clone()),
+                _ => return Err(VaultError::WriteUncertain),
+            }
+            overview
+                .folders
+                .sort_by_cached_key(|folder| folder.name.to_lowercase());
+            Ok(overview.failures)
+        })?;
+        let failures = failures.map_err(|_| self.uncertain())?;
         self.write_started = false;
-        Ok(VaultMutationResult {
-            overview: overview.clone(),
-            id: Some(id),
-        })
+        Ok(VaultMutationResult::from_delta(
+            VaultMutationDelta {
+                upsert_folders: vec![updated_folder],
+                failures,
+                ..Default::default()
+            },
+            Some(id),
+        ))
     }
 
     pub(crate) async fn delete_folders(
@@ -366,28 +428,37 @@ impl VaultCache {
             .clear_folders(&deleted)
             .map_err(|_| self.uncertain())?;
         let deleted: HashSet<String> = deleted.iter().map(ToString::to_string).collect();
-        let overview = self.overview.as_mut().ok_or(VaultError::NotSynced)?;
-        overview
-            .folders
-            .retain(|folder| !deleted.contains(&folder.id));
-        for item in &mut overview.items {
-            if item
-                .folder_id
-                .as_ref()
-                .is_some_and(|id| deleted.contains(id))
-            {
-                item.folder_id = None;
+        let (upsert_items, failures) = self.with_overview_mut(|overview| {
+            overview
+                .folders
+                .retain(|folder| !deleted.contains(&folder.id));
+            let mut changed_items = Vec::new();
+            for item in &mut overview.items {
+                if item
+                    .folder_id
+                    .as_ref()
+                    .is_some_and(|id| deleted.contains(id))
+                {
+                    item.folder_id = None;
+                    changed_items.push(item.clone());
+                }
             }
-        }
+            (changed_items, overview.failures)
+        })?;
         self.write_started = false;
-        Ok(VaultMutationResult {
-            overview: overview.clone(),
-            id: None,
-        })
+        Ok(VaultMutationResult::from_delta(
+            VaultMutationDelta {
+                upsert_items,
+                remove_folder_ids: deleted.into_iter().collect(),
+                failures,
+                ..Default::default()
+            },
+            None,
+        ))
     }
 
     pub(crate) fn ensure_synced(&self) -> Result<(), VaultError> {
-        if self.overview.is_none() || self.write_uncertain || self.local_read_only {
+        if !self.has_overview() || self.write_uncertain || self.local_read_only {
             Err(VaultError::NotSynced)
         } else {
             Ok(())
@@ -600,12 +671,13 @@ impl VaultCache {
             return Err(VaultError::Validation);
         }
         if let Some(folder) = input.folder_id.as_deref().filter(|id| !id.is_empty()) {
-            if !self
-                .overview()?
-                .folders
-                .iter()
-                .any(|candidate| candidate.id == folder)
-            {
+            let exists = self.with_overview(|overview| {
+                overview
+                    .folders
+                    .iter()
+                    .any(|candidate| candidate.id == folder)
+            })?;
+            if !exists {
                 return Err(VaultError::Validation);
             }
         }
@@ -1056,32 +1128,40 @@ impl VaultCache {
         }
         // Verify the acknowledged ciphertext before touching any displayed metadata.
         let item = items.pop().ok_or_else(|| self.uncertain())?;
-        if self.overview.is_none() {
+        if !self.has_overview() {
             return Err(self.uncertain());
         }
-        let overview = self.overview.as_mut().ok_or(VaultError::NotSynced)?;
-        let previous = overview.items.iter().position(|item| item.id == id);
-        match previous {
-            Some(index) if overview.items[index].name == item.name => overview.items[index] = item,
-            previous => {
-                if let Some(index) = previous {
-                    overview.items.remove(index);
-                }
-                let name = item.name.to_lowercase();
-                let index = overview
-                    .items
-                    .partition_point(|item| item.name.to_lowercase() <= name);
-                overview.items.insert(index, item);
-            }
-        }
         self.decryption_failures.remove(&id);
-        overview.failures = self.base_failures + self.decryption_failures.len();
-        let overview = overview.clone();
+        let failures = self.base_failures + self.decryption_failures.len();
+        let delta_item = item.clone();
+        self.with_overview_mut(|overview| {
+            let previous = overview.items.iter().position(|item| item.id == id);
+            match previous {
+                Some(index) if overview.items[index].name == item.name => {
+                    overview.items[index] = item;
+                }
+                previous => {
+                    if let Some(index) = previous {
+                        overview.items.remove(index);
+                    }
+                    let name = item.name.to_lowercase();
+                    let index = overview
+                        .items
+                        .partition_point(|item| item.name.to_lowercase() <= name);
+                    overview.items.insert(index, item);
+                }
+            }
+            overview.failures = failures;
+        })?;
         self.write_started = false;
-        Ok(VaultMutationResult {
-            overview,
-            id: Some(id),
-        })
+        Ok(VaultMutationResult::from_delta(
+            VaultMutationDelta {
+                upsert_items: vec![delta_item],
+                failures,
+                ..Default::default()
+            },
+            Some(id),
+        ))
     }
 
     fn finish_removal(&mut self, id: &str) -> Result<VaultMutationResult, VaultError> {
@@ -1091,17 +1171,25 @@ impl VaultCache {
             .find(id)
             .map_err(|_| self.uncertain())?
             .is_some()
-            || self.overview.is_none()
+            || !self.has_overview()
         {
             return Err(self.uncertain());
         }
-        let overview = self.overview.as_mut().ok_or(VaultError::NotSynced)?;
-        overview.items.retain(|item| item.id != id);
         self.decryption_failures.remove(id);
-        overview.failures = self.base_failures + self.decryption_failures.len();
-        let overview = overview.clone();
+        let failures = self.base_failures + self.decryption_failures.len();
+        self.with_overview_mut(|overview| {
+            overview.items.retain(|item| item.id != id);
+            overview.failures = failures;
+        })?;
         self.write_started = false;
-        Ok(VaultMutationResult { overview, id: None })
+        Ok(VaultMutationResult::from_delta(
+            VaultMutationDelta {
+                remove_item_ids: vec![id.to_owned()],
+                failures,
+                ..Default::default()
+            },
+            None,
+        ))
     }
 }
 
