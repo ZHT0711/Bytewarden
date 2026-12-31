@@ -7,7 +7,7 @@ internal sealed record VaultExportReport(int Items, int Folders, int SkippedRest
 
 internal sealed record VaultImportFormatInfo(string Id, string Label, string Extension, bool SupportsPassword);
 
-internal sealed record VaultImportPreview(string Format, int Items, int Folders, int Skipped, string[] Warnings, bool WithinImportLimits);
+internal sealed record VaultImportPreview(int Items, int Folders, int SkippedRecords, int SkippedFields, string[] Warnings);
 
 internal static partial class RustCore
 {
@@ -21,7 +21,7 @@ internal static partial class RustCore
 
     internal static VaultImportFormatInfo[] ListImportFormats()
     {
-        return ReadNative<VaultImportFormatInfo[]>(VaultImportFormatsNative());
+        return ReadJson<VaultImportFormatInfo[]>(VaultImportFormatsNative());
     }
 
     [DllImport(LibraryName, EntryPoint = "bw_vault_import_preview", CallingConvention = CallingConvention.Cdecl)]

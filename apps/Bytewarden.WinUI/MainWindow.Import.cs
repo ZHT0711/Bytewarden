@@ -47,22 +47,30 @@ public sealed partial class MainWindow
         var ext = System.IO.Path.GetExtension(source).TrimStart('.').ToLowerInvariant();
         VaultImportFormatInfo[] formats;
         try { formats = RustCore.ListImportFormats(); }
-        catch { formats = [new("bitwarden_json", "Bitwarden JSON", "json", true), new("bitwarden_csv", "Bitwarden CSV", "csv", false)]; }
+        catch { formats = [new("bitwardenJson", "Bitwarden (JSON)", "json", true), new("bitwardenCsv", "Bitwarden (CSV)", "csv", false)]; }
 
         var formatCombo = new ComboBox
         {
             Header = "导入来源格式",
             HorizontalAlignment = HorizontalAlignment.Stretch,
-            DisplayMemberPath = nameof(VaultImportFormatInfo.Label),
-            ItemsSource = formats,
-            SelectedItem = formats.FirstOrDefault(f => string.Equals(f.Extension, ext, StringComparison.OrdinalIgnoreCase)) ?? formats[0],
         };
+        var defaultIndex = -1;
+        for (var i = 0; i < formats.Length; i++)
+        {
+            formatCombo.Items.Add(new ComboBoxItem { Content = formats[i].Label, Tag = formats[i] });
+            if (defaultIndex < 0 && string.Equals(formats[i].Extension, ext, StringComparison.OrdinalIgnoreCase))
+            {
+                defaultIndex = i;
+            }
+        }
+        formatCombo.SelectedIndex = defaultIndex >= 0 ? defaultIndex : 0;
+        VaultImportFormatInfo SelectedFormat() =>
+            (formatCombo.SelectedItem as ComboBoxItem)?.Tag as VaultImportFormatInfo ?? formats[0];
         var password = new PasswordBox { Header = "导出文件密码（仅密码保护的 JSON 需要）", MaxLength = 1024 };
         var passwordControl = PasswordVisibility.WithToggle(password);
         void SyncPasswordVisibility()
         {
-            var selected = formatCombo.SelectedItem as VaultImportFormatInfo;
-            var supportsPw = selected?.SupportsPassword ?? false;
+            var supportsPw = SelectedFormat().SupportsPassword;
             passwordControl.Visibility = supportsPw ? Visibility.Visible : Visibility.Collapsed;
             if (!supportsPw) password.Password = string.Empty;
         }
@@ -98,7 +106,7 @@ public sealed partial class MainWindow
         {
             args.Cancel = true;
             if (running || request.IsCancellationRequested) return;
-            var selected = formatCombo.SelectedItem as VaultImportFormatInfo ?? formats[0];
+            var selected = SelectedFormat();
             running = true;
             var entered = selected.SupportsPassword ? password.Password : string.Empty;
             dialog.IsPrimaryButtonEnabled = password.IsEnabled = formatCombo.IsEnabled = false;
@@ -110,16 +118,12 @@ public sealed partial class MainWindow
                     notice.Text = "正在本地解析并预览导入文件（不发送网络请求）…";
                     var preview = await Task.Run(() => RustCore.PreviewImportVault(account.Id, source, selected.Id, entered, request.Token), request.Token);
                     var warningText = preview.Warnings.Length > 0 ? $"\n提示：{string.Join("；", preview.Warnings)}" : string.Empty;
-                    if (!preview.WithinImportLimits)
-                    {
-                        notice.Text = $"本地预览：条目 {preview.Items}、文件夹 {preview.Folders}、跳过 {preview.Skipped}。文件为空或超出本客户端导入上限（7000 条 / 32 MiB），无法导入。{warningText}";
-                    }
-                    else
-                    {
-                        previewConfirmed = true;
-                        dialog.PrimaryButtonText = "确认导入";
-                        notice.Text = $"本地预览完成：将导入 {preview.Items} 个条目、{preview.Folders} 个文件夹（跳过 {preview.Skipped} 项）。再次点击「确认导入」即可加密并提交。{warningText}";
-                    }
+                    var skippedText = preview.SkippedRecords > 0 || preview.SkippedFields > 0
+                        ? $"（跳过 {preview.SkippedRecords} 条记录、{preview.SkippedFields} 个字段）"
+                        : string.Empty;
+                    previewConfirmed = true;
+                    dialog.PrimaryButtonText = "确认导入";
+                    notice.Text = $"本地预览完成：将导入 {preview.Items} 个条目、{preview.Folders} 个文件夹{skippedText}。再次点击「确认导入」即可加密并提交。{warningText}";
                 }
                 else
                 {
