@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -6,20 +7,25 @@ namespace Bytewarden.WinUI.Interop;
 
 internal static partial class RustCore
 {
-    [DllImport(LibraryName, EntryPoint = "bw_vault_bulk_action", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr VaultBulkActionNative(IntPtr json, IntPtr password, ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_vault_bulk_action")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr VaultBulkActionNative(IntPtr json, IntPtr password, ulong requestId);
 
-    [DllImport(LibraryName, EntryPoint = "bw_password_strength", CallingConvention = CallingConvention.Cdecl)]
-    private static extern int PasswordStrengthNative(IntPtr password, IntPtr username);
+    [LibraryImport(LibraryName, EntryPoint = "bw_password_strength")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial int PasswordStrengthNative(IntPtr password, IntPtr username);
 
-    [DllImport(LibraryName, EntryPoint = "bw_check_password_exposed", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr CheckPasswordExposedNative(IntPtr password, ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_check_password_exposed")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr CheckPasswordExposedNative(IntPtr password, ulong requestId);
 
-    [DllImport(LibraryName, EntryPoint = "bw_generate_username", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr GenerateUsernameNative(IntPtr json, ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_generate_username")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr GenerateUsernameNative(IntPtr json, ulong requestId);
 
-    [DllImport(LibraryName, EntryPoint = "bw_vault_fingerprint", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr VaultFingerprintNative();
+    [LibraryImport(LibraryName, EntryPoint = "bw_vault_fingerprint")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr VaultFingerprintNative();
 
     internal static VaultMutationResult BulkVaultAction(string[] ids, string action, string password, CancellationToken token)
     {

@@ -1,8 +1,9 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Bytewarden.WinUI.Interop;
 
-internal sealed class WindowsVaultEvents : IDisposable
+internal sealed partial class WindowsVaultEvents : IDisposable
 {
     private const uint WmWtsSessionChange = 0x02B1;
     private const uint WmPowerBroadcast = 0x0218;
@@ -15,7 +16,7 @@ internal sealed class WindowsVaultEvents : IDisposable
     private const nuint SubclassId = 1;
     private readonly nint _window;
     private readonly Action<VaultTimeoutMode> _onEvent;
-    private readonly SubclassProc _callback;
+    private GCHandle _selfHandle;
     private readonly nint _powerRegistration;
     private bool _subclassed;
 
@@ -23,12 +24,19 @@ internal sealed class WindowsVaultEvents : IDisposable
     {
         _window = window;
         _onEvent = onEvent;
-        _callback = WindowProc;
-        _subclassed = SetWindowSubclass(window, _callback, SubclassId, 0);
+        _selfHandle = GCHandle.Alloc(this);
+        unsafe
+        {
+            _subclassed = SetWindowSubclass(window, &WindowProc, SubclassId, (nuint)GCHandle.ToIntPtr(_selfHandle));
+        }
         if (_subclassed)
         {
             CanMonitorLock = WTSRegisterSessionNotification(window, NotifyForThisSession);
             _powerRegistration = RegisterSuspendResumeNotification(window, DeviceNotifyWindowHandle);
+        }
+        else
+        {
+            _selfHandle.Free();
         }
     }
 
@@ -37,9 +45,9 @@ internal sealed class WindowsVaultEvents : IDisposable
 
     internal bool IsForeground() => !IsIconic(_window) && GetAncestor(GetForegroundWindow(), GaRootOwner) == _window;
 
-    internal static bool TryGetLastInput(out uint timestamp)
+    internal static unsafe bool TryGetLastInput(out uint timestamp)
     {
-        var info = new LastInputInfo { Size = (uint)Marshal.SizeOf<LastInputInfo>() };
+        var info = new LastInputInfo { Size = (uint)sizeof(LastInputInfo) };
         var success = GetLastInputInfo(ref info);
         timestamp = info.Time;
         return success;
@@ -47,22 +55,32 @@ internal sealed class WindowsVaultEvents : IDisposable
 
     internal static uint MillisecondsSinceInput(uint timestamp) => unchecked(GetTickCount() - timestamp);
 
-    private nint WindowProc(nint window, uint message, nuint parameter, nint data, nuint subclassId, nuint reference)
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static nint WindowProc(nint window, uint message, nuint parameter, nint data, nuint subclassId, nuint reference)
     {
-        if (message == WmWtsSessionChange && parameter == WtsSessionLock)
-            _onEvent(VaultTimeoutMode.SystemLock);
-        else if (message == WmPowerBroadcast && parameter is PbtApmSuspend or PbtApmResumeAutomatic)
-            _onEvent(VaultTimeoutMode.SystemSleep);
+        if (reference != 0 && GCHandle.FromIntPtr((nint)reference).Target is WindowsVaultEvents self)
+        {
+            if (message == WmWtsSessionChange && parameter == WtsSessionLock)
+                self._onEvent(VaultTimeoutMode.SystemLock);
+            else if (message == WmPowerBroadcast && parameter is PbtApmSuspend or PbtApmResumeAutomatic)
+                self._onEvent(VaultTimeoutMode.SystemSleep);
+        }
         return DefSubclassProc(window, message, parameter, data);
     }
 
     public void Dispose()
     {
-        if (!_subclassed) return;
-        if (CanMonitorLock) WTSUnRegisterSessionNotification(_window);
-        if (_powerRegistration != 0) UnregisterSuspendResumeNotification(_powerRegistration);
-        RemoveWindowSubclass(_window, _callback, SubclassId);
-        _subclassed = false;
+        if (_subclassed)
+        {
+            if (CanMonitorLock) WTSUnRegisterSessionNotification(_window);
+            if (_powerRegistration != 0) UnregisterSuspendResumeNotification(_powerRegistration);
+            unsafe
+            {
+                RemoveWindowSubclass(_window, &WindowProc, SubclassId);
+            }
+            _subclassed = false;
+        }
+        if (_selfHandle.IsAllocated) _selfHandle.Free();
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -72,49 +90,46 @@ internal sealed class WindowsVaultEvents : IDisposable
         internal uint Time;
     }
 
-    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
-    private delegate nint SubclassProc(nint window, uint message, nuint parameter, nint data, nuint id, nuint reference);
-
-    [DllImport("comctl32.dll")]
+    [LibraryImport("comctl32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetWindowSubclass(nint window, SubclassProc proc, nuint id, nuint reference);
+    private static unsafe partial bool SetWindowSubclass(nint window, delegate* unmanaged[Stdcall]<nint, uint, nuint, nint, nuint, nuint, nint> proc, nuint id, nuint reference);
 
-    [DllImport("comctl32.dll")]
+    [LibraryImport("comctl32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool RemoveWindowSubclass(nint window, SubclassProc proc, nuint id);
+    private static unsafe partial bool RemoveWindowSubclass(nint window, delegate* unmanaged[Stdcall]<nint, uint, nuint, nint, nuint, nuint, nint> proc, nuint id);
 
-    [DllImport("comctl32.dll")]
-    private static extern nint DefSubclassProc(nint window, uint message, nuint parameter, nint data);
+    [LibraryImport("comctl32.dll")]
+    private static partial nint DefSubclassProc(nint window, uint message, nuint parameter, nint data);
 
-    [DllImport("wtsapi32.dll")]
+    [LibraryImport("wtsapi32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool WTSRegisterSessionNotification(nint window, uint flags);
+    private static partial bool WTSRegisterSessionNotification(nint window, uint flags);
 
-    [DllImport("wtsapi32.dll")]
+    [LibraryImport("wtsapi32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool WTSUnRegisterSessionNotification(nint window);
+    private static partial bool WTSUnRegisterSessionNotification(nint window);
 
-    [DllImport("user32.dll")]
-    private static extern nint RegisterSuspendResumeNotification(nint recipient, uint flags);
+    [LibraryImport("user32.dll")]
+    private static partial nint RegisterSuspendResumeNotification(nint recipient, uint flags);
 
-    [DllImport("user32.dll")]
+    [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool UnregisterSuspendResumeNotification(nint handle);
+    private static partial bool UnregisterSuspendResumeNotification(nint handle);
 
-    [DllImport("user32.dll")]
-    private static extern nint GetForegroundWindow();
+    [LibraryImport("user32.dll")]
+    private static partial nint GetForegroundWindow();
 
-    [DllImport("user32.dll")]
+    [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool IsIconic(nint window);
+    private static partial bool IsIconic(nint window);
 
-    [DllImport("user32.dll")]
-    private static extern nint GetAncestor(nint window, uint flags);
+    [LibraryImport("user32.dll")]
+    private static partial nint GetAncestor(nint window, uint flags);
 
-    [DllImport("user32.dll")]
+    [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetLastInputInfo(ref LastInputInfo info);
+    private static partial bool GetLastInputInfo(ref LastInputInfo info);
 
-    [DllImport("kernel32.dll")]
-    private static extern uint GetTickCount();
+    [LibraryImport("kernel32.dll")]
+    private static partial uint GetTickCount();
 }

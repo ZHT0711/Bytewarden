@@ -341,12 +341,6 @@ pub fn toggle_switch_animated(
         )
 }
 
-/// Convenience wrapper for static ToggleSwitch rendering.
-#[allow(dead_code)]
-pub fn toggle_switch(id: impl Into<ElementId>, checked: bool) -> Stateful<Div> {
-    toggle_switch_animated(id, checked, if checked { 1. } else { 0. })
-}
-
 /// Zero-Path chevron indicator (`0.0` = right `›`, `1.0` = down `⌄`).
 /// Uses cached DirectWrite glyph sprites instead of `PathBuilder` so GPUI never
 /// allocates full-window 4x MSAA `PathResources` textures (~80-160 MB on High-DPI).

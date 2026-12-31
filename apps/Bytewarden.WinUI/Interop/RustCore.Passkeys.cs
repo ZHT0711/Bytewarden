@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 
@@ -16,26 +17,36 @@ internal sealed record PasskeyPending(string Id, bool Creating, string? RelyingP
 
 internal static partial class RustCore
 {
-    [DllImport(LibraryName, EntryPoint = "bw_passkey_start", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr PasskeyStartNative();
-    [DllImport(LibraryName, EntryPoint = "bw_passkey_register", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr PasskeyRegisterNative();
-    [DllImport(LibraryName, EntryPoint = "bw_passkey_state", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr PasskeyStateNative();
-    [DllImport(LibraryName, EntryPoint = "bw_passkey_sync_metadata", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr PasskeySyncMetadataNative();
-    [DllImport(LibraryName, EntryPoint = "bw_passkey_has_pending", CallingConvention = CallingConvention.Cdecl)]
-    private static extern byte PasskeyHasPendingNative();
-    [DllImport(LibraryName, EntryPoint = "bw_passkey_pending", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr PasskeyPendingNative();
-    [DllImport(LibraryName, EntryPoint = "bw_passkey_respond", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr PasskeyRespondNative(IntPtr json, IntPtr password, nuint window);
-    [DllImport(LibraryName, EntryPoint = "bw_passkey_cancel", CallingConvention = CallingConvention.Cdecl)]
-    private static extern void PasskeyCancelNative(IntPtr id);
-    [DllImport(LibraryName, EntryPoint = "bw_passkey_dismiss_refusal", CallingConvention = CallingConvention.Cdecl)]
-    private static extern void PasskeyDismissRefusalNative(IntPtr id);
-    [DllImport(LibraryName, EntryPoint = "bw_passkey_active", CallingConvention = CallingConvention.Cdecl)]
-    private static extern byte PasskeyActiveNative(IntPtr id);
+    [LibraryImport(LibraryName, EntryPoint = "bw_passkey_start")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr PasskeyStartNative();
+    [LibraryImport(LibraryName, EntryPoint = "bw_passkey_register")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr PasskeyRegisterNative();
+    [LibraryImport(LibraryName, EntryPoint = "bw_passkey_state")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr PasskeyStateNative();
+    [LibraryImport(LibraryName, EntryPoint = "bw_passkey_sync_metadata")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr PasskeySyncMetadataNative();
+    [LibraryImport(LibraryName, EntryPoint = "bw_passkey_has_pending")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial byte PasskeyHasPendingNative();
+    [LibraryImport(LibraryName, EntryPoint = "bw_passkey_pending")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr PasskeyPendingNative();
+    [LibraryImport(LibraryName, EntryPoint = "bw_passkey_respond")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr PasskeyRespondNative(IntPtr json, IntPtr password, nuint window);
+    [LibraryImport(LibraryName, EntryPoint = "bw_passkey_cancel")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial void PasskeyCancelNative(IntPtr id);
+    [LibraryImport(LibraryName, EntryPoint = "bw_passkey_dismiss_refusal")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial void PasskeyDismissRefusalNative(IntPtr id);
+    [LibraryImport(LibraryName, EntryPoint = "bw_passkey_active")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial byte PasskeyActiveNative(IntPtr id);
 
     internal static void StartPasskeys() => ReadJson<bool>(PasskeyStartNative());
     internal static void RegisterPasskeys() => ReadJson<bool>(PasskeyRegisterNative());

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 
@@ -12,8 +13,9 @@ internal static partial class RustCore
         public override string ToString() => Format;
     }
 
-    [DllImport(LibraryName, EntryPoint = "bw_vault_import", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr VaultImportNative(IntPtr account, IntPtr source, IntPtr password, ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_vault_import")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr VaultImportNative(IntPtr account, IntPtr source, IntPtr password, ulong requestId);
 
     internal static VaultMutationResult ImportVault(string account, string path, string password, CancellationToken token)
     {
@@ -24,8 +26,9 @@ internal static partial class RustCore
             token, acknowledgedWrite: true);
     }
 
-    [DllImport(LibraryName, EntryPoint = "bw_vault_export", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr VaultExportNative(IntPtr request, IntPtr password, ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_vault_export")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr VaultExportNative(IntPtr request, IntPtr password, ulong requestId);
 
     internal static VaultExportReport ExportVault(string account, string path, string format, bool allowPlaintext,
         string masterPassword, string exportPassword, CancellationToken token)

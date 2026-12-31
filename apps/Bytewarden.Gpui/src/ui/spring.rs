@@ -19,7 +19,6 @@ pub struct SpringConfig {
     pub epsilon: f32,
 }
 
-#[allow(dead_code)]
 impl SpringConfig {
     /// Crisp with subtle, playful overshoot (~6%). Ideal for toasts, modals,
     /// command palette pop-ins, active indicator pills, and favorite pulses.
@@ -34,14 +33,6 @@ impl SpringConfig {
     pub const FLUID: Self = Self {
         stiffness: 320.,
         damping: 29.,
-        epsilon: 0.001,
-    };
-
-    /// Plush critically-damped glide (0% overshoot). Ideal for sidebar width
-    /// and dimmed overlay backdrops.
-    pub const GENTLE: Self = Self {
-        stiffness: 220.,
-        damping: 29.5,
         epsilon: 0.001,
     };
 
@@ -102,7 +93,6 @@ impl Spring {
         }
     }
 
-    #[allow(dead_code)]
     pub fn target(&self) -> f32 {
         self.target
     }
