@@ -23,9 +23,10 @@ pub use crate::crypto::HistorySecret;
 pub use crate::vault::{developer_limits, token_expiry};
 pub use crate::vault::{
     is_variable_name, BrowserSite, DeveloperChoice, DeveloperFields, DeveloperKind, LoginField,
-    LoginValue, VaultFolder as Folder, VaultHealthFinding as HealthFinding,
+    LoginValue, MutationImpact, VaultFolder as Folder, VaultHealthFinding as HealthFinding,
     VaultHealthIssue as HealthIssue, VaultHealthReport as HealthReport, VaultItem as Item,
-    VaultMutationResult as Mutation, VaultOverview as Overview,
+    VaultMutationDelta as MutationDelta, VaultMutationResult as Mutation,
+    VaultOverview as Overview,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -542,11 +543,8 @@ impl Request {
         password: &str,
         field: LoginField,
     ) -> Result<Option<LoginValue>, Error> {
-        self.quick_read(account, async |active| {
-            active
-                .vault
-                .quick_login(&active.client, id, password, field)
-                .await
+        self.quick_read(account, async |client, vault| {
+            vault.quick_login(&client, id, password, field).await
         })
     }
 
@@ -559,33 +557,33 @@ impl Request {
         password: &str,
         revision: &str,
     ) -> Result<DeveloperFields, Error> {
-        self.quick_read(account, async |active| {
-            active
-                .vault
-                .quick_developer(&active.client, id, password, revision)
-                .await
+        self.quick_read(account, async |client, vault| {
+            vault.quick_developer(&client, id, password, revision).await
         })
     }
 
     fn quick_read<T>(
         self,
         account: &str,
-        read: impl std::ops::AsyncFnOnce(&AuthSession) -> Result<T, VaultError>,
+        read: impl std::ops::AsyncFnOnce(Client, VaultCache) -> Result<T, VaultError>,
     ) -> Result<T, Error> {
         let account = uuid::Uuid::parse_str(account).map_err(|_| Error::validation())?;
         let runtime = runtime().ok_or_else(Error::internal)?;
-        let guard = auth_client()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let active = guard
-            .active
-            .as_ref()
-            .filter(|_| session() == Session::Unlocked)
-            .ok_or_else(|| Error::from_code(vault_access_code()))?;
-        if active.account_id != account || !self.is_current() {
-            return Err(Error::from_code("cancelled"));
-        }
-        match runtime.block_on(auth_request::run(self.0, read(active))) {
+        let (client, vault) = {
+            let guard = auth_client()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let active = guard
+                .active
+                .as_ref()
+                .filter(|_| session() == Session::Unlocked)
+                .ok_or_else(|| Error::from_code(vault_access_code()))?;
+            if active.account_id != account || !self.is_current() {
+                return Err(Error::from_code("cancelled"));
+            }
+            (active.client.clone(), active.vault.clone())
+        };
+        match runtime.block_on(auth_request::run(self.0, read(client, vault))) {
             Ok(Ok(value)) if self.is_current() => Ok(value),
             Ok(Ok(_)) | Err(RequestError::Cancelled) => Err(Error::from_code("cancelled")),
             Err(RequestError::TimedOut) => Err(Error::from_code("timedOut")),
@@ -595,17 +593,20 @@ impl Request {
 
     pub fn browser_site(self, id: &str, page: &str) -> Result<BrowserSite, Error> {
         let runtime = runtime().ok_or_else(Error::internal)?;
-        let guard = auth_client()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let session = guard
-            .active
-            .as_ref()
-            .filter(|_| session() == Session::Unlocked)
-            .ok_or_else(|| Error::from_code(vault_access_code()))?;
+        let (client, vault) = {
+            let guard = auth_client()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let session = guard
+                .active
+                .as_ref()
+                .filter(|_| session() == Session::Unlocked)
+                .ok_or_else(|| Error::from_code(vault_access_code()))?;
+            (session.client.clone(), session.vault.clone())
+        };
         match runtime.block_on(auth_request::run(
             self.0,
-            session.vault.browser_site(&session.client, id, page),
+            vault.browser_site(&client, id, page),
         )) {
             Ok(Ok(site)) if self.is_current() => Ok(site),
             Ok(Ok(_)) | Err(RequestError::Cancelled) => Err(Error::from_code("cancelled")),
@@ -657,14 +658,13 @@ impl Request {
         action: ItemAction,
         revision: &str,
         password: &str,
-    ) -> Result<Overview, Error> {
+    ) -> Result<Mutation, Error> {
         self.write(VaultWriteCommand::Action {
             id: checked_argument(id)?.into(),
             action: action.code().into(),
             revision: checked_argument(revision)?.into(),
             password: Zeroizing::new(checked_argument(password)?.into()),
         })
-        .map(|result| result.overview)
     }
 
     pub(super) fn write(self, command: VaultWriteCommand) -> Result<Mutation, Error> {

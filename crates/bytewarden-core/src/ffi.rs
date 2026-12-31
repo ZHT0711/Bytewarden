@@ -82,6 +82,7 @@ const SESSION_UNLOCKED: u8 = 1;
 const SESSION_LOCKED: u8 = 2;
 static SESSION_STATE: AtomicU8 = AtomicU8::new(SESSION_SIGNED_OUT);
 static AUTH_CLIENT: OnceLock<Mutex<AuthAccounts>> = OnceLock::new();
+static VAULT_MUTATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static ASYNC_RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
 static GENERATOR: OnceLock<GeneratorClient> = OnceLock::new();
 static RISK_CLIENT: OnceLock<Client> = OnceLock::new();
@@ -95,6 +96,7 @@ struct AuthServer {
 
 pub(super) struct AuthSession {
     account_id: uuid::Uuid,
+    session_epoch: u64,
     email: String,
     server_mode: u32,
     server_url: String,
@@ -122,8 +124,17 @@ struct OpenDetail {
     has_attachments: bool,
 }
 
+pub(super) fn clone_unlock_data(
+    value: &Option<PasswordLoginUnlockData>,
+) -> Option<PasswordLoginUnlockData> {
+    value.as_ref().map(|data| PasswordLoginUnlockData {
+        master_password: data.master_password.clone(),
+        account: data.account.clone(),
+    })
+}
+
 #[cfg(any(windows, unix))]
-#[derive(PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedUnlockData {
     master_password: bw_sdk_core::key_management::MasterPasswordUnlockData,
@@ -183,7 +194,12 @@ impl Drop for PersistedSessionTokens {
 }
 
 impl AuthSession {
+    pub(super) fn bump_epoch(&mut self) {
+        self.session_epoch = self.session_epoch.wrapping_add(1).max(1);
+    }
+
     fn clear_vault_keys(&mut self) -> bool {
+        self.bump_epoch();
         self.open_detail = None;
         self.vault.discard_overview();
         catch_unwind(AssertUnwindSafe(|| {
@@ -199,7 +215,7 @@ impl AuthSession {
             return;
         };
         let pending_write = crate::local_cache::has_pending(&identity);
-        let Ok(envelope) = serde_json::from_slice::<PersistedVaultEnvelope>(&encoded) else {
+        let Ok(mut envelope) = serde_json::from_slice::<PersistedVaultEnvelope>(&encoded) else {
             crate::local_cache::remove(&identity);
             return;
         };
@@ -219,11 +235,15 @@ impl AuthSession {
             crate::local_cache::remove(&identity);
             return;
         }
+        let journal_uncertain = replay_journal_entries(
+            &mut envelope.state,
+            crate::local_cache::load_journal(&identity),
+        );
         let Ok(mut cache) = VaultCache::from_saved_state(envelope.state) else {
             crate::local_cache::remove(&identity);
             return;
         };
-        if pending_write {
+        if pending_write || journal_uncertain {
             cache.mark_write_uncertain();
         }
         if runtime
@@ -241,11 +261,34 @@ impl AuthSession {
 }
 
 #[cfg(any(windows, unix))]
+fn replay_journal_entries(
+    state: &mut EncryptedVaultState,
+    journal: crate::local_cache::LoadedJournal,
+) -> bool {
+    let mut uncertain = journal.truncated;
+    for raw in journal.entries {
+        match serde_json::from_slice::<crate::vault::CacheJournalEntry>(&raw) {
+            Ok(entry) => {
+                if !state.apply_journal_entry(entry) {
+                    uncertain = true;
+                    break;
+                }
+            }
+            Err(_) => {
+                uncertain = true;
+                break;
+            }
+        }
+    }
+    uncertain
+}
+
+#[cfg(any(windows, unix))]
 pub(super) fn restore_persisted_sessions(limit: usize) -> Vec<AuthSession> {
     let mut sessions = crate::local_cache::entries()
         .filter_map(|(digest, encoded)| {
             let pending_write = crate::local_cache::has_pending_digest(&digest);
-            let envelope = serde_json::from_slice::<PersistedVaultEnvelope>(&encoded).ok()?;
+            let mut envelope = serde_json::from_slice::<PersistedVaultEnvelope>(&encoded).ok()?;
             if envelope.version != 2 || envelope.email != envelope.email.trim().to_lowercase() {
                 return None;
             }
@@ -257,8 +300,12 @@ pub(super) fn restore_persisted_sessions(limit: usize) -> Vec<AuthSession> {
                 return None;
             }
             let unlock_data = envelope.unlock_data.map(PasswordLoginUnlockData::from)?;
+            let journal_uncertain = replay_journal_entries(
+                &mut envelope.state,
+                crate::local_cache::load_journal_digest(&digest),
+            );
             let mut vault = VaultCache::from_saved_state(envelope.state).ok()?;
-            if pending_write {
+            if pending_write || journal_uncertain {
                 vault.mark_write_uncertain();
             }
             if !vault.has_cached_snapshot() {
@@ -275,6 +322,7 @@ pub(super) fn restore_persisted_sessions(limit: usize) -> Vec<AuthSession> {
             ));
             Some(AuthSession {
                 account_id: envelope.account_id,
+                session_epoch: 1,
                 email: envelope.email,
                 server_mode: envelope.server_mode,
                 server_url: envelope.server_url,
@@ -348,43 +396,115 @@ fn persist_session_tokens_with_runtime(session: &AuthSession, runtime: &tokio::r
 }
 
 #[cfg(any(windows, unix))]
-fn persist_session_tokens(session: &AuthSession) {
-    if tokio::runtime::Handle::try_current().is_err() {
-        if let Some(rt) = runtime() {
-            persist_session_tokens_with_runtime(session, rt);
+#[derive(Clone)]
+pub(super) struct PersistedVaultMeta {
+    identity: String,
+    email: String,
+    server_mode: u32,
+    server_url: String,
+    device_identifier: String,
+    account_id: uuid::Uuid,
+    unlock_data: Option<PersistedUnlockData>,
+    offline_only: bool,
+    client: Client,
+}
+
+#[cfg(any(windows, unix))]
+impl PersistedVaultMeta {
+    pub(super) fn from_session(session: &AuthSession) -> Self {
+        Self {
+            identity: local_cache_identity(session),
+            email: session.email.clone(),
+            server_mode: session.server_mode,
+            server_url: session.server_url.clone(),
+            device_identifier: session.device_identifier.clone(),
+            account_id: session.account_id,
+            unlock_data: session.unlock_data.as_ref().map(PersistedUnlockData::from),
+            offline_only: session.offline_only,
+            client: session.client.clone(),
         }
     }
 }
 
 #[cfg(any(windows, unix))]
-fn persist_cached_vault(session: &AuthSession) {
-    if !crate::local_cache::is_configured() || !session.vault.has_cached_snapshot() {
+fn persist_session_tokens_for(client: &Client, identity: &str, offline_only: bool) {
+    if !crate::local_cache::is_configured() || offline_only {
         return;
     }
-    let Some(unlock_data) = session.unlock_data.as_ref() else {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return;
+    }
+    let Some(rt) = runtime() else {
         return;
     };
-    let Ok(state) = session.vault.snapshot_state() else {
+    let Some(tokens) = rt.block_on(async {
+        client
+            .platform()
+            .state()
+            .value::<bw_sdk_core::client::persisted_state::AUTHENTICATION_TOKENS>()
+            .try_get()
+            .await
+            .ok()
+            .flatten()
+    }) else {
+        return;
+    };
+    let Some(refresh_token) = tokens.refresh_token.filter(|r| !r.is_empty()) else {
+        return;
+    };
+    if tokens.access_token.is_empty() {
+        return;
+    }
+    let record = PersistedSessionTokens {
+        version: 1,
+        access_token: tokens.access_token,
+        refresh_token,
+        expires_on: tokens.expires_on,
+    };
+    if let Ok(encoded) = serde_json::to_vec(&record).map(Zeroizing::new) {
+        let _ = crate::local_cache::save_session_tokens(identity, &encoded);
+    }
+}
+
+#[cfg(any(windows, unix))]
+fn persist_cached_vault_with_meta(meta: &PersistedVaultMeta, vault: &VaultCache) {
+    if !crate::local_cache::is_configured() || !vault.has_cached_snapshot() {
+        return;
+    }
+    let Some(unlock_data) = meta.unlock_data.clone() else {
+        return;
+    };
+    let Ok(state) = vault.snapshot_state() else {
         return;
     };
     let envelope = PersistedVaultEnvelope {
         version: 2,
-        email: session.email.clone(),
-        server_mode: session.server_mode,
-        server_url: session.server_url.clone(),
-        device_identifier: session.device_identifier.clone(),
-        account_id: session.account_id,
-        unlock_data: Some(unlock_data.into()),
+        email: meta.email.clone(),
+        server_mode: meta.server_mode,
+        server_url: meta.server_url.clone(),
+        device_identifier: meta.device_identifier.clone(),
+        account_id: meta.account_id,
+        unlock_data: Some(unlock_data),
         state,
     };
     let Ok(encoded) = serde_json::to_vec(&envelope).map(Zeroizing::new) else {
         return;
     };
-    let identity = local_cache_identity(session);
-    if crate::local_cache::save(&identity, &encoded) {
-        crate::local_cache::clear_pending(&identity);
+    if crate::local_cache::save(&meta.identity, &encoded) {
+        crate::local_cache::clear_pending(&meta.identity);
     }
-    persist_session_tokens(session);
+    persist_session_tokens_for(&meta.client, &meta.identity, meta.offline_only);
+}
+
+#[cfg(any(windows, unix))]
+pub(super) fn compact_journal_if_needed(meta: &PersistedVaultMeta, vault: &VaultCache) {
+    if !crate::local_cache::is_configured()
+        || !crate::local_cache::has_journal(&meta.identity)
+        || vault.needs_reconciliation()
+    {
+        return;
+    }
+    persist_cached_vault_with_meta(meta, vault);
 }
 
 #[cfg(any(windows, unix))]
@@ -394,32 +514,122 @@ struct CacheWrite {
 
 #[cfg(any(windows, unix))]
 impl CacheWrite {
-    fn begin(session: &AuthSession) -> Result<Self, VaultError> {
+    fn begin_identity(identity: &str, has_cached_snapshot: bool) -> Result<Self, VaultError> {
         use crate::local_cache;
 
-        if !session.vault.has_cached_snapshot() || !local_cache::is_configured() {
+        if !has_cached_snapshot || !local_cache::is_configured() {
             return Ok(Self { new_marker: false });
         }
-        let identity = local_cache_identity(session);
         // An older marker may represent a confirmed write whose snapshot could not be saved.
-        let new_marker = !local_cache::has_pending(&identity);
-        if !local_cache::mark_pending(&identity) {
+        let new_marker = !local_cache::has_pending(identity);
+        if !local_cache::mark_pending(identity) {
             return Err(VaultError::LocalStorage);
         }
         Ok(Self { new_marker })
     }
 
-    fn finish(self, session: &AuthSession, snapshot_changed: bool) {
-        if session.vault.needs_reconciliation() {
+    fn finish_full(self, meta: &PersistedVaultMeta, vault: &VaultCache, snapshot_changed: bool) {
+        if vault.needs_reconciliation() {
             // Keep the last confirmed snapshot and the durable marker; don't save partial state.
             return;
         }
         if snapshot_changed {
-            persist_cached_vault(session);
+            persist_cached_vault_with_meta(meta, vault);
         } else if self.new_marker {
-            crate::local_cache::clear_pending(&local_cache_identity(session));
+            crate::local_cache::clear_pending(&meta.identity);
         }
     }
+
+    fn finish_with_journal(
+        self,
+        meta: &PersistedVaultMeta,
+        vault: &VaultCache,
+        entry: Option<&crate::vault::CacheJournalEntry>,
+    ) {
+        if vault.needs_reconciliation() {
+            return;
+        }
+        let Some(entry) = entry else {
+            if self.new_marker {
+                crate::local_cache::clear_pending(&meta.identity);
+            }
+            return;
+        };
+        if !crate::local_cache::is_configured() || !vault.has_cached_snapshot() {
+            if self.new_marker {
+                crate::local_cache::clear_pending(&meta.identity);
+            }
+            return;
+        }
+        if !self.new_marker {
+            // An older pending marker exists from a previous failed persistence; only a full
+            // snapshot rewrite can safely reconcile disk state and clear it.
+            persist_cached_vault_with_meta(meta, vault);
+            return;
+        }
+        let Ok(encoded) = serde_json::to_vec(entry).map(Zeroizing::new) else {
+            persist_cached_vault_with_meta(meta, vault);
+            return;
+        };
+        match crate::local_cache::append_journal(&meta.identity, &encoded) {
+            Some(crate::local_cache::JournalAppendOutcome::Appended) => {
+                crate::local_cache::clear_pending(&meta.identity);
+                persist_session_tokens_for(&meta.client, &meta.identity, meta.offline_only);
+            }
+            Some(crate::local_cache::JournalAppendOutcome::NeedsCompaction) => {
+                persist_cached_vault_with_meta(meta, vault);
+            }
+            None => {
+                // Leave the durable pending marker so the next startup reconciles with the server.
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, unix))]
+fn journal_entry_for_mutation(
+    vault: &VaultCache,
+    result: &VaultMutationResult,
+    preset: Option<crate::vault::CacheJournalEntry>,
+) -> Option<crate::vault::CacheJournalEntry> {
+    if preset.is_some() {
+        return preset;
+    }
+    let delta = result.delta.as_ref()?;
+    if delta.upsert_folders.len() == 1
+        && delta.remove_folder_ids.is_empty()
+        && delta.upsert_items.is_empty()
+        && delta.remove_item_ids.is_empty()
+    {
+        let folder = vault
+            .find_folder_encrypted(&delta.upsert_folders[0].id)
+            .ok()??;
+        return Some(crate::vault::CacheJournalEntry::UpsertFolder(Box::new(
+            folder,
+        )));
+    }
+    if delta.remove_item_ids.len() == 1
+        && delta.upsert_items.is_empty()
+        && delta.upsert_folders.is_empty()
+        && delta.remove_folder_ids.is_empty()
+    {
+        return Some(crate::vault::CacheJournalEntry::DeleteCipher {
+            id: delta.remove_item_ids[0].clone(),
+        });
+    }
+    if delta.upsert_items.len() == 1
+        && delta.remove_item_ids.is_empty()
+        && delta.upsert_folders.is_empty()
+        && delta.remove_folder_ids.is_empty()
+    {
+        let cipher = vault
+            .find_cipher_encrypted(&delta.upsert_items[0].id)
+            .ok()??;
+        return Some(crate::vault::CacheJournalEntry::UpsertCipher(Box::new(
+            cipher,
+        )));
+    }
+    None
 }
 
 struct DeviceLoginMiddleware {
@@ -549,6 +759,10 @@ pub(crate) static AUTH_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn auth_client() -> &'static Mutex<AuthAccounts> {
     AUTH_CLIENT.get_or_init(|| Mutex::new(AuthAccounts::default()))
+}
+
+pub(super) fn vault_mutation_lock() -> &'static Mutex<()> {
+    VAULT_MUTATION_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 fn auth_server(mode: u32, base_url: &str) -> Option<AuthServer> {
@@ -691,6 +905,7 @@ fn auth_client_for_server<'a>(
         let middleware = Arc::new(DeviceLoginMiddleware::new(device_identifier.clone()));
         *session = Some(AuthSession {
             account_id: uuid::Uuid::new_v4(),
+            session_epoch: 1,
             email: email.to_owned(),
             server_mode,
             server_url: if server_mode == 2 {
@@ -1598,23 +1813,24 @@ pub extern "C" fn bw_vault_overview() -> *mut c_char {
 
 fn vault_overview<T>(project: impl FnOnce(&VaultOverview) -> T) -> Result<T, String> {
     catch_unwind(AssertUnwindSafe(|| {
-        let guard = auth_client()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(session) = guard
-            .active
-            .as_ref()
-            .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
-        else {
-            return Err(vault_access_code().into());
+        let vault = {
+            let guard = auth_client()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(session) = guard
+                .active
+                .as_ref()
+                .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
+            else {
+                return Err(vault_access_code().into());
+            };
+            if session.vault.needs_reconciliation() {
+                return Err("notSynced".into());
+            }
+            session.vault.clone()
         };
-        if session.vault.needs_reconciliation() {
-            return Err("notSynced".into());
-        }
-        session
-            .vault
-            .overview()
-            .map(project)
+        vault
+            .with_overview(project)
             .map_err(|error| error.to_string())
     }))
     .unwrap_or_else(|_| Err("internal".into()))
@@ -1630,61 +1846,124 @@ fn vault_sync<T>(request_id: u64, project: impl FnOnce(&VaultOverview) -> T) -> 
         let Some(runtime) = runtime() else {
             return Err("internal".into());
         };
-        let mut guard = auth_client()
+        let _mutation_guard = vault_mutation_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(session) = guard
-            .active
-            .as_mut()
-            .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
-        else {
-            return Err(vault_access_code().into());
-        };
-        if session.offline_only {
-            return Err("signInRequired".into());
+        struct SyncSnapshot {
+            client: Client,
+            unlock_data: Option<PasswordLoginUnlockData>,
+            account_id: uuid::Uuid,
+            session_epoch: u64,
+            #[cfg(any(windows, unix))]
+            meta: PersistedVaultMeta,
         }
+        let mut snapshot = {
+            let guard = auth_client()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(session) = guard
+                .active
+                .as_ref()
+                .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
+            else {
+                return Err(vault_access_code().into());
+            };
+            if session.offline_only {
+                return Err("signInRequired".into());
+            }
+            SyncSnapshot {
+                client: session.client.clone(),
+                unlock_data: clone_unlock_data(&session.unlock_data),
+                account_id: session.account_id,
+                session_epoch: session.session_epoch,
+                #[cfg(any(windows, unix))]
+                meta: PersistedVaultMeta::from_session(session),
+            }
+        };
         let result = catch_unwind(AssertUnwindSafe(|| {
             runtime.block_on(auth_request::run(
                 request_id,
-                VaultCache::fetch(&session.client, &mut session.unlock_data),
+                VaultCache::fetch(&snapshot.client, &mut snapshot.unlock_data),
             ))
         }));
         // Sync can discover key rotation before rejecting other data or being cancelled.
         // Revocation must not depend on installing the replacement overview.
         #[cfg(any(windows, unix))]
-        if session.unlock_data.is_none() {
-            pin::clear_session(session);
-            if !remove_cached_vault(session) {
+        if snapshot.unlock_data.is_none() {
+            {
+                let mut guard = auth_client()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(session) = guard.active.as_mut().filter(|session| {
+                    session.account_id == snapshot.account_id
+                        && session.session_epoch == snapshot.session_epoch
+                }) {
+                    session.unlock_data = None;
+                    session.bump_epoch();
+                    snapshot.session_epoch = session.session_epoch;
+                    pin::clear_session(session);
+                }
+            }
+            if !crate::local_cache::remove(&snapshot.meta.identity) {
                 return Err("cacheRevocationFailed".into());
             }
         }
         match result {
             Ok(Ok(Ok(cache))) if auth_request::is_current(request_id) => {
-                cache.activate(&session.client);
-                session.vault = cache;
-                session.open_detail = None;
+                let committed_vault = {
+                    let mut guard = auth_client()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let Some(session) = guard.active.as_mut().filter(|session| {
+                        bw_auth_session_state() == SESSION_UNLOCKED
+                            && session.account_id == snapshot.account_id
+                            && session.session_epoch == snapshot.session_epoch
+                            && auth_request::is_current(request_id)
+                    }) else {
+                        return Err("cancelled".into());
+                    };
+                    cache.activate(&session.client);
+                    session.vault = cache;
+                    session.open_detail = None;
+                    session.unlock_data = snapshot.unlock_data;
+                    #[cfg(any(windows, unix))]
+                    {
+                        snapshot.meta = PersistedVaultMeta::from_session(session);
+                    }
+                    session.vault.clone()
+                };
                 #[cfg(any(windows, unix))]
-                persist_cached_vault(session);
+                persist_cached_vault_with_meta(&snapshot.meta, &committed_vault);
                 #[cfg(windows)]
                 runtime.block_on(crate::passkey_provider::sync_metadata(
-                    &session.vault,
-                    &session.client,
+                    &committed_vault,
+                    &snapshot.client,
                 ));
-                session
-                    .vault
-                    .overview()
-                    .map(project)
+                committed_vault
+                    .with_overview(project)
                     .map_err(|error| error.to_string())
             }
             Ok(Ok(Ok(_))) | Ok(Err(RequestError::Cancelled)) => Err("cancelled".into()),
             Ok(Err(RequestError::TimedOut)) => Err("timedOut".into()),
             Ok(Ok(Err(VaultError::NotAuthenticated))) => {
-                session.offline_only = true;
+                {
+                    let mut guard = auth_client()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(session) = guard.active.as_mut().filter(|session| {
+                        session.account_id == snapshot.account_id
+                            && session.session_epoch == snapshot.session_epoch
+                    }) {
+                        session.offline_only = true;
+                        #[cfg(any(windows, unix))]
+                        {
+                            session.restored_tokens = None;
+                        }
+                    }
+                }
                 #[cfg(any(windows, unix))]
                 {
-                    session.restored_tokens = None;
-                    let _ =
-                        crate::local_cache::remove_session_tokens(&local_cache_identity(session));
+                    let _ = crate::local_cache::remove_session_tokens(&snapshot.meta.identity);
                 }
                 Err("signInRequired".into())
             }
@@ -1712,34 +1991,55 @@ pub unsafe extern "C" fn bw_vault_detail(
         let Some(runtime) = runtime() else {
             return vault_error("internal");
         };
-        let mut guard = auth_client()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(session) = guard
-            .active
-            .as_mut()
-            .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
-        else {
-            return vault_access_error();
+        let (client, vault, account_id, session_epoch) = {
+            let guard = auth_client()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(session) = guard
+                .active
+                .as_ref()
+                .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
+            else {
+                return vault_access_error();
+            };
+            (
+                session.client.clone(),
+                session.vault.clone(),
+                session.account_id,
+                session.session_epoch,
+            )
         };
         match runtime.block_on(auth_request::run(
             request_id,
-            session.vault.detail(&session.client, &id, &password),
+            vault.detail(&client, &id, &password),
         )) {
             Ok(Ok(mut detail)) if auth_request::is_current(request_id) => {
                 // Reuse this authorization only for the currently open item. The cache remains encrypted.
                 let has_totp = matches!(detail.totp, Some(VaultTotp::Ready { .. }));
-                let has_attachments = !session.vault.is_read_only()
+                let has_attachments = !vault.is_read_only()
                     && (!detail.attachment_files.is_empty() || detail.can_upload_attachments);
                 detail.totp_request_id = has_totp.then_some(request_id);
                 detail.attachment_request_id = has_attachments.then_some(request_id);
-                session.open_detail = (has_totp || has_attachments).then(|| OpenDetail {
-                    request_id,
-                    item_id: id,
-                    revision: detail.revision_date.clone(),
-                    has_totp,
-                    has_attachments,
-                });
+                {
+                    let mut guard = auth_client()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let Some(session) = guard.active.as_mut().filter(|session| {
+                        bw_auth_session_state() == SESSION_UNLOCKED
+                            && session.account_id == account_id
+                            && session.session_epoch == session_epoch
+                            && auth_request::is_current(request_id)
+                    }) else {
+                        return vault_error("cancelled");
+                    };
+                    session.open_detail = (has_totp || has_attachments).then(|| OpenDetail {
+                        request_id,
+                        item_id: id,
+                        revision: detail.revision_date.clone(),
+                        has_totp,
+                        has_attachments,
+                    });
+                }
                 vault_success(&detail)
             }
             Ok(Ok(_)) | Err(RequestError::Cancelled) => vault_error("cancelled"),
@@ -1759,31 +2059,38 @@ pub extern "C" fn bw_vault_totp_refresh(request_id: u64) -> *mut c_char {
         if !auth_request::is_current(request_id) {
             return vault_error("totpViewExpired");
         }
-        let guard = match auth_client().try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::WouldBlock) => return vault_error("totpBusy"),
-            Err(TryLockError::Poisoned(error)) => error.into_inner(),
-        };
-        let Some(session) = guard
-            .active
-            .as_ref()
-            .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
-        else {
-            return vault_access_error();
-        };
-        let Some(detail) = session
-            .open_detail
-            .as_ref()
-            .filter(|detail| detail.request_id == request_id && detail.has_totp)
-        else {
-            return vault_error("totpViewExpired");
+        let (client, vault, item_id) = {
+            let guard = match auth_client().try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::WouldBlock) => return vault_error("totpBusy"),
+                Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            };
+            let Some(session) = guard
+                .active
+                .as_ref()
+                .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
+            else {
+                return vault_access_error();
+            };
+            let Some(detail) = session
+                .open_detail
+                .as_ref()
+                .filter(|detail| detail.request_id == request_id && detail.has_totp)
+            else {
+                return vault_error("totpViewExpired");
+            };
+            (
+                session.client.clone(),
+                session.vault.clone(),
+                detail.item_id.clone(),
+            )
         };
         let Some(runtime) = runtime() else {
             return vault_error("internal");
         };
         match runtime.block_on(auth_request::run(
             request_id,
-            session.vault.refresh_totp(&session.client, &detail.item_id),
+            vault.refresh_totp(&client, &item_id),
         )) {
             Ok(Ok(code)) if auth_request::is_current(request_id) => vault_success(&code),
             Ok(Ok(_)) | Err(RequestError::Cancelled) => vault_error("totpViewExpired"),
@@ -1811,25 +2118,34 @@ pub unsafe extern "C" fn bw_vault_download_attachment(
         let Some(runtime) = runtime() else {
             return vault_error("internal");
         };
-        let guard = auth_client()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(session) = guard
-            .active
-            .as_ref()
-            .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
-        else {
-            return vault_access_error();
-        };
-        if !auth_request::is_current(request_id) {
-            return vault_error("attachmentViewExpired");
-        }
-        let Some(detail) = session
-            .open_detail
-            .as_ref()
-            .filter(|detail| detail.request_id == request_id && detail.has_attachments)
-        else {
-            return vault_error("attachmentViewExpired");
+        let (client, vault, api_url, item_id, revision) = {
+            let guard = auth_client()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(session) = guard
+                .active
+                .as_ref()
+                .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
+            else {
+                return vault_access_error();
+            };
+            if !auth_request::is_current(request_id) {
+                return vault_error("attachmentViewExpired");
+            }
+            let Some(detail) = session
+                .open_detail
+                .as_ref()
+                .filter(|detail| detail.request_id == request_id && detail.has_attachments)
+            else {
+                return vault_error("attachmentViewExpired");
+            };
+            (
+                session.client.clone(),
+                session.vault.clone(),
+                session.server.api_url.clone(),
+                detail.item_id.clone(),
+                detail.revision.clone(),
+            )
         };
         let destination = Path::new(&destination);
         if !destination.is_absolute() || destination.file_name().is_none() {
@@ -1840,10 +2156,10 @@ pub unsafe extern "C" fn bw_vault_download_attachment(
         };
         match runtime.block_on(auth_request::run_transfer(
             request_id,
-            session.vault.stage_attachment_download(
-                &session.client,
-                &session.server.api_url,
-                (&detail.item_id, &detail.revision),
+            vault.stage_attachment_download(
+                &client,
+                &api_url,
+                (&item_id, &revision),
                 &attachment_id,
                 destination,
             ),
@@ -1882,19 +2198,22 @@ pub unsafe extern "C" fn bw_vault_editor(
         let Some(runtime) = runtime() else {
             return vault_error("internal");
         };
-        let guard = auth_client()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(session) = guard
-            .active
-            .as_ref()
-            .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
-        else {
-            return vault_access_error();
+        let (client, vault) = {
+            let guard = auth_client()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(session) = guard
+                .active
+                .as_ref()
+                .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
+            else {
+                return vault_access_error();
+            };
+            (session.client.clone(), session.vault.clone())
         };
         match runtime.block_on(auth_request::run(
             request_id,
-            session.vault.editor(&session.client, &id, &password),
+            vault.editor(&client, &id, &password),
         )) {
             Ok(Ok(data)) if auth_request::is_current(request_id) => vault_success(&data),
             Ok(Ok(_)) | Err(RequestError::Cancelled) => vault_error("cancelled"),
@@ -1915,19 +2234,22 @@ pub unsafe extern "C" fn bw_vault_item_hosts(id: *const c_char, request_id: u64)
         let Some(runtime) = runtime() else {
             return vault_error("internal");
         };
-        let guard = auth_client()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(session) = guard
-            .active
-            .as_ref()
-            .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
-        else {
-            return vault_access_error();
+        let (client, vault) = {
+            let guard = auth_client()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(session) = guard
+                .active
+                .as_ref()
+                .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
+            else {
+                return vault_access_error();
+            };
+            (session.client.clone(), session.vault.clone())
         };
         match runtime.block_on(auth_request::run(
             request_id,
-            session.vault.item_hosts(&session.client, &id),
+            vault.item_hosts(&client, &id),
         )) {
             Ok(Ok(hosts)) if auth_request::is_current(request_id) => vault_success(&hosts),
             Ok(Ok(_)) | Err(RequestError::Cancelled) => vault_error("cancelled"),
@@ -1968,6 +2290,17 @@ enum VaultWriteCommand {
     },
 }
 
+#[cfg(any(windows, test))]
+fn command_affects_passkeys(command: &VaultWriteCommand) -> bool {
+    match command {
+        VaultWriteCommand::Update(..) | VaultWriteCommand::Import { .. } => true,
+        VaultWriteCommand::Action { action, .. } | VaultWriteCommand::BulkAction { action, .. } => {
+            !matches!(action.as_str(), "favorite" | "unfavorite")
+        }
+        _ => false,
+    }
+}
+
 fn perform_vault_write(command: VaultWriteCommand, request_id: u64) -> *mut c_char {
     match write_vault(command, request_id) {
         Ok(result) => vault_success(&result),
@@ -1980,81 +2313,130 @@ fn write_vault(command: VaultWriteCommand, request_id: u64) -> Result<VaultMutat
         let Some(runtime) = runtime() else {
             return Err("internal".into());
         };
-        let mut guard = auth_client()
+        let _mutation_guard = vault_mutation_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(session) = guard
-            .active
-            .as_mut()
-            .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
-        else {
-            return Err(vault_access_code().into());
-        };
-        if let Err(error) = session.vault.ensure_synced() {
-            return Err(error.to_string());
+        struct WriteSnapshot {
+            client: Client,
+            vault: VaultCache,
+            unlock_data: Option<PasswordLoginUnlockData>,
+            account_id: uuid::Uuid,
+            session_epoch: u64,
+            detail_target: Option<(String, String)>,
+            #[cfg(any(windows, unix))]
+            meta: PersistedVaultMeta,
+            #[cfg(any(windows, unix))]
+            has_cached_snapshot: bool,
         }
-        if let VaultWriteCommand::Import { account_id, .. } = &command {
-            if session.account_id != *account_id {
-                return Err("cancelled".into());
+        let mut snapshot = {
+            let guard = auth_client()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(session) = guard
+                .active
+                .as_ref()
+                .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
+            else {
+                return Err(vault_access_code().into());
+            };
+            if let Err(error) = session.vault.ensure_synced() {
+                return Err(error.to_string());
             }
-        }
-        let importing = matches!(&command, VaultWriteCommand::Import { .. });
-        session.vault.reset_write_attempt();
-        #[cfg(any(windows, unix))]
-        let cache_write = match CacheWrite::begin(session) {
-            Ok(write) => write,
-            Err(error) => return Err(error.to_string()),
+            if let VaultWriteCommand::Import { account_id, .. } = &command {
+                if session.account_id != *account_id {
+                    return Err("cancelled".into());
+                }
+            }
+            let detail_target = if matches!(
+                &command,
+                VaultWriteCommand::UploadAttachment(_) | VaultWriteCommand::DeleteAttachment(_)
+            ) {
+                Some(
+                    session
+                        .open_detail
+                        .as_ref()
+                        .filter(|detail| detail.request_id == request_id && detail.has_attachments)
+                        .map(|detail| (detail.item_id.clone(), detail.revision.clone()))
+                        .ok_or_else(|| VaultError::AttachmentViewExpired.to_string())?,
+                )
+            } else {
+                None
+            };
+            WriteSnapshot {
+                client: session.client.clone(),
+                vault: session.vault.clone(),
+                unlock_data: clone_unlock_data(&session.unlock_data),
+                account_id: session.account_id,
+                session_epoch: session.session_epoch,
+                detail_target,
+                #[cfg(any(windows, unix))]
+                meta: PersistedVaultMeta::from_session(session),
+                #[cfg(any(windows, unix))]
+                has_cached_snapshot: session.vault.has_cached_snapshot(),
+            }
         };
+        let importing = matches!(&command, VaultWriteCommand::Import { .. });
+        #[cfg(any(windows, unix))]
+        let preset_journal = match &command {
+            VaultWriteCommand::DeleteFolders(ids) => {
+                Some(crate::vault::CacheJournalEntry::DeleteFolders { ids: ids.clone() })
+            }
+            VaultWriteCommand::MoveItems(args) => {
+                Some(crate::vault::CacheJournalEntry::MoveCiphers {
+                    ids: args.ids.clone(),
+                    folder_id: args.folder_id,
+                })
+            }
+            _ => None,
+        };
+        snapshot.vault.reset_write_attempt();
+        #[cfg(any(windows, unix))]
+        let cache_write =
+            match CacheWrite::begin_identity(&snapshot.meta.identity, snapshot.has_cached_snapshot)
+            {
+                Ok(write) => write,
+                Err(error) => return Err(error.to_string()),
+            };
         let upload = matches!(&command, VaultWriteCommand::UploadAttachment(_));
         let mut pending_upload = None;
         #[cfg(windows)]
-        let affects_passkeys = matches!(
-            &command,
-            VaultWriteCommand::Create(..)
-                | VaultWriteCommand::Update(..)
-                | VaultWriteCommand::Import { .. }
-                | VaultWriteCommand::Action { .. }
-                | VaultWriteCommand::BulkAction { .. }
-        );
-        // Catch inside the session guard: a panic after sending a write must force reconciliation.
+        let affects_passkeys = command_affects_passkeys(&command);
+        // Catch inside the mutation guard: a panic after sending a write must force reconciliation.
         let result = catch_unwind(AssertUnwindSafe(|| {
             let write = async {
                 match command {
                     VaultWriteCommand::Create(data) => {
-                        session.vault.create(&session.client, data).await
+                        snapshot.vault.create(&snapshot.client, data).await
                     }
                     VaultWriteCommand::Update(data, password) => {
-                        Box::pin(session.vault.update(&session.client, data, &password)).await
+                        Box::pin(snapshot.vault.update(&snapshot.client, data, &password)).await
                     }
                     VaultWriteCommand::CreateFolder(name) => {
-                        session.vault.create_folder(&session.client, &name).await
+                        snapshot.vault.create_folder(&snapshot.client, &name).await
                     }
                     VaultWriteCommand::RenameFolder { id, name } => {
-                        session
+                        snapshot
                             .vault
-                            .rename_folder(&session.client, &id, &name)
+                            .rename_folder(&snapshot.client, &id, &name)
                             .await
                     }
                     VaultWriteCommand::DeleteFolders(ids) => {
-                        session.vault.delete_folders(&session.client, ids).await
+                        snapshot.vault.delete_folders(&snapshot.client, ids).await
                     }
                     VaultWriteCommand::MoveItems(args) => {
-                        session
+                        snapshot
                             .vault
-                            .move_items(&session.client, args.ids, args.folder_id)
+                            .move_items(&snapshot.client, args.ids, args.folder_id)
                             .await
                     }
                     VaultWriteCommand::UploadAttachment(path) => {
-                        let detail = session
-                            .open_detail
+                        let (item_id, revision) = snapshot
+                            .detail_target
                             .as_ref()
-                            .filter(|detail| {
-                                detail.request_id == request_id && detail.has_attachments
-                            })
                             .ok_or(VaultError::AttachmentViewExpired)?;
-                        Box::pin(session.vault.upload_attachment(
-                            &session.client,
-                            (&detail.item_id, &detail.revision),
+                        Box::pin(snapshot.vault.upload_attachment(
+                            &snapshot.client,
+                            (item_id, revision),
                             Path::new(&path),
                             request_id,
                             &mut pending_upload,
@@ -2062,32 +2444,39 @@ fn write_vault(command: VaultWriteCommand, request_id: u64) -> Result<VaultMutat
                         .await
                     }
                     VaultWriteCommand::DeleteAttachment(id) => {
-                        let detail = session
-                            .open_detail
+                        let (item_id, revision) = snapshot
+                            .detail_target
                             .as_ref()
-                            .filter(|detail| {
-                                detail.request_id == request_id && detail.has_attachments
-                            })
                             .ok_or(VaultError::AttachmentViewExpired)?;
-                        Box::pin(session.vault.delete_attachment(
-                            &session.client,
-                            (&detail.item_id, &detail.revision),
+                        Box::pin(snapshot.vault.delete_attachment(
+                            &snapshot.client,
+                            (item_id, revision),
                             &id,
                         ))
                         .await
                     }
                     VaultWriteCommand::Import {
                         source, password, ..
-                    } => Box::pin(export::import(session, &source, &password, request_id)).await,
+                    } => {
+                        Box::pin(export::import(
+                            &snapshot.client,
+                            &mut snapshot.vault,
+                            &mut snapshot.unlock_data,
+                            &source,
+                            &password,
+                            request_id,
+                        ))
+                        .await
+                    }
                     VaultWriteCommand::Action {
                         id,
                         action,
                         revision,
                         password,
                     } => {
-                        session
+                        snapshot
                             .vault
-                            .action(&session.client, &id, &action, &revision, &password)
+                            .action(&snapshot.client, &id, &action, &revision, &password)
                             .await
                     }
                     VaultWriteCommand::BulkAction {
@@ -2095,9 +2484,9 @@ fn write_vault(command: VaultWriteCommand, request_id: u64) -> Result<VaultMutat
                         action,
                         password,
                     } => {
-                        session
+                        snapshot
                             .vault
-                            .bulk_action(&session.client, ids, &action, &password)
+                            .bulk_action(&snapshot.client, ids, &action, &password)
                             .await
                     }
                 }
@@ -2108,46 +2497,113 @@ fn write_vault(command: VaultWriteCommand, request_id: u64) -> Result<VaultMutat
                 runtime.block_on(auth_request::run(request_id, write))
             }
         }));
-        #[cfg(any(windows, unix))]
         let rolled_back_upload = pending_upload.is_some();
         if let Some(pending) = pending_upload {
             // Once the upload future stops, rollback only the slot created by this request.
             let recovered = catch_unwind(AssertUnwindSafe(|| {
                 runtime.block_on(Box::pin(
-                    session.vault.rollback_upload(&session.client, pending),
+                    snapshot.vault.rollback_upload(&snapshot.client, pending),
                 ))
             }))
             .unwrap_or(false);
-            if !recovered || session.vault.needs_reconciliation() {
-                session.vault.mark_write_uncertain();
+            if !recovered || snapshot.vault.needs_reconciliation() {
+                snapshot.vault.mark_write_uncertain();
+                let mut guard = auth_client()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(session) = guard.active.as_mut().filter(|session| {
+                    session.account_id == snapshot.account_id
+                        && session.session_epoch == snapshot.session_epoch
+                }) {
+                    session.vault.mark_write_uncertain();
+                }
                 return Err("writeUncertain".into());
             }
-            session.open_detail = None;
         }
-        let interrupted = matches!(result, Ok(Err(_)) | Err(_)) && session.vault.write_in_flight();
+        let interrupted = matches!(result, Ok(Err(_)) | Err(_)) && snapshot.vault.write_in_flight();
         if interrupted {
-            session.vault.mark_write_uncertain();
+            snapshot.vault.mark_write_uncertain();
         }
         #[cfg(any(windows, unix))]
-        if importing && session.unlock_data.is_none() {
-            pin::clear_session(session);
-            if !remove_cached_vault(session) {
+        if importing && snapshot.unlock_data.is_none() {
+            {
+                let mut guard = auth_client()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(session) = guard.active.as_mut().filter(|session| {
+                    session.account_id == snapshot.account_id
+                        && session.session_epoch == snapshot.session_epoch
+                }) {
+                    session.unlock_data = None;
+                    session.bump_epoch();
+                    snapshot.session_epoch = session.session_epoch;
+                    pin::clear_session(session);
+                }
+            }
+            if !crate::local_cache::remove(&snapshot.meta.identity) {
                 return Err("cacheRevocationFailed".into());
             }
         }
+        let committed = {
+            let mut guard = auth_client()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(session) = guard.active.as_mut().filter(|session| {
+                bw_auth_session_state() == SESSION_UNLOCKED
+                    && session.account_id == snapshot.account_id
+                    && session.session_epoch == snapshot.session_epoch
+            }) {
+                if interrupted || snapshot.vault.needs_reconciliation() {
+                    session.vault.mark_write_uncertain();
+                } else if rolled_back_upload || matches!(result, Ok(Ok(Ok(_)))) {
+                    session.vault = snapshot.vault.clone();
+                    if rolled_back_upload || importing {
+                        session.open_detail = None;
+                    }
+                    if importing {
+                        session.unlock_data = snapshot.unlock_data;
+                        #[cfg(any(windows, unix))]
+                        {
+                            snapshot.meta = PersistedVaultMeta::from_session(session);
+                        }
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if !committed {
+            return if interrupted {
+                Err("writeUncertain".into())
+            } else {
+                Err("cancelled".into())
+            };
+        }
         #[cfg(any(windows, unix))]
-        cache_write.finish(
-            session,
-            rolled_back_upload || matches!(result, Ok(Ok(Ok(_)))),
-        );
+        {
+            if rolled_back_upload || importing {
+                cache_write.finish_full(&snapshot.meta, &snapshot.vault, true);
+            } else if let Ok(Ok(Ok(ref mutation))) = result {
+                if let Some(entry) =
+                    journal_entry_for_mutation(&snapshot.vault, mutation, preset_journal)
+                {
+                    cache_write.finish_with_journal(&snapshot.meta, &snapshot.vault, Some(&entry));
+                } else {
+                    cache_write.finish_full(&snapshot.meta, &snapshot.vault, true);
+                }
+            } else {
+                cache_write.finish_full(&snapshot.meta, &snapshot.vault, false);
+            }
+        }
         match result {
             // An acknowledged success is authoritative even if cancellation races its return.
             Ok(Ok(Ok(result))) => {
                 #[cfg(windows)]
                 if affects_passkeys {
                     runtime.block_on(crate::passkey_provider::sync_metadata(
-                        &session.vault,
-                        &session.client,
+                        &snapshot.vault,
+                        &snapshot.client,
                     ));
                 }
                 Ok(result)
@@ -2493,21 +2949,22 @@ pub(super) fn audit_vault_logins(
         let Some(runtime) = runtime() else {
             return Err("internal".into());
         };
-        let guard = auth_client()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(session) = guard
-            .active
-            .as_ref()
-            .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
-        else {
-            return Err(vault_access_code().into());
+        let (client, vault) = {
+            let guard = auth_client()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(session) = guard
+                .active
+                .as_ref()
+                .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
+            else {
+                return Err(vault_access_code().into());
+            };
+            (session.client.clone(), session.vault.clone())
         };
-        let fut = session
-            .vault
-            .audit_logins(&session.client, check_exposed, || {
-                !auth_request::is_current(request_id)
-            });
+        let fut = vault.audit_logins(&client, check_exposed, || {
+            !auth_request::is_current(request_id)
+        });
         let outcome = if check_exposed {
             runtime.block_on(auth_request::run_transfer(request_id, Box::pin(fut)))
         } else {
@@ -2923,6 +3380,7 @@ mod tests {
             let mut accounts = super::auth_client().lock().unwrap();
             accounts.active = Some(super::AuthSession {
                 account_id: uuid::Uuid::new_v4(),
+                session_epoch: 1,
                 email: "fingerprint@example.invalid".to_owned(),
                 server_mode: 0,
                 server_url: String::new(),
@@ -2956,5 +3414,193 @@ mod tests {
         assert_eq!(super::accounts::bw_auth_lock(), 1);
         let locked = unsafe { take_ffi_json(super::bw_vault_fingerprint()) };
         assert_eq!(locked["error"], "locked");
+    }
+
+    #[test]
+    fn command_affects_passkeys_narrows_windows_sync_triggers() {
+        use super::{command_affects_passkeys, VaultItemMove, VaultWriteCommand};
+        use crate::vault::VaultEditorData;
+        use zeroize::Zeroizing;
+
+        assert!(!command_affects_passkeys(&VaultWriteCommand::Create(
+            VaultEditorData::default(),
+        )));
+        assert!(!command_affects_passkeys(&VaultWriteCommand::Action {
+            id: "1".into(),
+            action: "favorite".into(),
+            revision: "r".into(),
+            password: Zeroizing::new(String::new()),
+        }));
+        assert!(!command_affects_passkeys(&VaultWriteCommand::Action {
+            id: "1".into(),
+            action: "unfavorite".into(),
+            revision: "r".into(),
+            password: Zeroizing::new(String::new()),
+        }));
+        assert!(!command_affects_passkeys(&VaultWriteCommand::CreateFolder(
+            "Work".into(),
+        )));
+        assert!(!command_affects_passkeys(
+            &VaultWriteCommand::RenameFolder {
+                id: "f1".into(),
+                name: "Home".into(),
+            }
+        ));
+        assert!(!command_affects_passkeys(
+            &VaultWriteCommand::DeleteFolders(Vec::new(),)
+        ));
+        assert!(!command_affects_passkeys(&VaultWriteCommand::MoveItems(
+            VaultItemMove {
+                ids: Vec::new(),
+                folder_id: None,
+            },
+        )));
+        assert!(!command_affects_passkeys(
+            &VaultWriteCommand::UploadAttachment("/tmp/a".into()),
+        ));
+        assert!(!command_affects_passkeys(
+            &VaultWriteCommand::DeleteAttachment("a1".into()),
+        ));
+
+        assert!(command_affects_passkeys(&VaultWriteCommand::Update(
+            VaultEditorData::default(),
+            Zeroizing::new(String::new()),
+        )));
+        for action in ["trash", "restore", "delete", "archive", "unarchive"] {
+            assert!(
+                command_affects_passkeys(&VaultWriteCommand::Action {
+                    id: "1".into(),
+                    action: action.into(),
+                    revision: "r".into(),
+                    password: Zeroizing::new(String::new()),
+                }),
+                "action {action} must trigger passkey sync"
+            );
+        }
+        assert!(command_affects_passkeys(&VaultWriteCommand::BulkAction {
+            ids: Vec::new(),
+            action: "trash".into(),
+            password: Zeroizing::new(String::new()),
+        }));
+    }
+
+    #[test]
+    fn auth_concurrency_reads_and_lock_do_not_block_during_mutation_io_and_bump_epoch() {
+        struct SessionReset;
+        impl Drop for SessionReset {
+            fn drop(&mut self) {
+                super::accounts::bw_auth_logout_all();
+            }
+        }
+
+        let _guard = super::AUTH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = SessionReset;
+        super::accounts::bw_auth_logout_all();
+
+        let runtime = super::runtime().expect("runtime");
+        let client = runtime.block_on(Client::init_test_account(
+            bw_sdk_core::client::test_accounts::test_bitwarden_com_account(),
+        ));
+        let user_id = client.internal.get_user_id().unwrap();
+        let sync_response = bitwarden_api_api::models::SyncResponseModel {
+            profile: Some(Box::new(bitwarden_api_api::models::ProfileResponseModel {
+                id: Some(user_id.to_string().parse().unwrap()),
+                organizations: Some(vec![]),
+                ..Default::default()
+            })),
+            ciphers: Some(vec![]),
+            folders: Some(vec![]),
+            ..Default::default()
+        };
+        let vault = runtime
+            .block_on(crate::vault::VaultCache::from_response(
+                &client,
+                sync_response,
+                &mut None,
+            ))
+            .unwrap();
+        let server = auth_server(0, "").unwrap();
+        let device_identifier = "22222222-2222-4222-8222-222222222222".to_owned();
+        let middleware =
+            std::sync::Arc::new(super::DeviceLoginMiddleware::new(device_identifier.clone()));
+        let account_id = uuid::Uuid::new_v4();
+        let initial_epoch = 7u64;
+        {
+            let mut accounts = super::auth_client().lock().unwrap();
+            accounts.active = Some(super::AuthSession {
+                account_id,
+                session_epoch: initial_epoch,
+                email: "concurrency@example.invalid".to_owned(),
+                server_mode: 0,
+                server_url: String::new(),
+                state: super::SESSION_UNLOCKED,
+                server,
+                device_identifier,
+                client,
+                device_login_middleware: middleware,
+                unlock_data: None,
+                vault,
+                open_detail: None,
+                offline_only: false,
+                send_write_uncertain: false,
+                #[cfg(any(windows, unix))]
+                pin_enrollment: None,
+                #[cfg(any(windows, unix))]
+                restored_tokens: None,
+            });
+            super::SESSION_STATE.store(
+                super::SESSION_UNLOCKED,
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+
+        // Hold VAULT_MUTATION_LOCK on a background thread to simulate an in-flight
+        // sync/write after releasing AUTH_CLIENT.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _mutation_guard = super::vault_mutation_lock()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        // Reads and lock must NOT block on VAULT_MUTATION_LOCK.
+        let overview = unsafe { take_ffi_json(super::bw_vault_overview()) };
+        assert_eq!(
+            overview["ok"], true,
+            "overview must succeed while mutation I/O is in flight"
+        );
+
+        let fingerprint = unsafe { take_ffi_json(super::bw_vault_fingerprint()) };
+        assert_eq!(
+            fingerprint["ok"], true,
+            "fingerprint must succeed while mutation I/O is in flight"
+        );
+
+        assert_eq!(
+            super::accounts::bw_auth_lock(),
+            1,
+            "lock must complete immediately without blocking on mutation I/O"
+        );
+        assert_eq!(super::bw_auth_session_state(), super::SESSION_LOCKED);
+
+        // Verify session_epoch bumped so any late commit from the in-flight mutation is rejected.
+        {
+            let guard = super::auth_client().lock().unwrap();
+            let session = guard.active.as_ref().unwrap();
+            assert_eq!(session.account_id, account_id);
+            assert!(
+                session.session_epoch > initial_epoch,
+                "lock must bump session_epoch to reject late commits"
+            );
+        }
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
     }
 }

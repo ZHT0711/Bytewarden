@@ -879,6 +879,7 @@ mod tests {
             let middleware = Arc::new(DeviceLoginMiddleware::new(device_identifier.clone()));
             let session = AuthSession {
                 account_id: id,
+                session_epoch: 1,
                 email: email.to_owned(),
                 server_mode: 0,
                 server_url: String::new(),

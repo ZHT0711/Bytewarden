@@ -33,10 +33,10 @@ pub use self::manifest::{
     maybe_run_native_messaging_cli, open_staged_extension_directory, register_firefox_native_host,
 };
 #[cfg(test)]
-use self::matching::pipe_name_for_scope;
+use self::matching::{contains_ignore_case, pipe_name_for_scope};
 use self::matching::{
-    contains_ignore_case, domain_match_score, extract_url_host, read_native_frame,
-    secure_page_host, single_login, web_origin, write_native_frame,
+    domain_match_score, extract_url_host, read_native_frame, secure_page_host, single_login,
+    web_origin, write_native_frame,
 };
 use self::peer::{PeerVerdict, inspect_process, judge_client, judge_server};
 
@@ -721,53 +721,20 @@ impl VaultPreview {
                         if this.client.state() != Session::Unlocked {
                             return Self::serialize_err(id, "locked", "保险库已锁定");
                         }
+                        this.refresh_search_index();
                         let Some(overview) = &this.client.overview else {
                             return Self::serialize_ok(
                                 id,
                                 json!({ "tabMatches": [], "results": [] }),
                             );
                         };
-                        let tab_host = secure_page_host(&url);
-                        let mut tab_matches: Vec<(u32, BridgeItemSummary)> = Vec::new();
-                        let mut results: Vec<BridgeItemSummary> = Vec::new();
-
-                        for item in &overview.items {
-                            if item.deleted || item.restricted || item.item_type != 1 {
-                                continue;
-                            }
-                            if let Some(th) = tab_host.as_deref()
-                                && !item.archived
-                                && let Some(ih) = item.website_host.as_deref()
-                                && ih == th
-                            {
-                                let score = domain_match_score(th, ih, item.favorite);
-                                if score > 0 {
-                                    tab_matches.push((score, BridgeItemSummary::from_item(item)));
-                                }
-                            }
-                            if !query.is_empty() && results.len() < limit {
-                                let matched = contains_ignore_case(&item.name, &query)
-                                    || contains_ignore_case(&item.subtitle, &query)
-                                    || item
-                                        .website_host
-                                        .as_deref()
-                                        .is_some_and(|h| contains_ignore_case(h, &query));
-                                if matched {
-                                    results.push(BridgeItemSummary::from_item(item));
-                                }
-                            } else if query.is_empty() && url.is_empty() && results.len() < limit {
-                                results.push(BridgeItemSummary::from_item(item));
-                            }
-                        }
-                        tab_matches.sort_by(|a, b| {
-                            b.0.cmp(&a.0)
-                                .then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
-                        });
-                        let tab_matches: Vec<BridgeItemSummary> = tab_matches
-                            .into_iter()
-                            .take(limit)
-                            .map(|(_, item)| item)
-                            .collect();
+                        let (tab_matches, results) = query_logins_indexed(
+                            &overview.items,
+                            &mut this.search_index,
+                            &url,
+                            &query,
+                            limit,
+                        );
                         Self::serialize_ok(
                             id,
                             json!({
@@ -1658,7 +1625,7 @@ impl VaultPreview {
                 move || {
                     write_request
                         .perform(request, revision.as_deref())
-                        .map(|mutation| (mutation.id.unwrap_or_default(), mutation.overview))
+                        .map(|mutation| (mutation.id.clone().unwrap_or_default(), mutation))
                 },
                 move |this, result, cx| this.finish_browser_write(approval_id, result, cx),
             );
@@ -1711,7 +1678,7 @@ impl VaultPreview {
     fn finish_browser_write(
         &mut self,
         approval_id: gpui::EntityId,
-        result: Result<(String, desktop::Overview), (String, String)>,
+        result: Result<(String, desktop::Mutation), (String, String)>,
         cx: &mut Context<Self>,
     ) {
         let Some(modal) = self.browser_bridge.pending_approval.as_ref() else {
@@ -1731,8 +1698,8 @@ impl VaultPreview {
             Some(BrowserWriteRequest::Create { .. })
         );
         match result {
-            Ok((id, overview)) => {
-                self.accept_synced_overview(overview);
+            Ok((id, mutation)) => {
+                self.accept_mutation(mutation);
                 if let Some(mut finished) = self.browser_bridge.pending_approval.take() {
                     finished
                         .password_input
@@ -2185,6 +2152,76 @@ impl VaultPreview {
             }
         }
     }
+}
+
+/// Pure, indexed login query for the browser bridge. Reuses `vault_list::Index`
+/// for O(K) exact-host bucket lookup, allocation-free pre-lowercased slice
+/// sorting and matching, and bounded early exit at `limit`.
+pub(super) fn query_logins_indexed(
+    items: &[Item],
+    index: &mut crate::vault_list::Index,
+    url: &str,
+    query: &str,
+    limit: usize,
+) -> (Vec<BridgeItemSummary>, Vec<BridgeItemSummary>) {
+    let tab_host = secure_page_host(url);
+    let tab_matches = if let Some(th) = tab_host.as_deref() {
+        let mut matched: Vec<(u32, usize)> = index
+            .login_indices_for_host(items, th)
+            .iter()
+            .filter_map(|&idx| {
+                let item = &items[idx];
+                let ih = item.website_host.as_deref()?;
+                let score = domain_match_score(th, ih, item.favorite);
+                (score > 0).then_some((score, idx))
+            })
+            .collect();
+        matched.sort_by(|a, b| {
+            b.0.cmp(&a.0).then_with(|| {
+                let (name_a, _, _) = index.item_slices(a.1, &items[a.1]);
+                let (name_b, _, _) = index.item_slices(b.1, &items[b.1]);
+                name_a.cmp(name_b)
+            })
+        });
+        matched
+            .into_iter()
+            .take(limit)
+            .map(|(_, idx)| BridgeItemSummary::from_item(&items[idx]))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut results = Vec::new();
+    if !query.is_empty() {
+        for (idx, item) in items.iter().enumerate() {
+            if item.deleted || item.restricted || item.item_type != 1 {
+                continue;
+            }
+            let (name, subtitle, host) = index.item_slices(idx, item);
+            if name.contains(query)
+                || subtitle.contains(query)
+                || (!host.is_empty() && host.contains(query))
+            {
+                results.push(BridgeItemSummary::from_item(item));
+                if results.len() >= limit {
+                    break;
+                }
+            }
+        }
+    } else if url.is_empty() {
+        for item in items {
+            if item.deleted || item.restricted || item.item_type != 1 {
+                continue;
+            }
+            results.push(BridgeItemSummary::from_item(item));
+            if results.len() >= limit {
+                break;
+            }
+        }
+    }
+
+    (tab_matches, results)
 }
 
 #[cfg(all(test, feature = "test-support"))]

@@ -422,7 +422,15 @@ fn detail(client: &Client, id: SendId, send: &Send) -> Result<Detail, VaultError
     })
 }
 
-fn share_link(session: &AuthSession, send: &Send) -> Result<Zeroizing<String>, VaultError> {
+pub(super) struct SendSessionContext {
+    pub(super) client: Client,
+    pub(super) server: AuthServer,
+    pub(super) server_mode: u32,
+    pub(super) server_url: String,
+    pub(super) send_write_uncertain: bool,
+}
+
+fn share_link(session: &SendSessionContext, send: &Send) -> Result<Zeroizing<String>, VaultError> {
     let access_id = send
         .access_id
         .as_deref()
@@ -498,7 +506,7 @@ fn confirm_write(
 }
 
 async fn execute(
-    session: &AuthSession,
+    session: &SendSessionContext,
     command: Command,
     started: &Cell<bool>,
     pending_file: &Cell<Option<files::PendingFile>>,
@@ -687,27 +695,51 @@ pub unsafe extern "C" fn bw_send_command(json: *const c_char, request_id: u64) -
         let Some(runtime) = runtime() else {
             return vault_error("internal");
         };
-        let mut guard = auth_client()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(session) = guard
-            .active
-            .as_mut()
-            .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
-        else {
-            return vault_access_error();
+        let (ctx, session_epoch) = {
+            let guard = auth_client()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(session) = guard
+                .active
+                .as_ref()
+                .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
+            else {
+                return vault_access_error();
+            };
+            if session.account_id != account_id {
+                return vault_error("cancelled");
+            }
+            if session.offline_only {
+                return vault_error("signInRequired");
+            }
+            (
+                SendSessionContext {
+                    client: session.client.clone(),
+                    server: session.server.clone(),
+                    server_mode: session.server_mode,
+                    server_url: session.server_url.clone(),
+                    send_write_uncertain: session.send_write_uncertain,
+                },
+                session.session_epoch,
+            )
         };
-        if session.account_id != account_id {
-            return vault_error("cancelled");
-        }
-        if session.offline_only {
-            return vault_error("signInRequired");
-        }
+        let set_uncertain = |value: bool| {
+            let mut guard = auth_client()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(session) = guard.active.as_mut().filter(|session| {
+                bw_auth_session_state() == SESSION_UNLOCKED
+                    && session.account_id == account_id
+                    && session.session_epoch == session_epoch
+            }) {
+                session.send_write_uncertain = value;
+            }
+        };
         let started = Cell::new(false);
         let pending_file = Cell::new(None);
         let transfer = matches!(command, Command::CreateFile { .. });
         let result = catch_unwind(AssertUnwindSafe(|| {
-            let operation = execute(session, command, &started, &pending_file, request_id);
+            let operation = execute(&ctx, command, &started, &pending_file, request_id);
             if transfer {
                 runtime.block_on(auth_request::run_transfer(request_id, operation))
             } else {
@@ -717,11 +749,11 @@ pub unsafe extern "C" fn bw_send_command(json: *const c_char, request_id: u64) -
         if let Some(pending) = pending_file.take() {
             if !matches!(result, Ok(Ok(Ok(_)))) || !auth_request::is_current(request_id) {
                 let rolled_back = catch_unwind(AssertUnwindSafe(|| {
-                    runtime.block_on(files::rollback(&session.client, pending))
+                    runtime.block_on(files::rollback(&ctx.client, pending))
                 }))
                 .unwrap_or(false);
                 if !rolled_back {
-                    session.send_write_uncertain = true;
+                    set_uncertain(true);
                     return vault_error("writeUncertain");
                 }
                 return match result {
@@ -735,7 +767,7 @@ pub unsafe extern "C" fn bw_send_command(json: *const c_char, request_id: u64) -
         match result {
             Ok(Ok(Ok(response))) => {
                 if matches!(response, Response::List(_)) {
-                    session.send_write_uncertain = false;
+                    set_uncertain(false);
                 }
                 if !auth_request::is_current(request_id) && !started.get() {
                     return vault_error("cancelled");
@@ -744,12 +776,12 @@ pub unsafe extern "C" fn bw_send_command(json: *const c_char, request_id: u64) -
             }
             Ok(Ok(Err(error))) => {
                 if started.get() && matches!(error, VaultError::WriteUncertain) {
-                    session.send_write_uncertain = true;
+                    set_uncertain(true);
                 }
                 vault_error(&error.to_string())
             }
             _ if started.get() => {
-                session.send_write_uncertain = true;
+                set_uncertain(true);
                 vault_error("writeUncertain")
             }
             Ok(Err(RequestError::Cancelled)) => vault_error("cancelled"),

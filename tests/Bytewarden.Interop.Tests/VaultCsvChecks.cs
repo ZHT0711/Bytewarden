@@ -35,7 +35,7 @@ internal static class VaultCsvChecks
             Reject("fileAccess", () => Export());
             check(await File.ReadAllTextAsync(path) == csv && directory.GetFiles().Length == 1, "CSV export never overwrites an existing file or leaves a temporary copy");
             var originalIds = initial.Items.Select(item => item.Id).ToHashSet();
-            var restored = Import().Overview;
+            var restored = Import().Overview!;
             check(restored.Items.Length == 4 && originalIds.IsSubsetOf(restored.Items.Select(item => item.Id)), "CSV round trip creates encrypted copies without overwriting source records");
             var protectedCopy = restored.Items.Single(item => item.Reprompt && !originalIds.Contains(item.Id));
             var opened = RustCore.GetVaultEditor(protectedCopy.Id, Master, CancellationToken.None);
@@ -68,7 +68,7 @@ internal static class VaultCsvChecks
             var before = RustCore.GetVaultOverview().Items.Select(item => item.Id).ToHashSet();
             // Windows spreadsheet tools often prefix UTF-8 CSV with a BOM.
             await File.WriteAllTextAsync(path, csv, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
-            restored = Import().Overview;
+            restored = Import().Overview!;
             var noteCopy = restored.Items.Single(item => item.Name == noteName && !before.Contains(item.Id));
             opened = RustCore.GetVaultEditor(noteCopy.Id, Master, CancellationToken.None);
             check(opened.Notes == notes && opened.IsArchived && opened.Favorite && opened.Reprompt &&
@@ -84,7 +84,7 @@ internal static class VaultCsvChecks
             Reject("exportCsvField", () => Export());
             check(directory.GetFiles().Length == 0, "unrepresentable CSV field blocks export before writing any plaintext");
             await File.WriteAllTextAsync(path, "type,name,uri,username,password,totp\r\nlogin,legacy,https://example.invalid,u,p,KEY\r\n");
-            var legacy = Import().Overview.Items.Single(item => item.Name == "legacy");
+            var legacy = Import().Overview!.Items.Single(item => item.Name == "legacy");
             opened = RustCore.GetVaultEditor(legacy.Id, "", CancellationToken.None);
             check(opened.Values["username"] == "u" && opened.Values["password"] == "p" && opened.Values["totp"] == "KEY" &&
                 opened.Uris.Single().Uri == "https://example.invalid", "actual DLL accepts official legacy CSV aliases");

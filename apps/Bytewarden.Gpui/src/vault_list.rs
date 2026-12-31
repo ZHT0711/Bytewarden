@@ -190,6 +190,7 @@ pub struct Index {
     order: Vec<usize>,
     sort: Option<Sort>,
     folder_rows: FolderRows,
+    host_buckets: Option<HashMap<String, Vec<usize>>>,
     palette: Option<(String, Vec<usize>)>,
 }
 
@@ -259,6 +260,7 @@ impl Index {
             order: Vec::new(),
             sort: None,
             folder_rows: FolderRows::Cold,
+            host_buckets: None,
             palette: None,
         }
     }
@@ -271,6 +273,39 @@ impl Index {
             span.subtitle(&self.arena, item),
             span.host(&self.arena, item),
         )
+    }
+
+    /// Expose pre-lowercased `(name, subtitle, host)` slices for an item index in
+    /// the current overview snapshot without allocating.
+    #[inline]
+    pub(crate) fn item_slices<'a>(
+        &'a self,
+        index: usize,
+        item: &'a Item,
+    ) -> (&'a str, &'a str, &'a str) {
+        self.slices(index, item)
+    }
+
+    /// Lazily build an exact-host bucket map for active, non-archived, non-restricted
+    /// logins and return the matching item indices for `host` in O(1) average time.
+    pub(crate) fn login_indices_for_host(&mut self, items: &[Item], host: &str) -> &[usize] {
+        let buckets = self.host_buckets.get_or_insert_with(|| {
+            let mut map = HashMap::<String, Vec<usize>>::new();
+            for (index, item) in items.iter().enumerate() {
+                if item.item_type != 1 || item.deleted || item.restricted || item.archived {
+                    continue;
+                }
+                let Some(website_host) = item.website_host.as_deref() else {
+                    continue;
+                };
+                if website_host.is_empty() {
+                    continue;
+                }
+                map.entry(website_host.to_owned()).or_default().push(index);
+            }
+            map
+        });
+        buckets.get(host).map_or(&[], Vec::as_slice)
     }
 
     pub fn palette_items(&mut self, items: &[Item], query: &str) -> &[usize] {

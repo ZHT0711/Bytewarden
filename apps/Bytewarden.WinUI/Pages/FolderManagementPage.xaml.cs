@@ -9,6 +9,7 @@ public sealed partial class FolderManagementPage : Page
     public event EventHandler? SignInRequested;
     internal event EventHandler<string>? OpenFolderRequested;
 
+    private VaultOverview? _overview;
     private FolderHierarchy? _hierarchy;
     private CancellationTokenSource? _operation;
     private ContentDialog? _activeDialog;
@@ -55,6 +56,7 @@ public sealed partial class FolderManagementPage : Page
         if (_folderNameInput is { } nameInput) nameInput.Text = string.Empty;
         _folderNameInput = null;
         dialog?.Hide();
+        _overview = null;
         _hierarchy = null;
         _query = string.Empty;
         _requiresSync = false;
@@ -128,6 +130,7 @@ public sealed partial class FolderManagementPage : Page
 
     private void ApplyOverview(VaultOverview overview)
     {
+        _overview = overview;
         _requiresSync = overview.ReadOnly;
         _hierarchy = FolderHierarchy.Build(overview.Folders, overview.Items);
         RenderFolders();
@@ -223,7 +226,7 @@ public sealed partial class FolderManagementPage : Page
         {
             var result = await Task.Run(() => write(token), token);
             if (!ReferenceEquals(_operation, operation)) return;
-            ApplyOverview(result.Overview);
+            ApplyOverview(VaultMutationPatch.Apply(_overview, result, out _));
             SetNotice(successTitle, string.Empty, InfoBarSeverity.Success);
         }
         catch (OperationCanceledException)

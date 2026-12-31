@@ -560,20 +560,27 @@ impl VaultPreview {
             |this, result, _| match result {
                 Ok(res) if !this.lock_queued => {
                     this.folders.form = None;
-                    this.folders.selected = res.id.clone().or_else(|| {
-                        this.folders
-                            .selected
-                            .take()
-                            .filter(|id| res.overview.folders.iter().any(|folder| &folder.id == id))
+                    let created_id = res.id.clone();
+                    this.client.apply_mutation(res);
+                    this.folders.selected = created_id.or_else(|| {
+                        this.folders.selected.take().filter(|id| {
+                            this.client
+                                .overview
+                                .as_ref()
+                                .is_some_and(|ov| ov.folders.iter().any(|folder| &folder.id == id))
+                        })
                     });
                     if this.client.selected_folder.as_ref().is_some_and(|id| {
                         !id.is_empty()
-                            && !res.overview.folders.iter().any(|folder| &folder.id == id)
+                            && !this
+                                .client
+                                .overview
+                                .as_ref()
+                                .is_some_and(|ov| ov.folders.iter().any(|folder| &folder.id == id))
                     }) {
                         this.client.selected_folder = None;
                     }
                     this.folders.selected_ids.clear();
-                    this.client.set_overview(res.overview);
                     this.client.write_guard = false;
                     this.client.overview_error = None;
                     this.invalidate_query();

@@ -108,7 +108,7 @@ internal static class VaultExportChecks
             Reject("importPassword", () => Import("incorrect synthetic password"));
             check(await ImportCalls() == 0, "invalid backup password performs no server write");
             var originals = RustCore.GetVaultOverview().Items.Select(item => item.Id).ToHashSet();
-            var restored = Import(ExportPassword).Overview;
+            var restored = Import(ExportPassword).Overview!;
             check(restored.Items.Length == 4 && restored.Items.Count(item => !originals.Contains(item.Id)) == 2 &&
                 originals.IsSubsetOf(restored.Items.Select(item => item.Id)), "portable JSON imports new encrypted records without overwriting old items");
             var protectedCopy = restored.Items.Single(item => item.Reprompt && !originals.Contains(item.Id));
@@ -116,7 +116,7 @@ internal static class VaultExportChecks
             check(open.Name == "Synthetic protected item" && open.Attachments == 0, "restored protected item preserves its reprompt and does not invent attachments");
 
             await File.WriteAllTextAsync(path, accountEncrypted);
-            check(Import().Overview.Items.Length == 6, "same-key account JSON import re-encrypts the authenticated backup locally");
+            check(Import().Overview!.Items.Length == 6, "same-key account JSON import re-encrypts the authenticated backup locally");
             var plain = JsonNode.Parse(raw)!.AsObject();
             var folder = Guid.NewGuid().ToString();
             plain["folders"] = new JsonArray(new JsonObject { ["id"] = folder, ["name"] = "Imported synthetic folder" });
@@ -127,7 +127,7 @@ internal static class VaultExportChecks
             Reject("permissionDenied", () => Import());
             check(await ImportCalls() == 2, "policy-restricted imports fail before posting ciphertext");
             await SetPolicy("clear-export-policy");
-            var grouped = Import().Overview;
+            var grouped = Import().Overview!;
             var addedFolder = grouped.Folders.Single(item => item.Name == "Imported synthetic folder");
             check(grouped.Items.Length == 8 && grouped.Items.Count(item => item.FolderId == addedFolder.Id) == 2,
                 "plain JSON imports both ciphers and their index-bound folder into independently generated IDs");

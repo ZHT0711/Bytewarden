@@ -2,7 +2,7 @@
 //! Only display metadata is cached in plaintext. Secrets are decrypted for one selected item.
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, RwLock},
 };
 
 pub(crate) mod attachments;
@@ -23,7 +23,7 @@ mod totp;
 mod transfer_csv;
 use folder_repository::FolderRepository;
 pub(crate) use mutations::VaultEditorData;
-pub use mutations::{BrowserSite, VaultMutationResult};
+pub use mutations::{BrowserSite, MutationImpact, VaultMutationDelta, VaultMutationResult};
 pub(crate) use quick_developer::verified_ssh_public_key;
 pub use quick_developer::{is_variable_name, DeveloperChoice, DeveloperFields, DeveloperKind};
 pub use quick_login::{LoginField, LoginValue};
@@ -190,13 +190,128 @@ pub struct VaultOverview {
     pub personal_blob_encryption: bool,
 }
 
-#[derive(Default)]
+impl VaultOverview {
+    pub fn apply_mutation(&mut self, result: &VaultMutationResult) -> MutationImpact {
+        if let Some(overview) = &result.overview {
+            *self = overview.clone();
+            return MutationImpact {
+                items_changed: true,
+                folders_changed: true,
+            };
+        }
+        if let Some(delta) = &result.delta {
+            return self.apply_delta(delta);
+        }
+        MutationImpact::default()
+    }
+
+    pub fn apply_delta(&mut self, delta: &VaultMutationDelta) -> MutationImpact {
+        let mut items_changed = false;
+        let mut folders_changed = false;
+
+        if !delta.remove_folder_ids.is_empty() {
+            let removed: HashSet<&str> =
+                delta.remove_folder_ids.iter().map(String::as_str).collect();
+            let before = self.folders.len();
+            self.folders
+                .retain(|folder| !removed.contains(folder.id.as_str()));
+            if self.folders.len() != before {
+                folders_changed = true;
+            }
+            for item in &mut self.items {
+                if item
+                    .folder_id
+                    .as_deref()
+                    .is_some_and(|id| removed.contains(id))
+                {
+                    item.folder_id = None;
+                    items_changed = true;
+                    folders_changed = true;
+                }
+            }
+        }
+
+        if !delta.upsert_folders.is_empty() {
+            folders_changed = true;
+            for folder in &delta.upsert_folders {
+                if let Some(existing) = self.folders.iter_mut().find(|f| f.id == folder.id) {
+                    existing.name.clone_from(&folder.name);
+                } else {
+                    self.folders.push(folder.clone());
+                }
+            }
+            self.folders
+                .sort_by_cached_key(|folder| folder.name.to_lowercase());
+        }
+
+        if !delta.remove_item_ids.is_empty() {
+            let removed: HashSet<&str> = delta.remove_item_ids.iter().map(String::as_str).collect();
+            for item in &self.items {
+                if removed.contains(item.id.as_str()) {
+                    items_changed = true;
+                    if item.folder_id.is_some() {
+                        folders_changed = true;
+                    }
+                }
+            }
+            self.items
+                .retain(|item| !removed.contains(item.id.as_str()));
+        }
+
+        for item in &delta.upsert_items {
+            items_changed = true;
+            let previous = self
+                .items
+                .iter()
+                .position(|existing| existing.id == item.id);
+            match previous {
+                Some(index) => {
+                    let prev = &self.items[index];
+                    if prev.folder_id != item.folder_id
+                        || ((prev.deleted != item.deleted || prev.archived != item.archived)
+                            && (prev.folder_id.is_some() || item.folder_id.is_some()))
+                    {
+                        folders_changed = true;
+                    }
+                    if prev.name == item.name {
+                        self.items[index] = item.clone();
+                    } else {
+                        self.items.remove(index);
+                        let name = item.name.to_lowercase();
+                        let pos = self
+                            .items
+                            .partition_point(|candidate| candidate.name.to_lowercase() <= name);
+                        self.items.insert(pos, item.clone());
+                    }
+                }
+                None => {
+                    if item.folder_id.is_some() {
+                        folders_changed = true;
+                    }
+                    let name = item.name.to_lowercase();
+                    let pos = self
+                        .items
+                        .partition_point(|candidate| candidate.name.to_lowercase() <= name);
+                    self.items.insert(pos, item.clone());
+                }
+            }
+        }
+
+        self.failures = delta.failures;
+        MutationImpact {
+            items_changed,
+            folders_changed,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
 pub(crate) struct VaultCache {
     ciphers: Arc<CipherRepository>,
     folders: Arc<FolderRepository>,
     org_keys: Vec<(OrganizationId, UnsignedSharedKey)>,
     encrypted_user_key: Option<String>,
-    overview: Option<VaultOverview>,
+    overview: Arc<RwLock<Option<VaultOverview>>>,
     last_sync: Option<String>,
     parse_failures: usize,
     base_failures: usize,
@@ -224,6 +339,87 @@ pub(crate) struct EncryptedVaultState {
     can_archive: bool,
     can_generate_totp: bool,
     write_uncertain: bool,
+}
+
+/// Encrypted-only journal record appended alongside the base v2 `.bin` snapshot.
+/// Never contains decrypted vault fields or secrets — only SDK-encrypted `Cipher`/`Folder`
+/// payloads and opaque UUID identifiers.
+#[cfg(any(windows, unix))]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) enum CacheJournalEntry {
+    UpsertCipher(Box<Cipher>),
+    DeleteCipher {
+        id: String,
+    },
+    UpsertFolder(Box<Folder>),
+    DeleteFolders {
+        ids: Vec<bitwarden_vault::FolderId>,
+    },
+    MoveCiphers {
+        ids: Vec<bitwarden_vault::CipherId>,
+        folder_id: Option<bitwarden_vault::FolderId>,
+    },
+}
+
+#[cfg(any(windows, unix))]
+impl EncryptedVaultState {
+    pub(crate) fn apply_journal_entry(&mut self, entry: CacheJournalEntry) -> bool {
+        match entry {
+            CacheJournalEntry::UpsertCipher(cipher) => {
+                let Some(id) = cipher.id else {
+                    return false;
+                };
+                if let Some(existing) = self.ciphers.iter_mut().find(|c| c.id == Some(id)) {
+                    *existing = *cipher;
+                } else {
+                    self.ciphers.push(*cipher);
+                }
+                true
+            }
+            CacheJournalEntry::DeleteCipher { id } => {
+                let Ok(parsed) = id.parse::<bitwarden_vault::CipherId>() else {
+                    return false;
+                };
+                self.ciphers.retain(|c| c.id != Some(parsed));
+                true
+            }
+            CacheJournalEntry::UpsertFolder(folder) => {
+                let Some(id) = folder.id else {
+                    return false;
+                };
+                if let Some(existing) = self.folders.iter_mut().find(|f| f.id == Some(id)) {
+                    *existing = *folder;
+                } else {
+                    self.folders.push(*folder);
+                }
+                true
+            }
+            CacheJournalEntry::DeleteFolders { ids } => {
+                let deleted: HashSet<bitwarden_vault::FolderId> = ids.into_iter().collect();
+                self.folders
+                    .retain(|f| f.id.is_none_or(|id| !deleted.contains(&id)));
+                for cipher in &mut self.ciphers {
+                    if cipher
+                        .folder_id
+                        .is_some_and(|folder_id| deleted.contains(&folder_id))
+                    {
+                        cipher.folder_id = None;
+                    }
+                }
+                true
+            }
+            CacheJournalEntry::MoveCiphers { ids, folder_id } => {
+                let moved: HashSet<bitwarden_vault::CipherId> = ids.into_iter().collect();
+                for cipher in &mut self.ciphers {
+                    if cipher.id.is_some_and(|id| moved.contains(&id)) {
+                        cipher.folder_id = folder_id;
+                    }
+                }
+                true
+            }
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -392,8 +588,52 @@ impl VaultCache {
         self.user_id
     }
 
-    pub(crate) fn overview(&self) -> Result<&VaultOverview, VaultError> {
-        self.overview.as_ref().ok_or(VaultError::NotFound)
+    pub(crate) fn has_overview(&self) -> bool {
+        self.overview
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    pub(crate) fn with_overview<R>(
+        &self,
+        f: impl FnOnce(&VaultOverview) -> R,
+    ) -> Result<R, VaultError> {
+        let guard = self
+            .overview
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().map(f).ok_or(VaultError::NotFound)
+    }
+
+    pub(crate) fn with_overview_mut<R>(
+        &self,
+        f: impl FnOnce(&mut VaultOverview) -> R,
+    ) -> Result<R, VaultError> {
+        let mut guard = self
+            .overview
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_mut().map(f).ok_or(VaultError::NotSynced)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overview(&self) -> Result<VaultOverview, VaultError> {
+        self.with_overview(Clone::clone)
+    }
+
+    #[cfg(any(windows, unix))]
+    pub(crate) fn find_folder_encrypted(&self, id: &str) -> Result<Option<Folder>, VaultError> {
+        let Ok(folder_id) = id.parse::<bitwarden_vault::FolderId>() else {
+            return Ok(None);
+        };
+        let folders = self.folders.snapshot().map_err(|_| VaultError::Internal)?;
+        Ok(folders.into_iter().find(|f| f.id == Some(folder_id)))
+    }
+
+    #[cfg(any(windows, unix))]
+    pub(crate) fn find_cipher_encrypted(&self, id: &str) -> Result<Option<Cipher>, VaultError> {
+        self.ciphers.find(id).map_err(|_| VaultError::Internal)
     }
 
     /// Build a replacement before touching the last successful cache. Failed syncs retain it.
@@ -555,7 +795,12 @@ impl VaultCache {
 
     pub(crate) fn discard_overview(&mut self) {
         self.decryption_failures.clear();
-        if let Some(mut overview) = self.overview.take() {
+        let taken = self
+            .overview
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(mut overview) = taken {
             use zeroize::Zeroize;
             for item in &mut overview.items {
                 item.name.zeroize();
@@ -705,7 +950,10 @@ impl VaultCache {
         }
         folders.sort_by_cached_key(|folder| folder.name.to_lowercase());
         self.base_failures = failures;
-        self.overview = Some(VaultOverview {
+        *self
+            .overview
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(VaultOverview {
             items,
             folders,
             failures: failures + decryption_failures.len(),
@@ -866,7 +1114,14 @@ impl VaultCache {
         if self.write_uncertain {
             return Err(VaultError::NotSynced);
         }
-        let overview = self.overview()?;
+        let overview_items: Vec<VaultItem> = self.with_overview(|overview| {
+            overview
+                .items
+                .iter()
+                .filter(|item| !item.deleted && !item.restricted && matches!(item.item_type, 1 | 2))
+                .cloned()
+                .collect()
+        })?;
         let s1 = RandomState::new();
         let s2 = RandomState::new();
         let now_ts = Utc::now().timestamp();
@@ -918,7 +1173,7 @@ impl VaultCache {
         let mut findings = Vec::new();
         let today = Utc::now().date_naive();
 
-        for item in &overview.items {
+        for item in &overview_items {
             if item.deleted || item.restricted || !matches!(item.item_type, 1 | 2) {
                 continue;
             }
@@ -1761,7 +2016,7 @@ mod tests {
         assert_eq!(overview.items[0].name, "Synthetic login");
         assert!(overview.items[0].favorite);
         assert_eq!(overview.failures, 0);
-        let json = serde_json::to_string(overview).unwrap();
+        let json = serde_json::to_string(&overview).unwrap();
         assert!(!json.contains("synthetic-password-DO-NOT-USE"));
         assert!(!json.contains("Synthetic note"));
         let detail = cache

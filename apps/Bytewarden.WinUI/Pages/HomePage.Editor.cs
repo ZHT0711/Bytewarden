@@ -491,9 +491,14 @@ public sealed partial class HomePage
 
     private void ApplyMutationResult(VaultMutationResult result, string title)
     {
-        _overview = result.Overview; _requiresSync = false;
+        _overview = VaultMutationPatch.Apply(_overview, result, out var foldersChanged);
+        _requiresSync = false;
         _syncing = true;
-        try { PopulateFolders(); ApplyFilters(); }
+        try
+        {
+            if (foldersChanged) PopulateFolders();
+            ApplyFilters();
+        }
         finally { _syncing = false; }
         SetNotice(title, "服务器已确认操作，列表已更新。", InfoBarSeverity.Success);
         SetBusy(false);

@@ -126,6 +126,7 @@ pub fn registrable_domain(host: &str) -> &str {
 
 /// Zero-allocation ASCII case-insensitive substring check, falling back to Unicode
 /// lowercasing only when `haystack` contains non-ASCII characters (`needle_lower` is already lowercase).
+#[cfg(test)]
 #[inline]
 pub(super) fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
     if needle_lower.is_empty() {

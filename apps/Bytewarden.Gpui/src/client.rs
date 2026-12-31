@@ -162,6 +162,7 @@ pub struct Client {
     pub accounts: Vec<Account>,
     pub overview: Option<Overview>,
     pub overview_generation: u64,
+    pub folder_generation: u64,
     pub overview_error: Option<String>,
     pub write_guard: bool,
     pub detail: Option<Detail>,
@@ -219,6 +220,7 @@ impl Client {
             accounts: Vec::new(),
             overview: None,
             overview_generation: 0,
+            folder_generation: 0,
             overview_error: None,
             write_guard: false,
             detail: None,
@@ -261,11 +263,25 @@ impl Client {
     pub fn set_overview(&mut self, overview: Overview) {
         self.overview = Some(overview);
         self.overview_generation = self.overview_generation.wrapping_add(1);
+        self.folder_generation = self.folder_generation.wrapping_add(1);
+    }
+
+    pub fn apply_mutation(&mut self, mutation: desktop::Mutation) {
+        if let Some(overview) = self.overview.as_mut() {
+            let impact = overview.apply_mutation(&mutation);
+            self.overview_generation = self.overview_generation.wrapping_add(1);
+            if impact.folders_changed {
+                self.folder_generation = self.folder_generation.wrapping_add(1);
+            }
+        } else if let Some(overview) = mutation.overview {
+            self.set_overview(overview);
+        }
     }
 
     pub fn clear_overview(&mut self) {
         self.overview = None;
         self.overview_generation = self.overview_generation.wrapping_add(1);
+        self.folder_generation = self.folder_generation.wrapping_add(1);
     }
 
     pub fn active(&self) -> Option<&Account> {
@@ -1541,6 +1557,15 @@ impl VaultPreview {
         self.broadcast_browser_state();
     }
 
+    pub(crate) fn accept_mutation(&mut self, mutation: desktop::Mutation) {
+        self.client.apply_mutation(mutation);
+        self.client.overview_error = None;
+        self.client.write_guard = false;
+        self.invalidate_query();
+        self.session_notice();
+        self.broadcast_browser_state();
+    }
+
     pub fn request_sync(&mut self, cx: &mut Context<Self>) {
         if !self.client.sync_available()
             || self.client.form.is_some()
@@ -1831,10 +1856,10 @@ impl VaultPreview {
             cx,
             move || req.action(&id, action, &rev, &password),
             move |this, result, cx| match result {
-                Ok(overview) => {
+                Ok(mutation) => {
                     this.close_form(cx);
                     this.close_detail();
-                    this.client.set_overview(overview);
+                    this.client.apply_mutation(mutation);
                     this.invalidate_query();
                     this.session_notice();
                 }

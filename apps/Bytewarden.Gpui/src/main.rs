@@ -778,50 +778,52 @@ impl VaultPreview {
                 let ids = operation.items.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
                 match operation.action {
                     SelectionAction::Move => match req.move_items(&ids, operation.folder.as_deref()) {
-                        Ok(report) => (ids, Some(report.overview), None),
-                        Err(error) => (Vec::new(), None, Some(error)),
+                        Ok(report) => (ids, vec![report], None),
+                        Err(error) => (Vec::new(), Vec::new(), Some(error)),
                     },
                     SelectionAction::Item(action @ (ItemAction::Trash | ItemAction::Restore | ItemAction::Delete)) => {
                         let mut confirmed = Vec::new();
-                        let mut overview = None;
+                        let mut mutations = Vec::new();
                         let batches = if operation.empty_trash { 500 } else { ids.len().max(1) };
                         for batch in ids.chunks(batches) {
                             match req.bulk_action(batch, action, &password) {
                                 Ok(report) => {
                                     confirmed.extend(batch.iter().cloned());
-                                    overview = Some(report.overview);
+                                    mutations.push(report);
                                 }
-                                Err(error) => return (confirmed, overview, Some(error)),
+                                Err(error) => return (confirmed, mutations, Some(error)),
                             }
                         }
-                        (confirmed, overview, None)
+                        (confirmed, mutations, None)
                     }
                     SelectionAction::Item(action) => {
                         // Metadata actions have no core batch endpoint. Commit each once,
                         // stop at the first failure, and report only confirmed successes.
                         let mut confirmed = Vec::new();
-                        let mut overview = None;
+                        let mut mutations = Vec::new();
                         for (id, revision) in operation.items {
                             match req.action(&id, action, &revision, &password) {
-                                Ok(snapshot) => {
+                                Ok(mutation) => {
                                     confirmed.push(id);
-                                    overview = Some(snapshot);
+                                    mutations.push(mutation);
                                 }
-                                Err(error) => return (confirmed, overview, Some(error)),
+                                Err(error) => return (confirmed, mutations, Some(error)),
                             }
                         }
-                        (confirmed, overview, None)
+                        (confirmed, mutations, None)
                     }
                 }
             },
-            |this, (confirmed, overview, error), cx| {
+            |this, (confirmed, mutations, error), cx| {
                 this.selection_password.update(cx, |field, cx| field.set("", cx));
                 if this.lock_queued || this.client.overview.is_none() {
                     this.selection.clear();
                     return;
                 }
-                if let Some(overview) = overview {
-                    this.client.set_overview(overview);
+                if !mutations.is_empty() {
+                    for mutation in mutations {
+                        this.client.apply_mutation(mutation);
+                    }
                     this.invalidate_query();
                 }
                 this.selection.confirmed(&confirmed);
@@ -1727,10 +1729,8 @@ impl Render for VaultPreview {
 
         let (_, toast_anim) = self.ui.toast.sample(now, self.animate);
 
-        self.folders.refresh(
-            self.client.overview_generation,
-            self.client.overview.as_ref(),
-        );
+        self.folders
+            .refresh(self.client.folder_generation, self.client.overview.as_ref());
         let indices = self.indices();
         if self.client.overview.is_none() && !self.selection_password.read(cx).value().is_empty() {
             self.selection_password
