@@ -6,10 +6,7 @@ use std::{collections::BTreeMap, fs, time::Duration};
 use bytewarden_core::desktop::{self, Account, AccountTimeout, Session};
 use gpui::{AppContext, Context, Entity, Task, Window};
 
-use crate::{
-    VaultPreview,
-    client::{profile_directory, status_text},
-};
+use crate::{VaultPreview, client::profile_directory};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -585,7 +582,7 @@ impl VaultPreview {
                             this.client.accounts = accounts;
                         }
                         if let Err(error) = result {
-                            this.client.notice = status_text(&error);
+                            this.set_error_notice(&error);
                         }
                     },
                 );

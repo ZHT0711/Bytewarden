@@ -739,11 +739,14 @@ impl VaultPreview {
         folder: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.client.form.is_some()
-            || self.client.editor.is_some()
-            || self.lock_queued
-            || self.selection.pending.is_some()
-        {
+        if self.client.form.is_some() || self.lock_queued || self.selection.pending.is_some() {
+            return;
+        }
+        if self.client.editor.is_some() || self.sends.editing() {
+            self.request_editor_exit(
+                crate::PendingEditorExit::SelectVaultView { filter, folder },
+                cx,
+            );
             return;
         }
         self.sidebar.dismiss();
@@ -1297,7 +1300,7 @@ impl VaultPreview {
             let label = self
                 .client
                 .busy
-                .map_or_else(|| self.client.notice.clone(), |b| format!("{b}…"));
+                .map_or_else(|| self.client.notice.message.clone(), |b| format!("{b}…"));
             return Some(wrap(
                 super::components::info_bar(super::toast::ToastKind::Info, label).child(
                     btn("cancel-operation", BtnVariant::Secondary)
@@ -1317,34 +1320,129 @@ impl VaultPreview {
         let on_gate_screen = self.page == Page::Vault
             && self.client.overview.is_none()
             && self.client.form.is_none();
-        let notice = self.client.notice.trim();
-        let (kind, persistent) = super::state::UiState::classify_notice(notice);
-        if persistent && !notice.is_empty() {
+        let notice_text = self.client.notice.trim();
+        let kind = self.client.notice.severity;
+        let persistent = self.client.notice.persistent;
+        if persistent && !notice_text.is_empty() {
             if on_gate_screen && !matches!(kind, super::toast::ToastKind::Error) {
                 return None;
             }
-            return Some(wrap(
-                super::components::info_bar(kind, notice.to_owned())
-                    .when(
-                        is_read_only
-                            && (self.client.sync_available() || self.client.reconnect_available()),
-                        |el| {
-                            el.child(
-                                btn("banner-sync-now", BtnVariant::Primary)
-                                    .h(px(26.))
-                                    .px(px(8.))
-                                    .text_size(px(font::CAPTION))
-                                    .child(if self.client.reconnect_available() {
-                                        "重新连接"
-                                    } else {
-                                        "立即同步"
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.sync_or_reconnect(window, cx)
-                                    })),
-                            )
-                        },
+            let effective_action = self.client.notice.action.or_else(|| {
+                (is_read_only
+                    && (self.client.sync_available() || self.client.reconnect_available()))
+                .then_some(if self.client.reconnect_available() {
+                    crate::client::NoticeAction::Reconnect
+                } else {
+                    crate::client::NoticeAction::Sync
+                })
+            });
+            let action_button = match effective_action {
+                Some(crate::client::NoticeAction::Reconnect)
+                    if self.client.reconnect_available() && self.navigation_available() =>
+                {
+                    Some(
+                        btn("banner-recovery-action", BtnVariant::Primary)
+                            .h(px(26.))
+                            .px(px(8.))
+                            .text_size(px(font::CAPTION))
+                            .child("重新连接")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.reauthenticate(window, cx);
+                            })),
                     )
+                }
+                Some(crate::client::NoticeAction::Reconnect)
+                    if self.client.state() == bytewarden_core::desktop::Session::SignedOut
+                        && self.client.ready()
+                        && self.navigation_available() =>
+                {
+                    Some(
+                        btn("banner-recovery-action", BtnVariant::Primary)
+                            .h(px(26.))
+                            .px(px(8.))
+                            .text_size(px(font::CAPTION))
+                            .child("重新登录")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.begin_sign_in(window, cx);
+                            })),
+                    )
+                }
+                Some(crate::client::NoticeAction::Sync)
+                    if self.client.editor.as_ref().is_some_and(|e| e.must_resync)
+                        && self.client.sync_available() =>
+                {
+                    Some(
+                        btn("banner-recovery-action", BtnVariant::Primary)
+                            .h(px(26.))
+                            .px(px(8.))
+                            .text_size(px(font::CAPTION))
+                            .child("同步并保留草稿")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.resync_editor(cx);
+                            })),
+                    )
+                }
+                Some(crate::client::NoticeAction::Sync)
+                    if self.client.reconnect_available() && self.navigation_available() =>
+                {
+                    Some(
+                        btn("banner-recovery-action", BtnVariant::Primary)
+                            .h(px(26.))
+                            .px(px(8.))
+                            .text_size(px(font::CAPTION))
+                            .child("重新连接")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.reauthenticate(window, cx);
+                            })),
+                    )
+                }
+                Some(crate::client::NoticeAction::Sync)
+                    if self.client.sync_available() && self.navigation_available() =>
+                {
+                    Some(
+                        btn("banner-recovery-action", BtnVariant::Primary)
+                            .h(px(26.))
+                            .px(px(8.))
+                            .text_size(px(font::CAPTION))
+                            .child("立即同步")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.request_sync(cx);
+                            })),
+                    )
+                }
+                Some(crate::client::NoticeAction::RetryInit)
+                    if !self.client.initialized && self.client.busy.is_none() =>
+                {
+                    Some(
+                        btn("banner-recovery-action", BtnVariant::Primary)
+                            .h(px(26.))
+                            .px(px(8.))
+                            .text_size(px(font::CAPTION))
+                            .child("重试初始化")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.initialize(cx);
+                            })),
+                    )
+                }
+                Some(crate::client::NoticeAction::OpenSettings) if self.navigation_available() => {
+                    Some(
+                        btn("banner-recovery-action", BtnVariant::Secondary)
+                            .h(px(26.))
+                            .px(px(8.))
+                            .text_size(px(font::CAPTION))
+                            .child("前往设置")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_page(Page::Settings, cx);
+                            })),
+                    )
+                }
+                _ => None,
+            };
+            return Some(wrap(
+                super::components::info_bar(kind, notice_text.to_owned())
+                    .when_some(action_button, |el, button| {
+                        el.child(button.debug_selector(|| "banner-recovery-action".into()))
+                    })
                     .child(
                         div()
                             .id("dismiss-banner")

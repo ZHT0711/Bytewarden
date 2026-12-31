@@ -268,7 +268,7 @@ function renderState(state, rawError = null) {
     sub.textContent = "桌面端已关闭浏览器联动";
     $("offline-title").textContent = "浏览器联动已关闭";
     $("offline-desc").textContent =
-      "请在 Bytewarden 桌面端「设置 → 安全与超时 → 浏览器扩展联动」中开启开关。";
+      "请在 Bytewarden 桌面端「设置 → 安全与超时 → 浏览器扩展」中开启开关。";
     viewOffline.classList.remove("hidden");
     fitPopupHeight();
     return;

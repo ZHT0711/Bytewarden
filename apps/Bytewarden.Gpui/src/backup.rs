@@ -250,24 +250,27 @@ impl VaultPreview {
                 }
             },
             move |this, result, _| match result {
-                Ok(Report::Stopped(message)) => this.client.notice = message,
+                Ok(Report::Stopped(message)) => {
+                    this.set_notice(crate::client::Notice::warning(message));
+                }
                 Ok(Report::Imported(result)) if !this.lock_queued => {
                     this.close_detail();
                     this.accept_synced_overview(result.overview);
                     this.client.notice = "保险库已导入。".into();
                 }
                 Ok(Report::Exported(report)) => {
-                    this.client.notice = format!(
+                    let mut message = format!(
                         "已导出 {} 个条目和 {} 个文件夹。跳过受限项 {} 个、不支持的条目 {} 个，未包含 {} 个附件文件。",
                         report.items, report.folders, report.skipped_restricted, report.omitted_unsupported, report.omitted_attachments
                     );
                     if report.within_import_limits == Some(false) {
-                        this.client.notice.push_str("备份为空或超出本客户端导入上限，无法直接恢复。");
+                        message.push_str("备份为空或超出本客户端导入上限，无法直接恢复。");
                     }
+                    this.client.notice = message.into();
                 }
                 Ok(Report::Imported(_)) => {},
                 Err(e) if mode == Mode::Import => this.mark_write_uncertain(&e),
-                Err(e) => this.client.notice = crate::client::status_text(&e),
+                Err(e) => this.set_error_notice(&e),
             },
         );
     }

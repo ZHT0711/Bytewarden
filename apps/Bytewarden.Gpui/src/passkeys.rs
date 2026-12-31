@@ -365,7 +365,7 @@ impl VaultPreview {
                                 this.animate,
                             ),
                             Err(err) => {
-                                this.client.notice = crate::client::status_text(&err);
+                                this.set_error_notice(&err);
                             }
                         }
                         cx.notify();

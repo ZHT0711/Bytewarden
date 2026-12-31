@@ -9,7 +9,7 @@ use bytewarden_core::desktop::{Detail, Session, Totp, TotpCode};
 use gpui::{Context, PathPromptOptions, Subscription, Task};
 use zeroize::Zeroizing;
 
-use crate::{VaultPreview, client::status_text};
+use crate::VaultPreview;
 
 fn unix_time() -> Option<Duration> {
     SystemTime::now().duration_since(UNIX_EPOCH).ok()
@@ -166,8 +166,9 @@ fn schedule_totp_boundary(
                     if let Some(detail) = this.client.detail.as_mut() {
                         detail.totp = None;
                     }
-                    this.client.notice =
-                        format!("{} 请重新打开条目查看验证码。", status_text(&error));
+                    let mut notice = crate::client::notice_for_error(&error);
+                    notice.message = format!("{} 请重新打开条目查看验证码。", notice.message);
+                    this.set_notice(notice);
                     watch.borrow_mut().stop();
                 }
             }
@@ -440,7 +441,7 @@ impl VaultPreview {
                             ) {
                                 this.close_detail();
                             }
-                            this.client.notice = status_text(&error);
+                            this.set_error_notice(&error);
                         }
                     },
                 );
@@ -479,7 +480,7 @@ impl VaultPreview {
                 Ok(_) => {}
                 Err(error) => {
                     this.close_detail();
-                    this.client.notice = status_text(&error);
+                    this.set_error_notice(&error);
                 }
             },
         );

@@ -345,3 +345,151 @@ fn a_completed_save_updates_the_overview_but_a_reply_after_cleanup_is_discarded(
         });
     }
 }
+
+#[gpui::test]
+fn clean_item_editor_closes_immediately_on_cancel_and_navigation(gpui: &mut TestAppContext) {
+    let clean_draft = || {
+        let mut draft = Draft::default();
+        draft.item_type = 1;
+        draft.can_edit = true;
+        draft
+    };
+    let (view, cx) = crate::workflow_tests::window(gpui);
+    view.update(cx, |view, cx| {
+        crate::workflow_tests::ready(view);
+
+        // Clean editor closes immediately on CancelItemEditor (Cancel / Escape).
+        view.client.editor = Some(Editor::new(clean_draft(), Zeroizing::default(), cx));
+        assert!(!view.client.editor.as_ref().unwrap().is_dirty(cx));
+        view.request_editor_exit(crate::PendingEditorExit::CancelItemEditor, cx);
+        assert!(view.client.editor.is_none());
+        assert!(view.pending_editor_exit.is_none());
+
+        // Clean editor closes immediately and completes open_page.
+        view.client.editor = Some(Editor::new(clean_draft(), Zeroizing::default(), cx));
+        view.open_page(crate::Page::Settings, cx);
+        assert!(view.client.editor.is_none());
+        assert!(view.pending_editor_exit.is_none());
+        assert!(view.page == crate::Page::Settings);
+
+        // Clean editor closes immediately and completes select_vault_view.
+        view.open_page(crate::Page::Vault, cx);
+        view.client.editor = Some(Editor::new(clean_draft(), Zeroizing::default(), cx));
+        view.select_vault_view(crate::vault_list::Filter::Favorites, None, cx);
+        assert!(view.client.editor.is_none());
+        assert!(view.pending_editor_exit.is_none());
+        assert!(view.filter == crate::vault_list::Filter::Favorites);
+    });
+}
+
+#[gpui::test]
+fn dirty_item_editor_prompts_and_completes_pending_navigation_on_discard(
+    gpui: &mut TestAppContext,
+) {
+    let (view, cx) = crate::workflow_tests::window(gpui);
+    view.update(cx, |view, cx| {
+        crate::workflow_tests::ready(view);
+        let mut existing = source();
+        existing.id = Some("alpha".into());
+        let editor = Editor::new(existing, Zeroizing::default(), cx);
+        assert!(!editor.is_dirty(cx));
+        editor
+            .name
+            .update(cx, |input, cx| input.set("edited title", cx));
+        assert!(editor.is_dirty(cx));
+        let mut retained = Vec::new();
+        editor.for_each_input(|input| retained.push(input.clone()));
+        view.client.editor = Some(editor);
+
+        // Navigating to Settings opens confirmation modal without discarding draft.
+        view.open_page(crate::Page::Settings, cx);
+        assert!(view.client.editor.is_some());
+        assert!(matches!(
+            view.pending_editor_exit,
+            Some(crate::PendingEditorExit::OpenPage(crate::Page::Settings))
+        ));
+        assert!(view.page == crate::Page::Vault);
+
+        // Clicking "Keep editing" dismisses prompt and preserves draft.
+        view.cancel_editor_exit(cx);
+        assert!(view.pending_editor_exit.is_none());
+        assert!(view.client.editor.is_some());
+        assert!(view.page == crate::Page::Vault);
+
+        // Triggering again and confirming discard wipes sensitive inputs and completes navigation.
+        view.open_page(crate::Page::Settings, cx);
+        view.confirm_editor_exit(cx);
+        assert!(view.pending_editor_exit.is_none());
+        assert!(view.client.editor.is_none());
+        assert!(view.page == crate::Page::Settings);
+        for input in &retained {
+            assert_eq!(input.read(cx).value(), "");
+        }
+    });
+}
+
+#[gpui::test]
+fn must_resync_in_editor_preserves_draft_refreshes_revision_and_warns_on_remote_change(
+    gpui: &mut TestAppContext,
+) {
+    let (view, cx) = crate::workflow_tests::window(gpui);
+    view.update(cx, |view, cx| {
+        crate::workflow_tests::ready(view);
+        let mut existing = source();
+        existing.id = Some("alpha".into());
+        existing.revision_date = Some("2026-01-01T00:00:00Z".into());
+        let mut editor = Editor::new(existing, Zeroizing::default(), cx);
+        editor
+            .name
+            .update(cx, |input, cx| input.set("local unsaved edit", cx));
+        editor.must_resync = true;
+        view.client.editor = Some(editor);
+        let form_generation = view.client.form_generation;
+        let overview_generation = view.client.overview_generation;
+
+        let mut synced_item = view
+            .client
+            .overview
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .find(|item| item.id == "alpha")
+            .cloned()
+            .expect("synthetic alpha item");
+        synced_item.revision_date = "2026-02-01T00:00:00Z".into();
+
+        let updated_overview = bytewarden_core::desktop::Overview {
+            items: vec![synced_item],
+            folders: Vec::new(),
+            last_sync: "2026-02-01T00:00:00Z".into(),
+            failures: 0,
+            read_only: false,
+            personal_blob_encryption: false,
+        };
+        view.finish_editor_resync(
+            form_generation,
+            Some("alpha".into()),
+            Some("2026-01-01T00:00:00Z".into()),
+            Ok(updated_overview),
+            cx,
+        );
+
+        let editor = view
+            .client
+            .editor
+            .as_ref()
+            .expect("in-editor resync must preserve active draft");
+        assert!(!editor.must_resync);
+        assert_eq!(editor.name.read(cx).value(), "local unsaved edit");
+        assert_eq!(
+            editor.draft.revision_date.as_deref(),
+            Some("2026-02-01T00:00:00Z")
+        );
+        assert!(view.client.overview_generation > overview_generation);
+        assert!(
+            view.client.notice.contains("云端条目版本已更新"),
+            "remote revision change must warn user before saving"
+        );
+    });
+}

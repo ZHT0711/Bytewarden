@@ -526,7 +526,7 @@ impl VaultPreview {
                     return;
                 }
                 this.client.notice = match result {
-                    Err(err) => err,
+                    Err(err) => err.into(),
                     Ok(Output::Key(m))
                         if !e.blob_encryption
                             && !developer_limits::ssh_fits(
@@ -546,7 +546,8 @@ impl VaultPreview {
                         Err(err) => err.into(),
                         Ok((added, filled)) => format!(
                             "新增 {added} 项，填入 {filled} 个空字段。值已隐藏，保存后生效。"
-                        ),
+                        )
+                        .into(),
                     },
                 };
             },

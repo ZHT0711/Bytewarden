@@ -5,7 +5,7 @@
 const browser = globalThis.browser ?? globalThis.chrome;
 const HOST_NAME = "com.bytewarden.desktop";
 const MISSING_HOST_HINT =
-  "未检测到 Bytewarden 原生通信清单，请在桌面端「设置 → 安全与超时 → 浏览器扩展联动」中点击一键注册";
+  "未检测到 Bytewarden 原生通信清单，请在桌面端「设置 → 安全与超时 → 浏览器扩展」中点击一键注册";
 
 let nativePort = null;
 let reconnectTimer = null;

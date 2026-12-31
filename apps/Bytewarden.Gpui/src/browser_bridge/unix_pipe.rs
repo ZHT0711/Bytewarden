@@ -24,12 +24,15 @@ fn ensure_secure_socket_parent(socket_path: &Path) -> Result<(), String> {
     if !parent.exists() {
         let mut builder = DirBuilder::new();
         builder.recursive(true).mode(0o700);
-        builder
-            .create(parent)
-            .map_err(|e| format!("无法创建桥接运行时目录：{e}"))?;
+        builder.create(parent).map_err(|e| {
+            eprintln!("[bytewarden-bridge] create runtime dir failed: {e}");
+            "无法创建浏览器桥接运行时目录，请检查目录权限后重试。".to_owned()
+        })?;
     }
-    let meta = std::fs::symlink_metadata(parent)
-        .map_err(|e| format!("读取桥接运行时目录元数据失败：{e}"))?;
+    let meta = std::fs::symlink_metadata(parent).map_err(|e| {
+        eprintln!("[bytewarden-bridge] stat runtime dir failed: {e}");
+        "无法读取浏览器桥接运行时目录状态，请检查目录权限后重试。".to_owned()
+    })?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err("桥接运行时目录不是合法的独立目录".into());
     }
@@ -118,8 +121,10 @@ impl BridgeServer {
         let socket_path = PathBuf::from(pipe_name);
         ensure_secure_socket_parent(&socket_path)?;
         let _ = std::fs::remove_file(&socket_path);
-        let listener =
-            UnixListener::bind(&socket_path).map_err(|e| format!("监听 Unix Socket 失败：{e}"))?;
+        let listener = UnixListener::bind(&socket_path).map_err(|e| {
+            eprintln!("[bytewarden-bridge] bind Unix socket failed: {e}");
+            "无法启动浏览器本地通信监听，请检查运行时目录权限后重试。".to_owned()
+        })?;
         let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
 
         let hub = BridgeHub::<UnixClientWriter>::new();

@@ -43,7 +43,7 @@ impl Default for Settings {
             // The protective choice is the default. A profile that saved a
             // different value keeps it, because every key is written on save.
             prevent_screenshots: true,
-            browser_integration: cfg!(windows),
+            browser_integration: cfg!(any(windows, unix)),
             browser_biometric_gate: true,
             sort: Sort::default(),
             website_icons: false,
@@ -365,7 +365,7 @@ impl VaultPreview {
                 self.save_settings(cx);
             }
             Err(error) => {
-                self.client.notice = error;
+                self.set_notice(crate::client::Notice::error(error));
                 cx.notify();
             }
         }
@@ -455,7 +455,7 @@ impl VaultPreview {
 
         let tabs = SettingsTab::ALL
             .into_iter()
-            .filter(|(tab, _, _)| cfg!(windows) || *tab != SettingsTab::Windows);
+            .filter(|(tab, _, _)| cfg!(any(windows, unix)) || *tab != SettingsTab::Windows);
         let tab_count = tabs.clone().count();
         let inset = if pane_width < 560. {
             space::S
@@ -473,7 +473,7 @@ impl VaultPreview {
                     match tab {
                         SettingsTab::Appearance => "外观",
                         SettingsTab::Security => "安全",
-                        SettingsTab::Windows => "托盘",
+                        SettingsTab::Windows => "启动",
                         SettingsTab::Data => "导入导出",
                         SettingsTab::About => "关于",
                     }
@@ -656,7 +656,7 @@ impl VaultPreview {
                     card_group("界面动效与图标", Some(glyph::SPARKLE))
                         .child(setting_row(
                             "界面动画",
-                            "切换页面和打开弹窗时使用过渡动画，遵循 Windows 动画设置。",
+                            "切换页面和打开弹窗时使用过渡动画，遵循系统动画设置。",
                             toggle_switch_animated(
                                 "animation-effects",
                                 self.settings.animations,
@@ -846,7 +846,9 @@ impl VaultPreview {
                                 true,
                             )),
                     )
-                    .child(
+                })
+                .when(cfg!(any(windows, unix)), |view| {
+                    view.child(
                         card_group("浏览器扩展", Some(glyph::GLOBE))
                             .child(setting_row(
                                 "连接浏览器扩展",
@@ -1026,7 +1028,9 @@ impl VaultPreview {
                                 true,
                             )),
                     )
-                    .child(
+                })
+                .when(cfg!(windows), |view| {
+                    view.child(
                         card_group("屏幕隐私保护", Some(glyph::SHIELD)).child(setting_row(
                             "防止截图与录屏捕获",
                             "开启后调用 Windows 原生保护，截图工具、录屏与远程屏幕共享将无法捕获本窗口内容。",
@@ -1184,8 +1188,7 @@ impl VaultPreview {
                                                                             Some((acc_id, phrase));
                                                                     }
                                                                     Err(e) => {
-                                                                        this.client.notice =
-                                                                            crate::client::status_text(&e);
+                                                                        this.set_error_notice(&e);
                                                                     }
                                                                 }
                                                                 cx.notify();
@@ -1226,7 +1229,7 @@ impl VaultPreview {
                                 div()
                                     .text_size(px(font::CAPTION))
                                     .text_color(hex(pal.text_secondary))
-                                    .child("自动模式在锁屏、会话断开、休眠或保险库闲置达到指定分钟时触发。键盘、点击和滚动可延长当前账户的使用时间，移动鼠标不会。系统空闲按 Windows 最近输入计算。退出登录会同时撤销本机缓存。"),
+                                    .child("自动模式在锁屏、会话断开、休眠或保险库闲置达到指定分钟时触发。键盘、点击和滚动可延长当前账户的使用时间，移动鼠标不会。系统空闲按系统最近输入计算。退出登录会同时撤销本机缓存。"),
                             )
                             .when(cfg!(windows), |el| {
                                 el.child(info_bar(ToastKind::Info, if caps.hotkey {
@@ -1472,8 +1475,20 @@ impl VaultPreview {
                     ),
                 )
                 .into_any_element(),
-            SettingsTab::Windows => card_group("Windows 启动与系统托盘", Some("\u{e7f4}"))
-                .child(setting_row(
+            SettingsTab::Windows => card_group(
+                if cfg!(windows) {
+                    "启动与系统托盘"
+                } else {
+                    "系统与启动"
+                },
+                Some("\u{e7f4}"),
+            )
+            .when(cfg!(windows), |card| {
+                let enabled = self
+                    .tray
+                    .as_ref()
+                    .is_some_and(crate::tray::Tray::quick_hotkey_enabled);
+                card.child(setting_row(
                     "关闭窗口时隐藏到系统托盘",
                     "点击关闭按钮时最小化到托盘图标，可在托盘右键彻底退出或锁定。",
                     toggle_switch_animated(
@@ -1497,28 +1512,27 @@ impl VaultPreview {
                     .into_any_element(),
                     false,
                 ))
-                .when(cfg!(windows), |card| {
-                    let enabled = self.tray.as_ref().is_some_and(crate::tray::Tray::quick_hotkey_enabled);
-                    card.child(setting_row(
-                        "全局快速访问 · Ctrl+Alt+K",
-                        if self.settings.quick_access_hotkey && !enabled {
-                            "快捷键尚未注册。检查占用情况后可在此重试。"
-                        } else {
-                            "需要启用托盘。搜索登录项并直接复制，复制后浮窗自动关闭。"
-                        },
-                        toggle_switch_animated(
-                            "quick-access-hotkey",
+                .child(setting_row(
+                    "全局快速访问 · Ctrl+Alt+K",
+                    if self.settings.quick_access_hotkey && !enabled {
+                        "快捷键尚未注册。检查占用情况后可在此重试。"
+                    } else {
+                        "需要启用托盘。搜索登录项并直接复制，复制后浮窗自动关闭。"
+                    },
+                    toggle_switch_animated(
+                        "quick-access-hotkey",
+                        enabled,
+                        self.ui.toggle_progress(
+                            &gpui::ElementId::Name("quick-access-hotkey".into()),
                             enabled,
-                            self.ui.toggle_progress(
-                                &gpui::ElementId::Name("quick-access-hotkey".into()),
-                                enabled, now, self.animate,
-                            ),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_quick_hotkey(cx)))
-                        .into_any_element(),
-                        false,
-                    ))
-                })
+                            now,
+                            self.animate,
+                        ),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_quick_hotkey(cx)))
+                    .into_any_element(),
+                    false,
+                ))
                 .child(setting_row(
                     "启动时静默隐藏到托盘",
                     "需先启用系统托盘并确保托盘图标已成功注册。",
@@ -1543,56 +1557,65 @@ impl VaultPreview {
                     .into_any_element(),
                     false,
                 ))
-                .child(setting_row(
-                    "复制后最小化窗口",
-                    "仅在安全剪贴板成功写入后最小化窗口；不会关闭、锁定或隐藏到系统托盘。",
-                    toggle_switch_animated(
-                        "minimize-after-copy",
+            })
+            .child(setting_row(
+                "复制后最小化窗口",
+                if cfg!(windows) {
+                    "仅在安全剪贴板成功写入后最小化窗口；不会关闭、锁定或隐藏到系统托盘。"
+                } else {
+                    "仅在安全剪贴板成功写入后最小化窗口；不会关闭或锁定保险库。"
+                },
+                toggle_switch_animated(
+                    "minimize-after-copy",
+                    self.settings.minimize_after_copy,
+                    self.ui.toggle_progress(
+                        &gpui::ElementId::Name("minimize-after-copy".into()),
                         self.settings.minimize_after_copy,
-                        self.ui.toggle_progress(
-                            &gpui::ElementId::Name("minimize-after-copy".into()),
-                            self.settings.minimize_after_copy,
-                            now,
-                            self.animate,
-                        ),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings.minimize_after_copy = !this.settings.minimize_after_copy;
-                        this.ui.animate_toggle(
-                            "minimize-after-copy",
-                            this.settings.minimize_after_copy,
-                            this.animate,
-                        );
-                        this.save_settings(cx);
-                    }))
-                    .into_any_element(),
-                    false,
-                ))
-                .child(setting_row(
-                    "Windows 登录时自动启动",
-                    "仅在开启时写入当前用户 Run 启动项。",
-                    toggle_switch_animated(
-                        "start-at-login",
-                        self.settings.start_at_login,
-                        self.ui.toggle_progress(
-                            &gpui::ElementId::Name("start-at-login".into()),
-                            self.settings.start_at_login,
-                            now,
-                            self.animate,
-                        ),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_start_at_login(cx);
-                        this.ui.animate_toggle(
-                            "start-at-login",
-                            this.settings.start_at_login,
-                            this.animate,
-                        );
-                    }))
-                    .into_any_element(),
-                    true,
-                ))
+                        now,
+                        self.animate,
+                    ),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.settings.minimize_after_copy = !this.settings.minimize_after_copy;
+                    this.ui.animate_toggle(
+                        "minimize-after-copy",
+                        this.settings.minimize_after_copy,
+                        this.animate,
+                    );
+                    this.save_settings(cx);
+                }))
                 .into_any_element(),
+                false,
+            ))
+            .child(setting_row(
+                "登录时自动启动",
+                if cfg!(windows) {
+                    "仅在开启时写入当前用户 Run 启动项。"
+                } else {
+                    "仅在开启时写入当前用户的 XDG 自动启动项。"
+                },
+                toggle_switch_animated(
+                    "start-at-login",
+                    self.settings.start_at_login,
+                    self.ui.toggle_progress(
+                        &gpui::ElementId::Name("start-at-login".into()),
+                        self.settings.start_at_login,
+                        now,
+                        self.animate,
+                    ),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_start_at_login(cx);
+                    this.ui.animate_toggle(
+                        "start-at-login",
+                        this.settings.start_at_login,
+                        this.animate,
+                    );
+                }))
+                .into_any_element(),
+                true,
+            ))
+            .into_any_element(),
             SettingsTab::Data => self.render_backup(now, cx).into_any_element(),
             SettingsTab::About => self.render_about(cx).into_any_element(),
         };
@@ -1628,7 +1651,7 @@ impl VaultPreview {
                                 div()
                                     .text_size(px(font::CAPTION))
                                     .text_color(hex(pal.text_secondary))
-                                    .child("自定义外观、灵动动效、安全策略与 Windows 集成。"),
+                                    .child("自定义外观、灵动动效、安全策略与系统集成。"),
                             ),
                     )
                     .child(tab_bar)
@@ -1898,5 +1921,28 @@ mod tests {
         assert!(unreadable.prevent_screenshots);
         let invalid = Settings::parse("website_icons=yes\nbrowser_integration=1");
         assert!(!invalid.website_icons && !invalid.browser_integration);
+    }
+
+    #[test]
+    fn settings_defaults_tabs_and_labels_match_platform_capabilities() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.browser_integration, cfg!(any(windows, unix)));
+
+        // Cross-platform startup tab is present and has a platform-neutral title.
+        let startup_tab = crate::ui::state::SettingsTab::ALL
+            .iter()
+            .find(|(tab, _, _)| *tab == crate::ui::state::SettingsTab::Windows)
+            .expect("startup tab must exist in SettingsTab::ALL");
+        assert!(!startup_tab.1.contains("Windows"));
+        if cfg!(any(windows, unix)) {
+            assert_eq!(crate::ui::state::SettingsTab::Windows.index(), 2);
+        }
+
+        // Theme system choice uses platform-neutral wording.
+        assert!(
+            crate::theme::Theme::CHOICES
+                .iter()
+                .all(|(_, label)| !label.contains("Windows"))
+        );
     }
 }

@@ -32,25 +32,26 @@ impl SettingsTab {
     pub const ALL: [(Self, &'static str, &'static str); 5] = [
         (Self::Appearance, "外观与动效", "\u{e790}"),
         (Self::Security, "安全与超时", "\u{e72e}"),
-        (Self::Windows, "托盘与启动", "\u{e7f4}"),
+        (Self::Windows, "系统与启动", "\u{e7f4}"),
         (Self::Data, "导入与导出", "\u{e8b5}"),
         (Self::About, "关于", "\u{e946}"),
     ];
 
     pub fn index(self) -> usize {
+        let has_startup_tab = cfg!(any(windows, unix));
         match self {
             Self::Appearance => 0,
             Self::Security => 1,
             Self::Windows => 2,
             Self::Data => {
-                if cfg!(windows) {
+                if has_startup_tab {
                     3
                 } else {
                     2
                 }
             }
             Self::About => {
-                if cfg!(windows) {
+                if has_startup_tab {
                     4
                 } else {
                     3
@@ -726,12 +727,12 @@ impl UiState {
         (kind, persistent)
     }
 
-    /// Observe `notice` changes from legacy client actions and trigger lively Toasts automatically.
-    pub fn observe_notice(&mut self, notice: &str, now: Instant, animate: bool) {
-        if notice == self.last_notice_seen {
+    /// Observe `notice` changes from client actions and trigger lively Toasts automatically.
+    pub fn observe_notice(&mut self, notice: &crate::client::Notice, now: Instant, animate: bool) {
+        if notice.as_str() == self.last_notice_seen {
             return;
         }
-        self.last_notice_seen = notice.to_owned();
+        self.last_notice_seen = notice.message.clone();
         let trimmed = notice.trim();
         if trimmed.is_empty()
             || trimmed == "正在初始化本机保险库…"
@@ -743,9 +744,9 @@ impl UiState {
             // Routine boot/lock notices or copies (which already pop a richer countdown toast) stay quiet.
             return;
         }
-        let (kind, persistent) = Self::classify_notice(trimmed);
-        if !persistent {
-            self.toast.show(kind, trimmed.to_owned(), now, animate);
+        if !notice.persistent {
+            self.toast
+                .show(notice.severity, trimmed.to_owned(), now, animate);
         }
     }
 }

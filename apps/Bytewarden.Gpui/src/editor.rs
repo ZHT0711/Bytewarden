@@ -7,7 +7,7 @@ pub(crate) mod developer;
 
 use crate::{
     VaultPreview,
-    client::{Form, status_text},
+    client::Form,
     input::Input,
     vault_list::{FILTERS, Filter},
 };
@@ -38,6 +38,48 @@ impl CustomScope {
     }
 }
 
+type CustomFieldSnapshot = (String, Zeroizing<String>, u8, Option<u32>, bool);
+
+#[derive(PartialEq, Eq)]
+struct EditorSnapshot {
+    item_type: u8,
+    folder_id: Option<String>,
+    favorite: bool,
+    reprompt: bool,
+    remove_saved_passkey: bool,
+    name: String,
+    notes: Zeroizing<String>,
+    fields: Vec<(&'static str, Zeroizing<String>)>,
+    uris: Vec<(Zeroizing<String>, Option<u8>)>,
+    custom_fields: Vec<CustomFieldSnapshot>,
+}
+
+impl EditorSnapshot {
+    fn empty(item_type: u8, folder_id: Option<String>) -> Self {
+        let fields = specs(item_type)
+            .iter()
+            .map(|&(key, _, _)| (key, Zeroizing::new(String::new())))
+            .collect();
+        let uris = if item_type == 1 {
+            vec![(Zeroizing::new(String::new()), None)]
+        } else {
+            Vec::new()
+        };
+        Self {
+            item_type,
+            folder_id,
+            favorite: false,
+            reprompt: false,
+            remove_saved_passkey: false,
+            name: String::new(),
+            notes: Zeroizing::new(String::new()),
+            fields,
+            uris,
+            custom_fields: Vec::new(),
+        }
+    }
+}
+
 pub struct Editor {
     blob_encryption: bool,
     paste: Option<Box<developer::PastePreview>>,
@@ -54,6 +96,7 @@ pub struct Editor {
     folder_id: Option<String>,
     show_folders: bool,
     pub(crate) must_resync: bool,
+    initial_snapshot: EditorSnapshot,
 }
 
 struct EditorLoad {
@@ -246,7 +289,11 @@ impl Editable {
                                     .child("剪贴板扫码")
                                     .tooltip(|_, cx| {
                                         crate::ui::components::make_tooltip(
-                                            "识别剪贴板中的二维码截图（Win+Shift+S）",
+                                            if cfg!(windows) {
+                                                "识别剪贴板中的二维码截图（Win+Shift+S）"
+                                            } else {
+                                                "识别剪贴板中的二维码截图"
+                                            },
                                             None,
                                             cx,
                                         )
@@ -851,6 +898,61 @@ impl Editor {
         self.password.zeroize();
         self.ssh = None;
         self.draft = Draft::default();
+        self.initial_snapshot = EditorSnapshot::empty(1, None);
+    }
+
+    fn snapshot(&self, cx: &gpui::App) -> EditorSnapshot {
+        EditorSnapshot {
+            item_type: self.draft.item_type,
+            folder_id: self.folder_id.clone(),
+            favorite: self.draft.favorite,
+            reprompt: self.draft.reprompt,
+            remove_saved_passkey: self.draft.remove_saved_passkey,
+            name: self.name.read(cx).value().to_owned(),
+            notes: Zeroizing::new(self.notes.input.read(cx).value().to_owned()),
+            fields: self
+                .fields
+                .iter()
+                .map(|&(key, ref field)| {
+                    (key, Zeroizing::new(field.input.read(cx).value().to_owned()))
+                })
+                .collect(),
+            uris: self
+                .uris
+                .iter()
+                .map(|uri| {
+                    (
+                        Zeroizing::new(uri.input.read(cx).value().to_owned()),
+                        uri.match_mode,
+                    )
+                })
+                .collect(),
+            custom_fields: self
+                .custom_fields
+                .iter()
+                .map(|field| {
+                    (
+                        field.name.read(cx).value().to_owned(),
+                        Zeroizing::new(field.value.read(cx).value().to_owned()),
+                        field.kind,
+                        field.linked_id,
+                        field.boolean,
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn is_dirty(&self, cx: &gpui::App) -> bool {
+        self.must_resync
+            || self.paste.is_some()
+            || self.rotating_key()
+            || !self.committed(cx)
+            || self
+                .ssh
+                .as_ref()
+                .is_some_and(|ssh| !ssh.passphrase.read(cx).value().is_empty())
+            || self.snapshot(cx) != self.initial_snapshot
     }
 
     pub(crate) fn folder_id(&self) -> Option<&str> {
@@ -884,7 +986,9 @@ impl Editor {
             .map(|field| CustomEditor::new(Some(field), draft.item_type, cx))
             .collect();
         let folder_id = draft.folder_id.clone();
-        let editor = Self {
+        let is_existing = draft.id.is_some();
+        let empty_baseline = EditorSnapshot::empty(draft.item_type, folder_id.clone());
+        let mut editor = Self {
             blob_encryption: false,
             paste: None,
             ssh: (draft.item_type == 5).then(|| developer::SshEditor::new(cx)),
@@ -900,7 +1004,11 @@ impl Editor {
             folder_id,
             show_folders: false,
             must_resync: false,
+            initial_snapshot: empty_baseline,
         };
+        if is_existing {
+            editor.initial_snapshot = editor.snapshot(cx);
+        }
         if editor.ssh.is_some() {
             editor.set_read_only(false, cx);
         }
@@ -1163,12 +1271,12 @@ impl VaultPreview {
             }
             Err(err) if matches!(err.code(), "passwordRequired" | "wrongPassword") => {
                 self.client.form = Some(Form::EditorPassword);
-                self.client.notice = status_text(&err);
+                self.set_error_notice(&err);
             }
             Err(err) => {
                 self.close_form(cx);
                 self.close_detail();
-                self.client.notice = status_text(&err);
+                self.set_error_notice(&err);
             }
         }
     }
@@ -1215,8 +1323,12 @@ impl VaultPreview {
             return;
         }
         if editor.must_resync {
-            self.client.notice =
-                "草稿已保留。请取消编辑并同步核对后重新编辑，避免重复提交。".into();
+            self.set_notice(
+                crate::client::Notice::warning(
+                    "草稿已保留。请点击「同步并保留草稿」刷新云端状态后再保存，避免重复提交。",
+                )
+                .with_action(crate::client::NoticeAction::Sync),
+            );
             cx.notify();
             return;
         }
@@ -1310,11 +1422,135 @@ impl VaultPreview {
                 };
                 editor.restore_after_error(draft, err.code());
                 editor.set_read_only(false, cx);
-                self.client.notice = if editor.must_resync {
-                    "保存结果需核对。草稿已保留；请取消编辑并同步后重新编辑，避免重复提交。".into()
+                if editor.must_resync {
+                    self.set_notice(
+                        crate::client::Notice::warning(
+                            "保存结果需核对。草稿已保留；请点击「同步并保留草稿」刷新云端状态后再保存，避免重复提交。",
+                        )
+                        .with_action(crate::client::NoticeAction::Sync),
+                    );
                 } else {
-                    status_text(&err)
+                    self.set_error_notice(&err);
+                }
+            }
+        }
+    }
+
+    pub fn resync_editor(&mut self, cx: &mut Context<Self>) {
+        if !self.client.sync_available() || self.client.form.is_some() {
+            return;
+        }
+        let Some(editor) = self.client.editor.as_mut() else {
+            return;
+        };
+        if !editor.must_resync {
+            return;
+        }
+        let form_generation = self.client.form_generation;
+        let edited_id = editor.draft.id.clone();
+        let previous_revision = editor.draft.revision_date.clone();
+        editor.set_read_only(true, cx);
+        let req = Request::begin();
+        self.run(
+            "正在同步并保留草稿",
+            Some(req),
+            cx,
+            move || match req.sync() {
+                Ok(overview) => Ok(overview),
+                Err(e) => {
+                    let refreshed = (e.code() == "signInRequired")
+                        .then(|| bytewarden_core::desktop::accounts().ok())
+                        .flatten();
+                    Err((e, refreshed))
+                }
+            },
+            move |this, result, cx| {
+                this.finish_editor_resync(
+                    form_generation,
+                    edited_id,
+                    previous_revision,
+                    result,
+                    cx,
+                );
+            },
+        );
+    }
+
+    pub(crate) fn finish_editor_resync(
+        &mut self,
+        form_generation: u64,
+        edited_id: Option<String>,
+        previous_revision: Option<String>,
+        result: Result<
+            bytewarden_core::desktop::Overview,
+            (
+                bytewarden_core::desktop::Error,
+                Option<Vec<bytewarden_core::desktop::Account>>,
+            ),
+        >,
+        cx: &mut Context<Self>,
+    ) {
+        if self.lock_queued || self.client.form_generation != form_generation {
+            return;
+        }
+        match result {
+            Ok(overview) => {
+                self.client.set_overview(overview);
+                self.client.overview_error = None;
+                self.client.write_guard = false;
+                self.invalidate_query();
+                self.broadcast_browser_state();
+
+                let synced_item = edited_id.as_deref().and_then(|id| {
+                    self.client
+                        .overview
+                        .as_ref()
+                        .and_then(|o| o.items.iter().find(|item| item.id == id))
+                        .map(|item| (item.revision_date.clone(), item.deleted))
+                });
+
+                let Some(editor) = self.client.editor.as_mut() else {
+                    return;
                 };
+                editor.must_resync = false;
+                editor.set_read_only(false, cx);
+
+                match (edited_id, synced_item) {
+                    (Some(_), Some((new_revision, false))) => {
+                        let revision_changed =
+                            previous_revision.as_deref() != Some(new_revision.as_str());
+                        editor.draft.revision_date = Some(new_revision);
+                        if revision_changed {
+                            self.set_notice(crate::client::Notice::warning(
+                                "同步完成，草稿已保留。注意：云端条目版本已更新，保存前请核对字段以避免覆盖较新修改。",
+                            ));
+                        } else {
+                            self.set_notice(crate::client::Notice::info(
+                                "同步完成，草稿已保留，现在可以重新保存。",
+                            ));
+                        }
+                    }
+                    (Some(_), _) => {
+                        self.set_notice(crate::client::Notice::warning(
+                            "同步完成，草稿已保留。注意：云端条目已被删除或移至回收站，请核对后再决定是否保存。",
+                        ));
+                    }
+                    (None, _) => {
+                        self.set_notice(crate::client::Notice::warning(
+                            "同步完成，草稿已保留。请确认云端未重复创建该条目后再重新保存。",
+                        ));
+                    }
+                }
+            }
+            Err((err, refreshed)) => {
+                if let Some(accounts) = refreshed {
+                    self.client.accounts = accounts;
+                    self.broadcast_browser_state();
+                }
+                if let Some(editor) = self.client.editor.as_mut() {
+                    editor.set_read_only(false, cx);
+                }
+                self.set_error_notice(&err);
             }
         }
     }

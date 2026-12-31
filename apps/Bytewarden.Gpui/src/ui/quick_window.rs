@@ -193,7 +193,8 @@ impl VaultPreview {
                     this.client.notice = format!(
                         "无法打开快速访问窗口，请使用 {}。",
                         crate::shortcuts::OPEN_COMMAND_PALETTE
-                    );
+                    )
+                    .into();
                     cx.notify();
                 }),
             }
