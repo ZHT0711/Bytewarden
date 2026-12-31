@@ -289,7 +289,7 @@ impl VaultPreview {
                         }
                         Err(err) => {
                             let detail = crate::client::status_text(&err);
-                            this.client.notice = detail.clone();
+                            this.set_error_notice(&err);
                             this.ui.toast.show(
                                 crate::ui::toast::ToastKind::Error,
                                 format!("注册失败：{detail}"),
