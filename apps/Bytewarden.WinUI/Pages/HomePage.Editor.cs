@@ -299,61 +299,18 @@ public sealed partial class HomePage
                 if (entered is null) throw new OperationCanceledException();
                 password = entered;
             }
-            var notice = new InfoBar { IsClosable = false, IsOpen = false, Severity = InfoBarSeverity.Error };
-            var panel = new StackPanel { Spacing = 12, MinWidth = 300, MaxWidth = 480 };
-            panel.Children.Add(new TextBlock
-            {
-                Text = titleOverride ?? $"确定要{label}所选的 {items.Length} 个条目？",
-                TextWrapping = TextWrapping.Wrap,
-            });
-            if (action == "delete")
-                panel.Children.Add(new TextBlock { Text = "此操作不可撤销。所有被永久删除的条目都无法恢复。", TextWrapping = TextWrapping.Wrap });
-            panel.Children.Add(notice);
-            var dialog = _actionDialog = new ContentDialog
-            {
-                XamlRoot = XamlRoot,
-                Title = $"批量{label}",
-                Content = panel,
-                PrimaryButtonText = label,
-                CloseButtonText = "取消",
-                DefaultButton = ContentDialogButton.Close,
-            };
-            var busy = false;
-            var mustSync = false;
-            CancellationTokenSource? request = null;
-            using var abort = token.Register(() => dialog.DispatcherQueue.TryEnqueue(() =>
-            {
-                if (busy) { _requiresSync = true; request?.Cancel(); }
-                else { _abortAction = true; dialog.Hide(); }
-            }));
-            dialog.CloseButtonClick += (_, args) => { if (busy) { args.Cancel = true; _requiresSync = true; request?.Cancel(); } };
-            dialog.Closing += (_, args) => { if (busy && !_abortAction) { args.Cancel = true; _requiresSync = true; request?.Cancel(); } };
-            dialog.PrimaryButtonClick += async (_, args) =>
-            {
-                args.Cancel = true;
-                if (busy || mustSync) return;
-                var deferral = args.GetDeferral();
-                request?.Dispose();
-                request = CancellationTokenSource.CreateLinkedTokenSource(token);
-                busy = true; dialog.IsPrimaryButtonEnabled = false; dialog.CloseButtonText = "取消请求"; notice.IsOpen = false;
-                writeDispatched = true;
-                try
+            result = await ConfirmMutationAsync(
+                title: $"批量{label}",
+                prompt: titleOverride ?? $"确定要{label}所选的 {items.Length} 个条目？",
+                warning: action == "delete" ? "此操作不可撤销。所有被永久删除的条目都无法恢复。" : null,
+                primaryButtonText: label,
+                execute: requestToken =>
                 {
                     var ids = items.Select(entry => entry.Id).ToArray();
-                    result = await Task.Run(() => RustCore.BulkVaultAction(ids, action, password, request.Token), request.Token);
-                    busy = false; dialog.Hide();
-                }
-                catch (OperationCanceledException) { mustSync = _requiresSync = true; notice.Message = "请求已取消，请先同步核对操作结果。不要重复提交。"; notice.IsOpen = true; }
-                catch (VaultException error)
-                {
-                    mustSync = error.Code is "conflict" or "writeUncertain" or "notSynced";
-                    _requiresSync |= mustSync; notice.Message = error.UserMessage + (mustSync ? " 请取消并同步核对，不要重复提交。" : string.Empty); notice.IsOpen = true;
-                }
-                catch (Exception error) when (IsCoreUnavailable(error)) { notice.Message = "Rust 核心未能加载，请修复应用安装。"; notice.IsOpen = true; }
-                finally { busy = false; dialog.IsPrimaryButtonEnabled = !mustSync; dialog.CloseButtonText = "取消"; deferral.Complete(); }
-            };
-            try { await dialog.ShowAsync(); }
-            finally { request?.Cancel(); request?.Dispose(); _actionDialog = null; }
+                    return RustCore.BulkVaultAction(ids, action, password, requestToken);
+                },
+                token: token,
+                onDispatch: () => writeDispatched = true);
         }
         catch (OperationCanceledException)
         {
@@ -424,8 +381,15 @@ public sealed partial class HomePage
                     if (string.IsNullOrEmpty(data.RevisionDate)) throw new VaultException("notSynced");
                     title = action switch { "archive" => "条目已归档", "unarchive" => "已取消归档", "trash" => "条目已移至回收站",
                         "restore" => "条目已还原", "delete" => "条目已永久删除", _ => title };
+                    var label = action switch { "trash" => "移至回收站", "restore" => "还原", "archive" => "归档", "unarchive" => "取消归档", _ => "永久删除" };
                     writeDispatched = true;
-                    result = await ConfirmActionAsync(item, action, data.RevisionDate, password, token);
+                    result = await ConfirmMutationAsync(
+                        title: label,
+                        prompt: $"{label}“{item.DisplayName}”？",
+                        warning: action == "delete" ? "此操作不可撤销。请确认你确实要永久删除此条目。" : null,
+                        primaryButtonText: label,
+                        execute: requestToken => RustCore.VaultAction(item.Id, action, data.RevisionDate, password, requestToken),
+                        token: token);
                 }
             }
         }
@@ -457,17 +421,30 @@ public sealed partial class HomePage
         finally { password.Password = string.Empty; _actionDialog = null; }
     }
 
-    private async Task<VaultMutationResult?> ConfirmActionAsync(VaultItem item, string action, string revision, string password, CancellationToken token)
+    private async Task<VaultMutationResult?> ConfirmMutationAsync(
+        string title,
+        string prompt,
+        string? warning,
+        string primaryButtonText,
+        Func<CancellationToken, VaultMutationResult> execute,
+        CancellationToken token,
+        Action? onDispatch = null)
     {
-        var permanent = action == "delete";
-        var label = action switch { "trash" => "移至回收站", "restore" => "还原", "archive" => "归档", "unarchive" => "取消归档", _ => "永久删除" };
         var notice = new InfoBar { IsClosable = false, IsOpen = false, Severity = InfoBarSeverity.Error };
         var panel = new StackPanel { Spacing = 12, MinWidth = 300, MaxWidth = 480 };
-        panel.Children.Add(new TextBlock { Text = $"{label}“{item.DisplayName}”？", TextWrapping = TextWrapping.Wrap });
-        if (permanent) panel.Children.Add(new TextBlock { Text = "此操作不可撤销。请确认你确实要永久删除此条目。", TextWrapping = TextWrapping.Wrap });
+        panel.Children.Add(new TextBlock { Text = prompt, TextWrapping = TextWrapping.Wrap });
+        if (!string.IsNullOrEmpty(warning))
+            panel.Children.Add(new TextBlock { Text = warning, TextWrapping = TextWrapping.Wrap });
         panel.Children.Add(notice);
-        var dialog = _actionDialog = new ContentDialog { XamlRoot = XamlRoot, Title = label, Content = panel,
-            PrimaryButtonText = label, CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+        var dialog = _actionDialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot,
+            Title = title,
+            Content = panel,
+            PrimaryButtonText = primaryButtonText,
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Close,
+        };
         var busy = false;
         var mustSync = false;
         VaultMutationResult? result = null;
@@ -487,9 +464,10 @@ public sealed partial class HomePage
             request?.Dispose();
             request = CancellationTokenSource.CreateLinkedTokenSource(token);
             busy = true; dialog.IsPrimaryButtonEnabled = false; dialog.CloseButtonText = "取消请求"; notice.IsOpen = false;
+            onDispatch?.Invoke();
             try
             {
-                result = await Task.Run(() => RustCore.VaultAction(item.Id, action, revision, password, request.Token), request.Token);
+                result = await Task.Run(() => execute(request.Token), request.Token);
                 busy = false; dialog.Hide();
             }
             catch (OperationCanceledException) { mustSync = _requiresSync = true; notice.Message = "请求已取消，请先同步核对操作结果。不要重复提交。"; notice.IsOpen = true; }
@@ -513,9 +491,14 @@ public sealed partial class HomePage
 
     private void ApplyMutationResult(VaultMutationResult result, string title)
     {
-        _overview = result.Overview; _requiresSync = false;
+        _overview = VaultMutationPatch.Apply(_overview, result, out var foldersChanged);
+        _requiresSync = false;
         _syncing = true;
-        try { PopulateFolders(); ApplyFilters(); }
+        try
+        {
+            if (foldersChanged) PopulateFolders();
+            ApplyFilters();
+        }
         finally { _syncing = false; }
         SetNotice(title, "服务器已确认操作，列表已更新。", InfoBarSeverity.Success);
         SetBusy(false);

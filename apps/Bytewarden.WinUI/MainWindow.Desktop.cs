@@ -12,8 +12,9 @@ public sealed partial class MainWindow
     private const uint WdaNone = 0x0;
     private const uint WdaExcludeFromCapture = 0x11;
 
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool SetWindowDisplayAffinity(nint hwnd, uint affinity);
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetWindowDisplayAffinity(nint hwnd, uint affinity);
 
     private double _windowWidth = 1200;
 

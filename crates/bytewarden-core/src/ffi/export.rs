@@ -100,43 +100,51 @@ pub unsafe extern "C" fn bw_vault_export(
         let Some(runtime) = runtime() else {
             return vault_error("internal");
         };
-        let mut guard = auth_client()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(session) = guard
-            .active
-            .as_mut()
-            .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
-        else {
-            return vault_access_error();
-        };
-        if session.account_id != request.account_id {
-            return vault_error("cancelled");
-        }
-        if session.offline_only {
-            return vault_error("signInRequired");
-        }
-        let is_zip = matches!(format, Format::PlainZip | Format::PasswordZip(_));
-        let api_url = session.server.api_url.clone();
-        let fut = async {
-            let keys = session
-                .unlock_data
+        let (session_epoch, client, mut unlock_data, identity, api_url) = {
+            let guard = auth_client()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(session) = guard
+                .active
                 .as_ref()
-                .ok_or(VaultError::PasswordRequired)?;
-            if !session
-                .client
+                .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
+            else {
+                return vault_access_error();
+            };
+            if session.account_id != request.account_id {
+                return vault_error("cancelled");
+            }
+            if session.offline_only {
+                return vault_error("signInRequired");
+            }
+            #[cfg(any(windows, unix))]
+            let identity = local_cache_identity(session);
+            #[cfg(not(any(windows, unix)))]
+            let identity = String::new();
+            (
+                session.session_epoch,
+                session.client.clone(),
+                super::clone_unlock_data(&session.unlock_data),
+                identity,
+                session.server.api_url.clone(),
+            )
+        };
+        let is_zip = matches!(format, Format::PlainZip | Format::PasswordZip(_));
+        let fut = async {
+            let keys = unlock_data.as_ref().ok_or(VaultError::PasswordRequired)?;
+            if !client
                 .internal
                 .verify_desktop_user_key(&master, &keys.master_password)
             {
                 return Err(VaultError::WrongPassword);
             }
             // A previously synchronized snapshot may predate an organization policy change.
-            let cache = VaultCache::fetch(&session.client, &mut session.unlock_data).await?;
-            if session.unlock_data.is_none() {
+            let cache = VaultCache::fetch(&client, &mut unlock_data).await?;
+            if unlock_data.is_none() {
                 return Err(VaultError::NotAuthenticated);
             }
             cache
-                .export_personal(&session.client, &api_url, format, path, request_id)
+                .export_personal(&client, &api_url, format, path, request_id)
                 .await
         };
         let result = if is_zip {
@@ -144,9 +152,24 @@ pub unsafe extern "C" fn bw_vault_export(
         } else {
             runtime.block_on(auth_request::run(request_id, fut))
         };
-        #[cfg(any(windows, unix))]
-        if session.unlock_data.is_none() && !remove_cached_vault(session) {
-            return vault_error("cacheRevocationFailed");
+        if unlock_data.is_none() {
+            {
+                let mut guard = auth_client()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(session) = guard.active.as_mut().filter(|s| {
+                    s.account_id == request.account_id && s.session_epoch == session_epoch
+                }) {
+                    session.unlock_data = None;
+                    session.bump_epoch();
+                    #[cfg(any(windows, unix))]
+                    pin::clear_session(session);
+                }
+            }
+            #[cfg(any(windows, unix))]
+            if !crate::local_cache::remove(&identity) {
+                return vault_error("cacheRevocationFailed");
+            }
         }
         match result {
             Ok(Ok(report)) => vault_success(&report),
@@ -320,7 +343,9 @@ pub(super) fn import_command(
 }
 
 pub(super) async fn import(
-    session: &mut AuthSession,
+    client: &Client,
+    vault: &mut VaultCache,
+    unlock_data: &mut Option<PasswordLoginUnlockData>,
     source: &str,
     format: Option<crate::vault::importers::ImportFormat>,
     password: &str,
@@ -329,16 +354,16 @@ pub(super) async fn import(
     // Do not merge a new import against cached policy data or into a vault with a changed key.
     let fresh = tokio::time::timeout(
         auth_request::TIMEOUT,
-        VaultCache::fetch(&session.client, &mut session.unlock_data),
+        VaultCache::fetch(client, unlock_data),
     )
     .await
     .map_err(|_| VaultError::Network)??;
-    if session.unlock_data.is_none() {
+    if unlock_data.is_none() {
         return Err(VaultError::NotAuthenticated);
     }
     let body = import::prepare(
         &fresh,
-        &session.client,
+        client,
         Path::new(source),
         format,
         password,
@@ -346,28 +371,23 @@ pub(super) async fn import(
     )
     .await?;
     let expected = import::ExpectedImport::from_request(&body)?;
-    session
-        .vault
-        .submit_import(&session.client, body, request_id)
-        .await?;
+    vault.submit_import(client, body, request_id).await?;
     let refreshed = tokio::time::timeout(
         auth_request::TIMEOUT,
-        VaultCache::fetch(&session.client, &mut session.unlock_data),
+        VaultCache::fetch(client, unlock_data),
     )
     .await;
     let cache = match refreshed {
-        Ok(Ok(cache)) if session.unlock_data.is_some() && cache.overview().is_ok() => cache,
+        Ok(Ok(cache)) if unlock_data.is_some() && cache.has_overview() => cache,
         _ => {
-            session.vault.mark_write_uncertain();
+            vault.mark_write_uncertain();
             return Err(VaultError::WriteUncertain);
         }
     };
     let result = expected.confirm(&cache).map_err(|_| {
-        session.vault.mark_write_uncertain();
+        vault.mark_write_uncertain();
         VaultError::WriteUncertain
     })?;
-    cache.activate(&session.client);
-    session.vault = cache;
-    session.open_detail = None;
+    *vault = cache;
     Ok(result)
 }

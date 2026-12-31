@@ -1,9 +1,10 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Dispatching;
 
 namespace Bytewarden.WinUI.Interop;
 
-internal sealed class WindowsTrayIcon : IDisposable
+internal sealed partial class WindowsTrayIcon : IDisposable
 {
     private const uint Add = 0, Delete = 2, SetVersion = 4, Version4 = 4;
     private const uint CallbackMessage = 0x8000 + 42;
@@ -16,7 +17,7 @@ internal sealed class WindowsTrayIcon : IDisposable
     private readonly DispatcherQueue _dispatcher;
     private readonly Action _open, _exit, _unavailable;
     private readonly Action? _lock, _lockAll;
-    private readonly SubclassProc _callback;
+    private GCHandle _selfHandle;
     private readonly uint _taskbarCreated;
     private readonly nint _icon;
     private bool _attached, _registered, _disposed;
@@ -37,11 +38,17 @@ internal sealed class WindowsTrayIcon : IDisposable
         _unavailable = unavailable;
         _lock = lockCurrent;
         _lockAll = lockAll;
-        _callback = WindowProc;
         _taskbarCreated = RegisterWindowMessage("TaskbarCreated");
         _icon = LoadImage(0, Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"), 1, 0, 0, 0x0010 | 0x0040);
         if (_icon != 0 && _taskbarCreated != 0)
-            _attached = SetWindowSubclass(window, _callback, SubclassId, 0);
+        {
+            _selfHandle = GCHandle.Alloc(this);
+            unsafe
+            {
+                _attached = SetWindowSubclass(window, &WindowProc, SubclassId, (nuint)GCHandle.ToIntPtr(_selfHandle));
+            }
+            if (!_attached) _selfHandle.Free();
+        }
     }
 
     internal bool TryRegister()
@@ -60,14 +67,30 @@ internal sealed class WindowsTrayIcon : IDisposable
         return true;
     }
 
-    private NotifyIconData IconData() => new()
+    private unsafe NotifyIconData IconData()
     {
-        Size = (uint)Marshal.SizeOf<NotifyIconData>(), Window = _window, Id = TrayIconId,
-        Flags = 0x1 | 0x2 | 0x4 | 0x80, // NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP
-        Callback = CallbackMessage, Icon = _icon, ToolTip = "Bytewarden",
-    };
+        var data = new NotifyIconData
+        {
+            Size = (uint)sizeof(NotifyIconData),
+            Window = _window,
+            Id = TrayIconId,
+            Flags = 0x1 | 0x2 | 0x4 | 0x80, // NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP
+            Callback = CallbackMessage,
+            Icon = _icon,
+        };
+        "Bytewarden".AsSpan().CopyTo(new Span<char>(data.ToolTip, 128));
+        return data;
+    }
 
-    private nint WindowProc(nint window, uint message, nuint parameter, nint data, nuint id, nuint reference)
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static nint WindowProc(nint window, uint message, nuint parameter, nint data, nuint id, nuint reference)
+    {
+        if (reference != 0 && GCHandle.FromIntPtr((nint)reference).Target is WindowsTrayIcon self)
+            return self.HandleWindowMessage(window, message, parameter, data);
+        return DefSubclassProc(window, message, parameter, data);
+    }
+
+    private nint HandleWindowMessage(nint window, uint message, nuint parameter, nint data)
     {
         if (message == CallbackMessage && _registered && ((uint)data >> 16) == TrayIconId)
         {
@@ -125,56 +148,67 @@ internal sealed class WindowsTrayIcon : IDisposable
             var data = IconData();
             ShellNotifyIcon(Delete, ref data);
         }
-        if (_attached) RemoveWindowSubclass(_window, _callback, SubclassId);
+        if (_attached)
+        {
+            unsafe
+            {
+                RemoveWindowSubclass(_window, &WindowProc, SubclassId);
+            }
+        }
+        if (_selfHandle.IsAllocated) _selfHandle.Free();
         if (_icon != 0) DestroyIcon(_icon);
         _registered = _attached = false;
     }
 
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct NotifyIconData
+    [StructLayout(LayoutKind.Sequential)]
+    private unsafe struct NotifyIconData
     {
         internal uint Size;
         internal nint Window;
         internal uint Id, Flags, Callback;
         internal nint Icon;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] internal string ToolTip;
+        internal fixed char ToolTip[128];
         internal uint State, StateMask;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] internal string Info;
+        internal fixed char Info[256];
         internal uint Version;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] internal string InfoTitle;
+        internal fixed char InfoTitle[64];
         internal uint InfoFlags;
         internal Guid Guid;
         internal nint BalloonIcon;
     }
 
-    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
-    private delegate nint SubclassProc(nint window, uint message, nuint parameter, nint data, nuint id, nuint reference);
-
-    [DllImport("shell32.dll", EntryPoint = "Shell_NotifyIconW", CharSet = CharSet.Unicode)]
+    [LibraryImport("shell32.dll", EntryPoint = "Shell_NotifyIconW")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool ShellNotifyIcon(uint message, ref NotifyIconData data);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern uint RegisterWindowMessage(string name);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern nint LoadImage(nint instance, string name, uint type, int width, int height, uint flags);
-    [DllImport("user32.dll")]
-    private static extern bool DestroyIcon(nint icon);
-    [DllImport("comctl32.dll")]
-    private static extern bool SetWindowSubclass(nint window, SubclassProc callback, nuint id, nuint reference);
-    [DllImport("comctl32.dll")]
-    private static extern bool RemoveWindowSubclass(nint window, SubclassProc callback, nuint id);
-    [DllImport("comctl32.dll")]
-    private static extern nint DefSubclassProc(nint window, uint message, nuint parameter, nint data);
-    [DllImport("user32.dll")]
-    private static extern nint CreatePopupMenu();
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern bool AppendMenu(nint menu, uint flags, nuint item, string label);
-    [DllImport("user32.dll")]
-    private static extern bool DestroyMenu(nint menu);
-    [DllImport("user32.dll")]
-    private static extern uint TrackPopupMenuEx(nint menu, uint flags, int x, int y, nint window, nint options);
-    [DllImport("user32.dll")]
-    private static extern bool SetForegroundWindow(nint window);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern bool PostMessage(nint window, uint message, nuint parameter, nint data);
+    private static partial bool ShellNotifyIcon(uint message, ref NotifyIconData data);
+    [LibraryImport("user32.dll", EntryPoint = "RegisterWindowMessageW", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial uint RegisterWindowMessage(string name);
+    [LibraryImport("user32.dll", EntryPoint = "LoadImageW", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial nint LoadImage(nint instance, string name, uint type, int width, int height, uint flags);
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool DestroyIcon(nint icon);
+    [LibraryImport("comctl32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static unsafe partial bool SetWindowSubclass(nint window, delegate* unmanaged[Stdcall]<nint, uint, nuint, nint, nuint, nuint, nint> callback, nuint id, nuint reference);
+    [LibraryImport("comctl32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static unsafe partial bool RemoveWindowSubclass(nint window, delegate* unmanaged[Stdcall]<nint, uint, nuint, nint, nuint, nuint, nint> callback, nuint id);
+    [LibraryImport("comctl32.dll")]
+    private static partial nint DefSubclassProc(nint window, uint message, nuint parameter, nint data);
+    [LibraryImport("user32.dll")]
+    private static partial nint CreatePopupMenu();
+    [LibraryImport("user32.dll", EntryPoint = "AppendMenuW", StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool AppendMenu(nint menu, uint flags, nuint item, string label);
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool DestroyMenu(nint menu);
+    [LibraryImport("user32.dll")]
+    private static partial uint TrackPopupMenuEx(nint menu, uint flags, int x, int y, nint window, nint options);
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetForegroundWindow(nint window);
+    [LibraryImport("user32.dll", EntryPoint = "PostMessageW", StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool PostMessage(nint window, uint message, nuint parameter, nint data);
 }

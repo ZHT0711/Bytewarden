@@ -277,7 +277,12 @@ fn a_write_is_never_answered_until_it_is_allowed_in_the_dialog(gpui: &mut TestAp
         assert_eq!(modal.error.as_deref(), Some("synthetic failure"));
 
         let overview = view.client.overview.clone().expect("synthetic overview");
-        view.finish_browser_write(id, Ok(("synthetic-new-id".into(), overview)), cx);
+        let mutation = desktop::Mutation {
+            overview: Some(overview),
+            delta: None,
+            id: Some("synthetic-new-id".into()),
+        };
+        view.finish_browser_write(id, Ok(("synthetic-new-id".into(), mutation)), cx);
         assert!(view.browser_bridge.pending_approval.is_none());
         let Some(Ok(written)) = reply.try_recv().unwrap() else {
             panic!("an allowed write must answer with the new item");
@@ -367,7 +372,12 @@ fn a_refused_or_superseded_write_cannot_reach_the_vault(gpui: &mut TestAppContex
         let (new_id, mut new_reply) = open_write_approval(view, cx);
         assert_ne!(old_id, new_id);
         let overview = view.client.overview.clone().unwrap();
-        view.finish_browser_write(old_id, Ok(("stale".into(), overview.clone())), cx);
+        let stale_old = desktop::Mutation {
+            overview: Some(overview.clone()),
+            delta: None,
+            id: Some("stale".into()),
+        };
+        view.finish_browser_write(old_id, Ok(("stale".into(), stale_old)), cx);
         view.finish_browser_write(old_id, Err(("validation".into(), "stale".into())), cx);
         let modal = view.browser_bridge.pending_approval.as_ref().unwrap();
         assert_eq!(modal.password_input.entity_id(), new_id);
@@ -379,7 +389,12 @@ fn a_refused_or_superseded_write_cannot_reach_the_vault(gpui: &mut TestAppContex
 
         // Locking or switching accounts while the dialog is open voids it.
         view.client.accounts[0].id = "other-synthetic-account".into();
-        view.finish_browser_write(new_id, Ok(("stale".into(), overview)), cx);
+        let stale_new = desktop::Mutation {
+            overview: Some(overview),
+            delta: None,
+            id: Some("stale".into()),
+        };
+        view.finish_browser_write(new_id, Ok(("stale".into(), stale_new)), cx);
         assert!(view.browser_bridge.pending_approval.is_none());
         assert!(matches!(new_reply.try_recv().unwrap(), Some(Err(_))));
     });

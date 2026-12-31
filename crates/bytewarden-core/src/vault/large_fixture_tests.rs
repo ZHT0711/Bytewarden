@@ -53,7 +53,7 @@ async fn complete_item_fixture_round_trips_and_keeps_secrets_out_of_metadata() {
         .unwrap();
     assert_eq!(last.name, "Synthetic entry 00011");
     assert!(last.reprompt);
-    let projection = serde_json::to_string(overview).unwrap();
+    let projection = serde_json::to_string(&overview).unwrap();
     assert!(!projection.contains("synthetic-password-DO-NOT-USE"));
     assert!(!projection.contains("Synthetic note"));
 }

@@ -1300,7 +1300,7 @@ impl VaultPreview {
             Ok(res) => {
                 self.close_form(cx);
                 self.close_detail();
-                self.client.set_overview(res.overview);
+                self.client.apply_mutation(res);
                 self.invalidate_query();
                 self.session_notice();
             }

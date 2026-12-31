@@ -201,3 +201,34 @@ Remove-Item Env:BYTEWARDEN_FIXTURE_OUTPUT
 ## 仍需独立验收
 
 完整同步和离线解锁、大库更多查询 / 操作、输入帧时间与物理 IME、加密快照写入、真正冷启动、长期常驻内存与后台 CPU、附件峰值内存，以及真实账户和官方桌面端的资源对照，均需要各自的测量证据。慢速输入 CPU 尚有已知优化空间。Firefox 联动尚未实现，资源收益也尚未验证。
+
+## 增量写入、加密日志缓存、并发锁解耦、浏览器索引与通行密钥筛选
+
+以下四项优化落地于 `bytewarden-core`、WinUI 与 GPUI：
+
+1. **增量保险库变更（`VaultMutationDelta`）与加密日志缓存（`<digest>.journal`）**：单条目新建/编辑/收藏/移动/删除与文件夹增删改不再克隆或经 FFI 序列化整份 `VaultOverview`，改为返回紧凑的 `VaultMutationDelta`；WinUI 与 GPUI 原地补丁列表，非文件夹变更跳过文件夹树重建。单条目写入改为向 `<digest>.journal` 追加一条长度前缀的加密密文记录（绝不写入明文），在完整同步、锁定、退出或达到阈值（64 条 / 512 KiB）时自动压缩回 `.bin` 快照；离线恢复时自动回放日志并保留 `.pending` 核对标记。
+2. **认证锁与网络/磁盘 I/O 解耦**：所有网络同步、写入、HIBP 审计、Send、通行密钥同步与加密缓存 I/O 均在释放全局 `AUTH_CLIENT` 互斥锁后执行；变更类操作通过 `VAULT_MUTATION_LOCK` 串行化，提交前校验 `(account_id, session_epoch, SESSION_UNLOCKED, request_id)`，锁定/登出/超时可立即 `clear_vault_keys()` 而不阻塞于在途 I/O。
+3. **GPUI 浏览器桥接索引查询**：`query_logins` 复用 `vault_list::Index` 的预小写切片与惰性精确主机桶（`HashMap<String, Vec<usize>>`），消除排序时的重复 `.to_lowercase()` 分配，并在达到 `limit` 时提前结束扫描。
+4. **Windows 通行密钥扫描与同步触发收窄**：`passkey_views` 依据概览元数据 `has_passkey` 仅解密实际包含通行密钥的活动登录项；`passkey_choices` 的创建候选对无附件登录直接复用概览元数据；`perform_passkey` 去除重复扫描；Windows 写入后的通行密钥元数据同步跳过纯新建与收藏/取消收藏操作。
+
+### 局部测量结果（Linux x64，Debug 测试构建）
+
+> 注：下表数据采自 Linux x64 沙盒环境下的 Debug 测试构建，用于验证各优化的字节量级与相对表现，不能直接与前文 Windows Release 数据对比绝对耗时。在 Windows Release 下可通过对应命令复测。
+
+复现命令：
+
+```bash
+cargo test --locked -p bytewarden-core --lib -- --ignored --nocapture \
+  measure_confirmed_write_projection measure_cache_journal_vs_full_snapshot measure_passkey_scans
+cargo test --locked --manifest-path apps/Bytewarden.Gpui/Cargo.toml --features test-support -- --ignored --nocapture \
+  bench_query_logins_5000_mixed_ascii_cjk
+```
+
+| 测量项 | 规模 | 原实现 / 全量 | 优化后 / 增量 | 说明 |
+| --- | --- | ---: | ---: | --- |
+| 写入后 FFI 返回载荷（JSON） | 100 条 | 31,203 B | 395 B | 常量级增量载荷（约 1/79） |
+| 写入后 FFI 返回载荷（JSON） | 1,000 条 | 311,103 B | 395 B | 常量级增量载荷（约 1/788） |
+| 写入后 FFI 返回载荷（JSON） | 10,000 条 | 3,110,103 B | 395 B | 常量级增量载荷（约 1/7,874）；万条投影中位数 0.9614 ms |
+| 加密缓存单条持久化 | 4.5 MB 快照 vs 1.5 KB 条目 | 2,288.78 ms（4,500,033 B） | 12.95 ms（1,537 B/条） | 追加加密日志快 176.7×，磁盘写入量减少约 2,928× |
+| 通行密钥扫描 | 5,005 条（含 5 条通行密钥） | — | `passkey_views` 10.414 ms / 断言候选 10.386 ms / 创建候选 169.657 ms | 仅解密含通行密钥或含附件的候选条目 |
+| 浏览器桥接登录查询 | 5,000 条混合 ASCII/CJK（其中 1,250 条同域） | 15,078.0 µs / 328.9 µs | 9,770.3 µs（1.5×） / 235.1 µs（1.4×） | 复用 `vault_list::Index` 预小写切片与精确主机桶 |

@@ -26,6 +26,8 @@ use zeroize::Zeroize;
 use zeroize::Zeroizing;
 
 const MAX_STATE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_JOURNAL_BYTES: u64 = 512 * 1024;
+const MAX_JOURNAL_ENTRIES: usize = 64;
 const CACHE_DIRECTORY: &str = "vault-cache";
 const ENTROPY_PREFIX: &[u8] = b"Bytewarden/WindowsVaultCache/v1/";
 static STORAGE_ROOT: OnceLock<RwLock<Option<CacheRoot>>> = OnceLock::new();
@@ -392,6 +394,7 @@ mod unix_seal {
                 entry.path().extension().and_then(|ext| ext.to_str()),
                 Some(
                     "bin"
+                        | "journal"
                         | "pending"
                         | "revoked"
                         | "pin"
@@ -546,6 +549,16 @@ fn pending_path(root: &Path, digest: &[u8; 32]) -> PathBuf {
     cache_path(root, digest).with_extension("pending")
 }
 
+fn journal_path(root: &Path, digest: &[u8; 32]) -> PathBuf {
+    cache_path(root, digest).with_extension("journal")
+}
+
+fn journal_entropy(digest: &[u8; 32]) -> Vec<u8> {
+    let mut value = account_entropy(digest);
+    value.extend_from_slice(b"/journal/v1");
+    value
+}
+
 fn save_protected_at(path: &Path, digest: &[u8; 32], plaintext: &[u8]) -> Result<(), ()> {
     let directory = path.parent().ok_or(())?;
     fs::create_dir_all(directory).map_err(|_| ())?;
@@ -573,7 +586,179 @@ fn save_protected_at(path: &Path, digest: &[u8; 32], plaintext: &[u8]) -> Result
 fn save_at(root: &Path, identity: &str, plaintext: &[u8]) -> Result<(), ()> {
     let digest = account_digest(identity);
     save_protected_at(&cache_path(root, &digest), &digest, plaintext)?;
+    let _ = remove_if_present(&journal_path(root, &digest));
     remove_if_present(&revoked_path(root, &digest)).map_err(|_| ())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JournalAppendOutcome {
+    Appended,
+    NeedsCompaction,
+}
+
+fn append_journal_at(
+    root: &Path,
+    digest: &[u8; 32],
+    plaintext: &[u8],
+) -> Result<JournalAppendOutcome, ()> {
+    let path = journal_path(root, digest);
+    let directory = path.parent().ok_or(())?;
+    fs::create_dir_all(directory).map_err(|_| ())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(directory, fs::Permissions::from_mode(0o700));
+    }
+    let encrypted = dpapi(directory, plaintext, &journal_entropy(digest), true)?;
+    let payload_len = u32::try_from(encrypted.len()).map_err(|_| ())?;
+    let mut frame = Vec::with_capacity(4 + encrypted.len());
+    frame.extend_from_slice(&payload_len.to_le_bytes());
+    frame.extend_from_slice(&encrypted);
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(&path).map_err(|_| ())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    file.write_all(&frame).map_err(|_| ())?;
+    file.sync_data().map_err(|_| ())?;
+    let size = file.metadata().map_err(|_| ())?.len();
+    if size >= MAX_JOURNAL_BYTES {
+        return Ok(JournalAppendOutcome::NeedsCompaction);
+    }
+    // Count entries only if size is large enough that MAX_JOURNAL_ENTRIES might be reached.
+    if size >= (MAX_JOURNAL_ENTRIES as u64) * 32 {
+        if let Ok(loaded) = load_journal_at(root, digest) {
+            if loaded.entries.len() >= MAX_JOURNAL_ENTRIES || loaded.truncated {
+                return Ok(JournalAppendOutcome::NeedsCompaction);
+            }
+        }
+    }
+    Ok(JournalAppendOutcome::Appended)
+}
+
+pub(crate) struct LoadedJournal {
+    pub(crate) entries: Vec<Zeroizing<Vec<u8>>>,
+    pub(crate) truncated: bool,
+}
+
+fn load_journal_at(root: &Path, digest: &[u8; 32]) -> Result<LoadedJournal, ()> {
+    let path = journal_path(root, digest);
+    let marker = revoked_path(root, digest);
+    match fs::symlink_metadata(&marker) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => {
+            return Ok(LoadedJournal {
+                entries: Vec::new(),
+                truncated: false,
+            })
+        }
+    }
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LoadedJournal {
+                entries: Vec::new(),
+                truncated: false,
+            })
+        }
+        Err(_) => return Err(()),
+    };
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > MAX_STATE_BYTES
+    {
+        return Ok(LoadedJournal {
+            entries: Vec::new(),
+            truncated: true,
+        });
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(&path).map_err(|_| ())?;
+    let mut raw = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_STATE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| ())?;
+    if raw.len() as u64 > MAX_STATE_BYTES {
+        return Ok(LoadedJournal {
+            entries: Vec::new(),
+            truncated: true,
+        });
+    }
+    let directory = path.parent().ok_or(())?;
+    let entropy = journal_entropy(digest);
+    let mut entries = Vec::new();
+    let mut cursor = 0usize;
+    let mut truncated = false;
+    while cursor < raw.len() {
+        if raw.len() - cursor < 4 {
+            truncated = true;
+            break;
+        }
+        let len = u32::from_le_bytes([
+            raw[cursor],
+            raw[cursor + 1],
+            raw[cursor + 2],
+            raw[cursor + 3],
+        ]) as usize;
+        cursor += 4;
+        if len == 0 || len > raw.len() - cursor {
+            truncated = true;
+            break;
+        }
+        let payload = &raw[cursor..cursor + len];
+        cursor += len;
+        match dpapi(directory, payload, &entropy, false) {
+            Ok(plaintext) => entries.push(plaintext),
+            Err(()) => {
+                truncated = true;
+                break;
+            }
+        }
+    }
+    Ok(LoadedJournal { entries, truncated })
+}
+
+pub(crate) fn append_journal(identity: &str, plaintext: &[u8]) -> Option<JournalAppendOutcome> {
+    let root = configured_root()?;
+    append_journal_at(&root, &account_digest(identity), plaintext).ok()
+}
+
+pub(crate) fn load_journal(identity: &str) -> LoadedJournal {
+    configured_root()
+        .and_then(|root| load_journal_at(&root, &account_digest(identity)).ok())
+        .unwrap_or(LoadedJournal {
+            entries: Vec::new(),
+            truncated: false,
+        })
+}
+
+pub(crate) fn load_journal_digest(digest: &[u8; 32]) -> LoadedJournal {
+    configured_root()
+        .and_then(|root| load_journal_at(&root, digest).ok())
+        .unwrap_or(LoadedJournal {
+            entries: Vec::new(),
+            truncated: false,
+        })
+}
+
+pub(crate) fn has_journal(identity: &str) -> bool {
+    configured_root().is_some_and(|root| {
+        fs::symlink_metadata(journal_path(&root, &account_digest(identity))).is_ok()
+    })
 }
 
 const PENDING_WRITE_MARKER: &[u8] = b"Bytewarden/pending-vault-write/v1";
@@ -605,6 +790,7 @@ fn revoked_path(root: &Path, digest: &[u8; 32]) -> PathBuf {
 }
 
 fn revoke_at(root: &Path, digest: &[u8; 32]) -> bool {
+    let _ = remove_if_present(&journal_path(root, digest));
     if remove_if_present(&cache_path(root, digest)).is_ok() {
         let _ = remove_if_present(&revoked_path(root, digest));
         clear_pending_at(root, digest);
@@ -1226,6 +1412,112 @@ mod tests {
         assert!(
             path.exists(),
             "failed decryption must preserve recovery data"
+        );
+    }
+
+    #[test]
+    fn encrypted_journal_append_replay_compaction_and_truncation_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let identity = "https://api.bitwarden.com\njournal@example.invalid";
+        let digest = account_digest(identity);
+
+        save_at(root, identity, b"base-snapshot-v2").unwrap();
+        assert!(!journal_path(root, &digest).exists());
+
+        let secret_marker = b"TOP-SECRET-CIPHER-PAYLOAD-DO-NOT-APPEAR-IN-PLAINTEXT";
+        let outcome1 = append_journal_at(root, &digest, secret_marker).unwrap();
+        assert_eq!(outcome1, JournalAppendOutcome::Appended);
+        assert!(journal_path(root, &digest).exists());
+
+        // Verify on-disk journal bytes do not contain plaintext.
+        let raw = fs::read(journal_path(root, &digest)).unwrap();
+        assert!(
+            !raw.windows(secret_marker.len()).any(|w| w == secret_marker),
+            "journal file must never contain plaintext payload bytes"
+        );
+
+        let outcome2 = append_journal_at(root, &digest, b"second-entry").unwrap();
+        assert_eq!(outcome2, JournalAppendOutcome::Appended);
+
+        let replayed = load_journal_at(root, &digest).unwrap();
+        assert!(!replayed.truncated);
+        assert_eq!(replayed.entries.len(), 2);
+        assert_eq!(replayed.entries[0].as_slice(), secret_marker);
+        assert_eq!(replayed.entries[1].as_slice(), b"second-entry");
+
+        // Truncated tail must report truncated=true without deleting the file.
+        let mut truncated = raw.clone();
+        truncated.truncate(truncated.len().saturating_sub(3));
+        fs::write(journal_path(root, &digest), &truncated).unwrap();
+        let after_trunc = load_journal_at(root, &digest).unwrap();
+        assert!(after_trunc.truncated);
+        assert!(journal_path(root, &digest).exists());
+
+        // Compaction via save_at removes the journal.
+        save_at(root, identity, b"compacted-snapshot").unwrap();
+        assert!(!journal_path(root, &digest).exists());
+        let after_compact = load_journal_at(root, &digest).unwrap();
+        assert!(!after_compact.truncated);
+        assert!(after_compact.entries.is_empty());
+
+        // Appending MAX_JOURNAL_ENTRIES triggers NeedsCompaction.
+        let mut hit_compaction = false;
+        for idx in 0..=MAX_JOURNAL_ENTRIES {
+            let entry = format!("entry-{idx}");
+            if append_journal_at(root, &digest, entry.as_bytes()).unwrap()
+                == JournalAppendOutcome::NeedsCompaction
+            {
+                hit_compaction = true;
+                break;
+            }
+        }
+        assert!(
+            hit_compaction,
+            "journal must enforce MAX_JOURNAL_ENTRIES bound"
+        );
+
+        // Revocation removes both snapshot and journal.
+        assert!(revoke_at(root, &digest));
+        assert!(!journal_path(root, &digest).exists());
+    }
+
+    #[test]
+    #[ignore = "local performance measurement; run explicitly in release mode with -- --ignored --nocapture"]
+    fn measure_cache_journal_vs_full_snapshot() {
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let identity = "https://api.bitwarden.com\nbench@example.invalid";
+        let digest = account_digest(identity);
+        // Simulate a ~5,000-item encrypted snapshot (~4.5 MB) vs a single-item journal entry (~1.5 KB).
+        let full_snapshot = vec![0x5Au8; 4_500_000];
+        let single_entry = vec![0xA5u8; 1_500];
+
+        save_at(dir.path(), identity, &full_snapshot).unwrap();
+
+        let iters = 20u32;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            save_at(dir.path(), identity, &full_snapshot).unwrap();
+        }
+        let full_ms = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+        let full_bytes = fs::metadata(cache_path(dir.path(), &digest))
+            .map(|m| m.len())
+            .unwrap_or(full_snapshot.len() as u64);
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            let _ = append_journal_at(dir.path(), &digest, &single_entry).unwrap();
+        }
+        let journal_ms = t1.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+        let journal_entry_bytes = fs::metadata(journal_path(dir.path(), &digest))
+            .map(|m| m.len() / u64::from(iters))
+            .unwrap_or(single_entry.len() as u64);
+
+        println!(
+            "measure_cache_journal_vs_full_snapshot (4.5MB snapshot vs 1.5KB entry): full_rewrite={full_ms:.3}ms ({full_bytes} B) vs journal_append={journal_ms:.3}ms ({journal_entry_bytes} B/entry, {:.1}x faster)",
+            full_ms / journal_ms.max(0.001)
         );
     }
 }

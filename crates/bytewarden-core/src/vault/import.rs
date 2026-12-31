@@ -87,10 +87,10 @@ impl ExpectedImport {
         {
             return Err(VaultError::WriteUncertain);
         }
-        Ok(VaultMutationResult {
-            overview: cache.overview()?.clone(),
-            id: None,
-        })
+        Ok(VaultMutationResult::from_overview(
+            cache.with_overview(Clone::clone)?,
+            None,
+        ))
     }
 }
 

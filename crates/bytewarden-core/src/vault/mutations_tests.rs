@@ -24,19 +24,24 @@ async fn measure_confirmed_write_projection() {
             })
             .collect();
         let mut cache = seeded_cache(&client, views, false).await;
-        let id = cache.overview().unwrap().items[size / 2].id.clone();
+        let full_overview = cache.overview().unwrap();
+        let full_json_bytes = serde_json::to_vec(&full_overview).unwrap().len();
+        let id = full_overview.items[size / 2].id.clone();
         for _ in 0..3 {
             black_box(cache.finish_write(&client, Some(id.clone())).await.unwrap());
         }
         let mut samples = Vec::new();
+        let mut delta_json_bytes = 0usize;
         for _ in 0..25 {
             let start = Instant::now();
-            black_box(cache.finish_write(&client, Some(id.clone())).await.unwrap());
+            let res = cache.finish_write(&client, Some(id.clone())).await.unwrap();
+            delta_json_bytes = serde_json::to_vec(&res).unwrap().len();
+            black_box(res);
             samples.push(start.elapsed().as_secs_f64() * 1_000.0);
         }
         samples.sort_by(f64::total_cmp);
         println!(
-            "write_projection items={size} iterations={} median_ms={:.4} p95_ms={:.4}",
+            "write_projection items={size} iterations={} median_ms={:.4} p95_ms={:.4} full_json_bytes={full_json_bytes} delta_json_bytes={delta_json_bytes}",
             samples.len(),
             samples[samples.len() / 2],
             samples[23]
@@ -1047,7 +1052,12 @@ async fn trash_restore_and_permanent_delete_use_their_distinct_sdk_endpoints() {
         .await
         .unwrap();
     assert!(result.id.is_none());
-    assert!(result.overview.items.is_empty());
+    assert!(result.overview.is_none());
+    assert_eq!(
+        result.delta.as_ref().unwrap().remove_item_ids,
+        vec![id.clone()]
+    );
+    assert!(cache.overview().unwrap().items.is_empty());
     assert!(cache.ciphers.find(&id).unwrap().is_none());
 }
 
@@ -1715,7 +1725,14 @@ async fn bulk_action_trashes_restores_and_deletes_with_validation_reprompt_and_p
         .await
         .unwrap();
     assert_eq!(
-        trashed.overview.items.iter().filter(|i| i.deleted).count(),
+        trashed
+            .overview
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .filter(|i| i.deleted)
+            .count(),
         2
     );
 
@@ -1723,7 +1740,13 @@ async fn bulk_action_trashes_restores_and_deletes_with_validation_reprompt_and_p
         .bulk_action(&client, vec![id1, id2], "restore", "asdfasdfasdf")
         .await
         .unwrap();
-    assert!(restored.overview.items.iter().all(|i| !i.deleted));
+    assert!(restored
+        .overview
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .all(|i| !i.deleted));
 
     cache
         .bulk_action(&client, vec![id1, id2], "trash", "asdfasdfasdf")
@@ -1733,6 +1756,328 @@ async fn bulk_action_trashes_restores_and_deletes_with_validation_reprompt_and_p
         .bulk_action(&client, vec![id1, id2], "delete", "asdfasdfasdf")
         .await
         .unwrap();
-    assert_eq!(deleted.overview.items.len(), 1);
-    assert_eq!(deleted.overview.items[0].id, id_ro.to_string());
+    assert_eq!(deleted.overview.as_ref().unwrap().items.len(), 1);
+    assert_eq!(
+        deleted.overview.as_ref().unwrap().items[0].id,
+        id_ro.to_string()
+    );
+}
+
+#[tokio::test]
+async fn delta_patching_matches_full_projection_across_single_item_and_folder_mutations() {
+    let saved_cipher: Arc<Mutex<Option<CipherResponseModel>>> = Arc::new(Mutex::new(None));
+    let post_store = saved_cipher.clone();
+    let partial_store = saved_cipher.clone();
+    let client = Client::init_test_account_with_api_client(
+        test_bitwarden_com_account(),
+        ApiClient::new_mocked(move |mock| {
+            let post_store = post_store.clone();
+            let partial_store = partial_store.clone();
+            mock.ciphers_api.expect_post().returning(move |request| {
+                let response = response_for_request(request.unwrap(), uuid::Uuid::new_v4());
+                *post_store.lock().unwrap() = Some(response.clone());
+                Ok(response)
+            });
+            mock.ciphers_api
+                .expect_put()
+                .returning(|id, request| Ok(response_for_request(request.unwrap(), id)));
+            mock.ciphers_api
+                .expect_put_partial()
+                .returning(move |_id, req| {
+                    let mut response = partial_store.lock().unwrap().clone().unwrap();
+                    if let Some(req) = req {
+                        if let Some(fav) = req.favorite {
+                            response.favorite = Some(fav);
+                        }
+                        response.folder_id = req.folder_id.map(|s| s.parse().unwrap());
+                    }
+                    response.revision_date = Some("2026-11-26T00:00:02Z".into());
+                    Ok(response)
+                });
+            mock.ciphers_api.expect_put_delete().returning(|_| Ok(()));
+            mock.ciphers_api.expect_put_restore().returning(|id| {
+                Ok(CipherResponseModel {
+                    id: Some(id),
+                    revision_date: Some("2026-11-26T00:00:00Z".into()),
+                    deleted_date: None,
+                    ..Default::default()
+                })
+            });
+            mock.ciphers_api.expect_delete().returning(|_| Ok(()));
+            mock.folders_api.expect_post().returning(|request| {
+                let req = request.unwrap();
+                Ok(bitwarden_api_api::models::FolderResponseModel {
+                    id: Some(uuid::Uuid::new_v4()),
+                    name: Some(req.name),
+                    revision_date: Some("2026-11-26T00:00:00Z".into()),
+                    object: Some("folder".into()),
+                })
+            });
+            mock.folders_api.expect_put().returning(|id, request| {
+                let req = request.unwrap();
+                Ok(bitwarden_api_api::models::FolderResponseModel {
+                    id: Some(id.parse().unwrap()),
+                    name: Some(req.name),
+                    revision_date: Some("2026-11-26T00:00:01Z".into()),
+                    object: Some("folder".into()),
+                })
+            });
+            mock.folders_api.expect_delete().returning(|_| Ok(()));
+        }),
+    )
+    .await;
+
+    let mut cache = seeded_cache(&client, vec![seed_view()], false).await;
+    let mut client_overview = cache.overview().unwrap();
+
+    // 1. Folder create -> delta only, folders_changed = true.
+    let f_create = cache.create_folder(&client, "Work").await.unwrap();
+    assert!(f_create.overview.is_none());
+    assert!(f_create.delta.is_some());
+    let folder_id = f_create.id.clone().unwrap();
+    let impact = client_overview.apply_mutation(&f_create);
+    assert!(impact.folders_changed);
+    assert_eq!(
+        serde_json::to_value(&client_overview.folders).unwrap(),
+        serde_json::to_value(&cache.overview().unwrap().folders).unwrap()
+    );
+
+    // 2. Folder rename -> delta only, folders_changed = true.
+    let f_rename = cache
+        .rename_folder(&client, &folder_id, "Work/Eng")
+        .await
+        .unwrap();
+    assert!(f_rename.overview.is_none());
+    let impact = client_overview.apply_mutation(&f_rename);
+    assert!(impact.folders_changed);
+    assert_eq!(
+        serde_json::to_value(&client_overview.folders).unwrap(),
+        serde_json::to_value(&cache.overview().unwrap().folders).unwrap()
+    );
+
+    // 3. Item create into a folder -> delta only, folders_changed = true (folder count changed).
+    let mut draft = VaultEditorData {
+        item_type: 1,
+        name: "Alpha Login".into(),
+        folder_id: Some(folder_id.clone()),
+        ..Default::default()
+    };
+    draft.values.insert("username".into(), "alice".into());
+    let created = cache.create(&client, draft).await.unwrap();
+    assert!(created.overview.is_none());
+    assert!(created.delta.is_some());
+    let item_id = created.id.clone().unwrap();
+    let impact = client_overview.apply_mutation(&created);
+    assert!(impact.folders_changed);
+    assert_eq!(
+        serde_json::to_value(&client_overview.items).unwrap(),
+        serde_json::to_value(&cache.overview().unwrap().items).unwrap()
+    );
+
+    // 4. Favorite toggle -> delta only, folders_changed = false, resorts favorite first.
+    let rev = cache
+        .overview()
+        .unwrap()
+        .items
+        .iter()
+        .find(|i| i.id == item_id)
+        .unwrap()
+        .revision_date
+        .clone();
+    let fav = cache
+        .action(&client, &item_id, "favorite", &rev, "")
+        .await
+        .unwrap();
+    assert!(fav.overview.is_none());
+    let impact = client_overview.apply_mutation(&fav);
+    assert!(!impact.folders_changed);
+    assert_eq!(
+        serde_json::to_value(&client_overview.items).unwrap(),
+        serde_json::to_value(&cache.overview().unwrap().items).unwrap()
+    );
+    assert!(client_overview.items[0].favorite);
+
+    // 5. Soft-delete (trash) of a folder-assigned item -> delta only, folders_changed = true.
+    let rev2 = client_overview
+        .items
+        .iter()
+        .find(|i| i.id == item_id)
+        .unwrap()
+        .revision_date
+        .clone();
+    let trashed = cache
+        .action(&client, &item_id, "trash", &rev2, "")
+        .await
+        .unwrap();
+    assert!(trashed.overview.is_none());
+    let impact = client_overview.apply_mutation(&trashed);
+    assert!(impact.folders_changed);
+    assert_eq!(
+        serde_json::to_value(&client_overview.items).unwrap(),
+        serde_json::to_value(&cache.overview().unwrap().items).unwrap()
+    );
+
+    // 6. Permanent delete of a folder-assigned item -> delta only, folders_changed = true.
+    let rev3 = client_overview
+        .items
+        .iter()
+        .find(|i| i.id == item_id)
+        .unwrap()
+        .revision_date
+        .clone();
+    let deleted = cache
+        .action(&client, &item_id, "delete", &rev3, "")
+        .await
+        .unwrap();
+    assert!(deleted.overview.is_none());
+    let impact = client_overview.apply_mutation(&deleted);
+    assert!(impact.folders_changed);
+    assert_eq!(
+        serde_json::to_value(&client_overview.items).unwrap(),
+        serde_json::to_value(&cache.overview().unwrap().items).unwrap()
+    );
+
+    // 7. Folder delete -> delta only, folders_changed = true.
+    let f_del = cache
+        .delete_folders(&client, vec![folder_id.parse().unwrap()])
+        .await
+        .unwrap();
+    assert!(f_del.overview.is_none());
+    let impact = client_overview.apply_mutation(&f_del);
+    assert!(impact.folders_changed);
+    assert_eq!(
+        serde_json::to_value(&client_overview.folders).unwrap(),
+        serde_json::to_value(&cache.overview().unwrap().folders).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn passkey_views_and_choices_filter_via_overview_and_preserve_attachment_checks() {
+    let client = Client::init_test_account_with_api_client(
+        test_bitwarden_com_account(),
+        ApiClient::new_mocked(|mock| {
+            mock.ciphers_api
+                .expect_post()
+                .times(1)
+                .returning(|request| {
+                    Ok(response_for_request(request.unwrap(), uuid::Uuid::new_v4()))
+                });
+        }),
+    )
+    .await;
+
+    let mut plain_login = seed_view();
+    plain_login.name = "Plain Login".into();
+    let mut note = seed_view();
+    note.r#type = bitwarden_vault::CipherType::SecureNote;
+    note.login = None;
+    note.name = "Secret Note".into();
+    let mut cache = seeded_cache(&client, vec![plain_login, note], false).await;
+
+    // Register a passkey into a new login item.
+    let op = registration_request();
+    cache
+        .perform_passkey(&client, &op, "", "", 0, "")
+        .await
+        .unwrap();
+
+    // Only the single passkey login is returned by passkey_views (not the plain login or note).
+    let views = cache.passkey_views(&client).await.unwrap();
+    assert_eq!(views.len(), 1);
+    assert!(views[0].login.as_ref().unwrap().fido2_credentials.is_some());
+
+    // Creation choices include only active logins without an existing passkey
+    // (Bitwarden stores one passkey per login) and exclude non-login items like notes.
+    let create_choices = cache.passkey_choices(&client, &op).await.unwrap();
+    assert_eq!(create_choices.len(), 1);
+    assert_eq!(create_choices[0].name, "Plain Login");
+
+    // Assertion choices include only the matching passkey login.
+    let assert_op = crate::vault::passkeys::PasskeyOperation {
+        creating: false,
+        ..op.clone()
+    };
+    let assert_choices = cache.passkey_choices(&client, &assert_op).await.unwrap();
+    assert_eq!(assert_choices.len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "local performance measurement; run explicitly in release mode with -- --ignored --nocapture"]
+async fn measure_passkey_scans() {
+    use std::{hint::black_box, time::Instant};
+
+    let client = Client::init_test_account_with_api_client(
+        test_bitwarden_com_account(),
+        ApiClient::new_mocked(|mock| {
+            mock.ciphers_api.expect_post().returning(|request| {
+                Ok(response_for_request(request.unwrap(), uuid::Uuid::new_v4()))
+            });
+        }),
+    )
+    .await;
+
+    let views: Vec<CipherView> = (0..5_000)
+        .map(|i| {
+            let mut v = seed_view();
+            v.name = format!("Login {i:05}");
+            v
+        })
+        .collect();
+    let mut cache = seeded_cache(&client, views, false).await;
+
+    // Add 5 passkeys.
+    for i in 0..5 {
+        let mut op = registration_request();
+        op.rp_id = format!("site{i}.example.invalid");
+        cache
+            .perform_passkey(&client, &op, "", "", 0, "")
+            .await
+            .unwrap();
+    }
+
+    let assert_op = crate::vault::passkeys::PasskeyOperation {
+        creating: false,
+        rp_id: "site2.example.invalid".into(),
+        ..registration_request()
+    };
+    let create_op = crate::vault::passkeys::PasskeyOperation {
+        creating: true,
+        rp_id: "new.example.invalid".into(),
+        ..registration_request()
+    };
+
+    let iters = 20u32;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        black_box(cache.passkey_views(&client).await.unwrap().len());
+    }
+    let views_ms = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+    let t1 = Instant::now();
+    for _ in 0..iters {
+        black_box(
+            cache
+                .passkey_choices(&client, &assert_op)
+                .await
+                .unwrap()
+                .len(),
+        );
+    }
+    let assert_ms = t1.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+    let t2 = Instant::now();
+    for _ in 0..iters {
+        black_box(
+            cache
+                .passkey_choices(&client, &create_op)
+                .await
+                .unwrap()
+                .len(),
+        );
+    }
+    let create_ms = t2.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+    println!(
+        "measure_passkey_scans (5005 items, 5 passkeys): passkey_views={views_ms:.3}ms passkey_choices_assert={assert_ms:.3}ms passkey_choices_create={create_ms:.3}ms"
+    );
 }

@@ -245,7 +245,9 @@ internal static class LocalCacheChecks
                 Expect("validation", () => CreateNote(""));
                 Require(Directory.GetFiles(directory, "*.pending").Length == 0 && File.ReadAllBytes(cache).SequenceEqual(snapshot),
                     "a locally rejected write removes its own marker without rewriting the snapshot");
+                var journal = Path.ChangeExtension(cache, ".journal");
                 using (File.Open(cache, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (File.Open(journal, FileMode.OpenOrCreate, FileAccess.Read, FileShare.Read))
                 {
                     CreateNote("Acknowledged write with a busy cache file");
                 }

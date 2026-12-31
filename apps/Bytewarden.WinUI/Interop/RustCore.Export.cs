@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 
@@ -16,16 +17,18 @@ internal static partial class RustCore
         public override string ToString() => Format;
     }
 
-    [DllImport(LibraryName, EntryPoint = "bw_vault_import_formats", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr VaultImportFormatsNative();
+    [LibraryImport(LibraryName, EntryPoint = "bw_vault_import_formats")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr VaultImportFormatsNative();
 
     internal static VaultImportFormatInfo[] ListImportFormats()
     {
         return ReadJson<VaultImportFormatInfo[]>(VaultImportFormatsNative());
     }
 
-    [DllImport(LibraryName, EntryPoint = "bw_vault_import_preview", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr VaultImportPreviewNative(IntPtr account, IntPtr source, IntPtr format, IntPtr password, ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_vault_import_preview")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr VaultImportPreviewNative(IntPtr account, IntPtr source, IntPtr format, IntPtr password, ulong requestId);
 
     internal static VaultImportPreview PreviewImportVault(string account, string path, string format, string password, CancellationToken token)
     {
@@ -38,11 +41,13 @@ internal static partial class RustCore
             token, acknowledgedWrite: false);
     }
 
-    [DllImport(LibraryName, EntryPoint = "bw_vault_import", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr VaultImportNative(IntPtr account, IntPtr source, IntPtr password, ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_vault_import")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr VaultImportNative(IntPtr account, IntPtr source, IntPtr password, ulong requestId);
 
-    [DllImport(LibraryName, EntryPoint = "bw_vault_import_with_format", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr VaultImportWithFormatNative(IntPtr account, IntPtr source, IntPtr format, IntPtr password, ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_vault_import_with_format")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr VaultImportWithFormatNative(IntPtr account, IntPtr source, IntPtr format, IntPtr password, ulong requestId);
 
     internal static VaultMutationResult ImportVault(string account, string path, string password, CancellationToken token)
     {
@@ -64,8 +69,9 @@ internal static partial class RustCore
             token, acknowledgedWrite: true);
     }
 
-    [DllImport(LibraryName, EntryPoint = "bw_vault_export", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr VaultExportNative(IntPtr request, IntPtr password, ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_vault_export")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr VaultExportNative(IntPtr request, IntPtr password, ulong requestId);
 
     internal static VaultExportReport ExportVault(string account, string path, string format, bool allowPlaintext,
         string masterPassword, string exportPassword, CancellationToken token)

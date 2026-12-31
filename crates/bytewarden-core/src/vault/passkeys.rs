@@ -107,8 +107,25 @@ impl VaultCache {
         client: &Client,
     ) -> Result<Vec<CipherView>, VaultError> {
         self.ensure_synced()?;
-        let mut views = Vec::new();
-        for cipher in self.ciphers.snapshot().map_err(|_| VaultError::Internal)? {
+        let candidate_ids: Vec<String> = self.with_overview(|overview| {
+            overview
+                .items
+                .iter()
+                .filter(|item| {
+                    item.item_type == 1
+                        && item.has_passkey
+                        && !item.deleted
+                        && !item.archived
+                        && !item.restricted
+                })
+                .map(|item| item.id.clone())
+                .collect()
+        })?;
+        let mut views = Vec::with_capacity(candidate_ids.len());
+        for id in candidate_ids {
+            let Some(cipher) = self.ciphers.find(&id).map_err(|_| VaultError::Internal)? else {
+                continue;
+            };
             if cipher.r#type as u8 != 1
                 || cipher.deleted_date.is_some()
                 || cipher.archived_date.is_some()
@@ -126,38 +143,95 @@ impl VaultCache {
         }
         Ok(views)
     }
+
     pub(crate) async fn passkey_choices(
         &self,
         client: &Client,
         op: &PasskeyOperation,
     ) -> Result<Vec<PasskeyChoice>, VaultError> {
         op.validate()?;
+        self.ensure_synced()?;
         let mut choices = Vec::new();
-        for view in self.passkey_views(client).await? {
-            let Some(id) = view.id else {
-                continue;
-            };
-            let credentials = view.get_fido2_credentials();
-            if op.creating {
-                if !view.edit
-                    || !credentials.is_empty()
-                    || view
-                        .attachment_decryption_failures
-                        .as_ref()
-                        .is_some_and(|v| !v.is_empty())
+        if op.creating {
+            let candidates: Vec<_> = self.with_overview(|overview| {
+                overview
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        item.item_type == 1
+                            && !item.has_passkey
+                            && !item.deleted
+                            && !item.archived
+                            && !item.restricted
+                    })
+                    .cloned()
+                    .collect()
+            })?;
+            for item in candidates {
+                let Some(cipher) = self
+                    .ciphers
+                    .find(&item.id)
+                    .map_err(|_| VaultError::Internal)?
+                else {
+                    continue;
+                };
+                if cipher.r#type as u8 != 1
+                    || cipher.deleted_date.is_some()
+                    || cipher.archived_date.is_some()
+                    || cipher.partial_data.is_some()
+                    || !cipher.view_password
+                    || !cipher.edit
                 {
                     continue;
                 }
-                choices.push(PasskeyChoice {
-                    id: id.to_string(),
-                    revision: view.revision_date.to_rfc3339(),
-                    credential_index: 0,
-                    name: view.name,
-                    user_name: view.login.and_then(|v| v.username),
-                    reprompt: view.reprompt as u8 != 0,
-                });
-            } else {
-                for (index, credential) in credentials
+                let has_attachments = cipher
+                    .attachments
+                    .as_ref()
+                    .is_some_and(|attachments| !attachments.is_empty());
+                if has_attachments {
+                    let Ok(view) = client.vault().ciphers().decrypt(cipher).await else {
+                        continue;
+                    };
+                    let Some(id) = view.id else {
+                        continue;
+                    };
+                    if view.partial
+                        || !view.view_password
+                        || !view.edit
+                        || !view.get_fido2_credentials().is_empty()
+                        || view
+                            .attachment_decryption_failures
+                            .as_ref()
+                            .is_some_and(|v| !v.is_empty())
+                    {
+                        continue;
+                    }
+                    choices.push(PasskeyChoice {
+                        id: id.to_string(),
+                        revision: view.revision_date.to_rfc3339(),
+                        credential_index: 0,
+                        name: view.name,
+                        user_name: view.login.and_then(|v| v.username),
+                        reprompt: view.reprompt as u8 != 0,
+                    });
+                } else {
+                    choices.push(PasskeyChoice {
+                        id: item.id,
+                        revision: item.revision_date,
+                        credential_index: 0,
+                        name: item.name,
+                        user_name: (!item.subtitle.is_empty()).then_some(item.subtitle),
+                        reprompt: item.reprompt,
+                    });
+                }
+            }
+        } else {
+            for view in self.passkey_views(client).await? {
+                let Some(id) = view.id else {
+                    continue;
+                };
+                for (index, credential) in view
+                    .get_fido2_credentials()
                     .iter()
                     .enumerate()
                     .filter(|(_, c)| op.matches(c))
@@ -181,6 +255,7 @@ impl VaultCache {
         });
         Ok(choices)
     }
+
     pub(crate) async fn perform_passkey(
         &mut self,
         client: &Client,
@@ -193,6 +268,7 @@ impl VaultCache {
         op.validate()?;
         self.ensure_synced()?;
         self.write_started = false;
+        let views = self.passkey_views(client).await?;
         let original = if id.is_empty() && op.creating {
             let mut view = mutations::new_view(1)?;
             view.name = op.rp_id.clone();
@@ -204,26 +280,69 @@ impl VaultCache {
                 uri_checksum: None,
             }]);
             view
-        } else {
-            let choices = self.passkey_choices(client, op).await?;
-            if !op.creating && choices.is_empty() {
-                return Err(VaultError::NotFound);
+        } else if op.creating {
+            if credential_index != 0 {
+                return Err(VaultError::Conflict);
             }
-            if !choices
-                .iter()
-                .any(|c| c.id == id && c.credential_index == credential_index)
+            let cipher = match self.find_cipher(id) {
+                Ok(cipher) => cipher,
+                Err(VaultError::NotFound) => return Err(VaultError::Conflict),
+                Err(err) => return Err(err),
+            };
+            if cipher.r#type as u8 != 1
+                || cipher.deleted_date.is_some()
+                || cipher.archived_date.is_some()
+                || cipher.partial_data.is_some()
+                || !cipher.view_password
+                || !cipher.edit
             {
                 return Err(VaultError::Conflict);
             }
-            let cipher = self.find_cipher(id)?;
             Self::check_revision(&cipher, Some(revision))?;
             self.check_reprompt(client, &cipher, password).await?;
-            client
+            let view = client
                 .vault()
                 .ciphers()
                 .decrypt(cipher)
                 .await
-                .map_err(|_| VaultError::DecryptionFailed)?
+                .map_err(|_| VaultError::DecryptionFailed)?;
+            if view.partial
+                || !view.view_password
+                || !view.edit
+                || !view.get_fido2_credentials().is_empty()
+                || view
+                    .attachment_decryption_failures
+                    .as_ref()
+                    .is_some_and(|v| !v.is_empty())
+            {
+                return Err(VaultError::Conflict);
+            }
+            view
+        } else {
+            let mut any_match = false;
+            let mut matched_view = None;
+            for view in &views {
+                let Some(view_id) = view.id else {
+                    continue;
+                };
+                let credentials = view.get_fido2_credentials();
+                for (index, credential) in credentials.iter().enumerate() {
+                    if op.matches(credential) {
+                        any_match = true;
+                        if view_id.to_string() == id && index == credential_index {
+                            matched_view = Some(view.clone());
+                        }
+                    }
+                }
+            }
+            if !any_match {
+                return Err(VaultError::NotFound);
+            }
+            let view = matched_view.ok_or(VaultError::Conflict)?;
+            let cipher = self.find_cipher(id)?;
+            Self::check_revision(&cipher, Some(revision))?;
+            self.check_reprompt(client, &cipher, password).await?;
+            view
         };
         let mut selected = original.clone();
         if !op.creating {
@@ -235,7 +354,6 @@ impl VaultCache {
                 .set_new_fido2_credentials(vec![credential.clone().into()])
                 .map_err(|_| VaultError::DecryptionFailed)?;
         }
-        let views = self.passkey_views(client).await?;
         if op.creating
             && !op.credential_ids.is_empty()
             && views

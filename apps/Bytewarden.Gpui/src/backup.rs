@@ -342,7 +342,7 @@ impl VaultPreview {
                 Ok(Report::Stopped(message)) => this.client.notice = message,
                 Ok(Report::Imported(result)) if !this.lock_queued => {
                     this.close_detail();
-                    this.accept_synced_overview(result.overview);
+                    this.accept_mutation(result);
                     this.client.notice = "保险库已导入。".into();
                 }
                 Ok(Report::Exported(report)) => {

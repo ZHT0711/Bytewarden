@@ -427,7 +427,7 @@ impl VaultPreview {
                     |this, result, _| match result {
                         Ok(Some(result)) if !this.lock_queued => {
                             this.close_detail();
-                            this.client.set_overview(result.overview);
+                            this.client.apply_mutation(result);
                             this.invalidate_query();
                             this.client.notice = "附件已上传，请重新打开条目查看。".into();
                         }
@@ -472,7 +472,7 @@ impl VaultPreview {
             |this, result, _| match result {
                 Ok(report) if !this.lock_queued => {
                     this.close_detail();
-                    this.client.set_overview(report.overview);
+                    this.client.apply_mutation(report);
                     this.invalidate_query();
                     this.client.notice = "附件已删除。".into();
                 }
