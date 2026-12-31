@@ -22,8 +22,7 @@ on:
         default: ""
 
 permissions:
-  contents: write
-  actions: read
+  contents: read
 
 concurrency:
   group: publish-apt
@@ -77,16 +76,20 @@ jobs:
 
       - name: Package deb
         shell: bash
+        env:
+          RELEASE_TAG_NAME: ${{ github.event.release.tag_name }}
+          INPUT_SUITE: ${{ inputs.suite }}
+          MATRIX_ARCH: ${{ matrix.arch }}
         run: |
-          if [ "${{ github.event_name }}" = "release" ]; then
-            ver="${{ github.event.release.tag_name }}"
+          if [ "$GITHUB_EVENT_NAME" = "release" ]; then
+            ver="$RELEASE_TAG_NAME"
             export BYTEWARDEN_PACKAGE_VERSION="${ver#v}"
-          elif [ "${{ inputs.suite }}" = "nightly" ]; then
+          elif [ "$INPUT_SUITE" = "nightly" ]; then
             cargo_version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' apps/Bytewarden.Gpui/Cargo.toml)
             export BYTEWARDEN_PACKAGE_VERSION="${cargo_version}+nightly.$(date -u +%Y%m%d).${GITHUB_SHA::7}"
           fi
           echo "Packaging version: ${BYTEWARDEN_PACKAGE_VERSION:-cargo-default}"
-          bash scripts/package-gpui-desktop.sh linux "${{ matrix.arch }}"
+          bash scripts/package-gpui-desktop.sh linux "$MATRIX_ARCH"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -98,11 +101,17 @@ jobs:
   publish:
     name: Update gh-pages APT repo
     needs: [build-linux-debs]
+    permissions:
+      contents: write
+      actions: read
+    environment: apt-publish
     if: >-
       always() && (
         (github.event_name == 'workflow_run' &&
           github.event.workflow_run.conclusion == 'success' &&
-          github.event.workflow_run.head_branch == 'main') ||
+          github.event.workflow_run.head_branch == 'main' &&
+          github.event.workflow_run.head_repository.full_name == github.repository &&
+          (github.event.workflow_run.event == 'schedule' || github.event.workflow_run.event == 'workflow_dispatch')) ||
         (github.event_name == 'release' && needs.build-linux-debs.result == 'success') ||
         (github.event_name == 'workflow_dispatch' &&
           (inputs.run_id != '' || needs.build-linux-debs.result == 'success'))
@@ -128,6 +137,36 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils gnupg python3 gzip
 
+      - name: Verify triggering workflow run metadata
+        if: github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.run_id != '')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_RUN_ID: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.id || inputs.run_id }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$TARGET_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "Invalid workflow run ID: $TARGET_RUN_ID" >&2
+            exit 1
+          fi
+
+          run_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$TARGET_RUN_ID")
+          head_repo=$(printf '%s' "$run_json" | jq -r '.head_repository.full_name // ""')
+          head_branch=$(printf '%s' "$run_json" | jq -r '.head_branch // ""')
+          run_event=$(printf '%s' "$run_json" | jq -r '.event // ""')
+
+          if [ "$head_repo" != "$GITHUB_REPOSITORY" ]; then
+            echo "Refusing to download artifacts from untrusted repository: $head_repo (expected $GITHUB_REPOSITORY)" >&2
+            exit 1
+          fi
+          if [ "$run_event" = "pull_request" ] || [ "$run_event" = "pull_request_target" ]; then
+            echo "Refusing to download artifacts from pull request event: $run_event" >&2
+            exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = "workflow_run" ] && [ "$head_branch" != "main" ]; then
+            echo "Refusing to download artifacts from non-main branch: $head_branch" >&2
+            exit 1
+          fi
+
       - name: Download deb artifacts from completed workflow run
         if: github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.run_id != '')
         env:
@@ -142,7 +181,7 @@ jobs:
 
       - name: Download deb artifacts from build job
         if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.run_id == '')
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: Bytewarden-GPUI-linux-*
           path: incoming-debs
@@ -151,6 +190,7 @@ jobs:
         env:
           APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
           APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+          INPUT_SUITE: ${{ inputs.suite }}
         run: |
           set -euo pipefail
           if [ -z "$APT_GPG_PRIVATE_KEY" ]; then
@@ -158,12 +198,12 @@ jobs:
             exit 1
           fi
 
-          if [ "${{ github.event_name }}" = "release" ]; then
+          if [ "$GITHUB_EVENT_NAME" = "release" ]; then
             suite="stable"
-          elif [ "${{ github.event_name }}" = "workflow_run" ]; then
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_run" ]; then
             suite="nightly"
           else
-            suite="${{ inputs.suite }}"
+            suite="$INPUT_SUITE"
           fi
 
           gnupg_tmp=$(mktemp -d)
