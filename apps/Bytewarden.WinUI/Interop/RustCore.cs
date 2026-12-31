@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -9,27 +10,33 @@ internal static partial class RustCore
 {
     private const string LibraryName = "bytewarden_core.dll";
 
-    [DllImport(LibraryName, EntryPoint = "bw_local_cache_set_root", CallingConvention = CallingConvention.Cdecl)]
-    private static extern byte SetLocalCacheRootNative(IntPtr path);
+    [LibraryImport(LibraryName, EntryPoint = "bw_local_cache_set_root")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial byte SetLocalCacheRootNative(IntPtr path);
 
-    [DllImport(LibraryName, EntryPoint = "bw_core_version", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr GetVersionNative();
+    [LibraryImport(LibraryName, EntryPoint = "bw_core_version")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr GetVersionNative();
 
-    [DllImport(LibraryName, EntryPoint = "bw_generate_password", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr GeneratePasswordNative(uint length, uint options, uint minimumNumbers, uint minimumSpecial);
+    [LibraryImport(LibraryName, EntryPoint = "bw_generate_password")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr GeneratePasswordNative(uint length, uint options, uint minimumNumbers, uint minimumSpecial);
 
-    [DllImport(LibraryName, EntryPoint = "bw_generate_passphrase", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr GeneratePassphraseNative(
+    [LibraryImport(LibraryName, EntryPoint = "bw_generate_passphrase", StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr GeneratePassphraseNative(
         uint numberOfWords,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string wordSeparator,
+        string wordSeparator,
         byte capitalize,
         byte includeNumber);
 
-    [DllImport(LibraryName, EntryPoint = "bw_string_free", CallingConvention = CallingConvention.Cdecl)]
-    private static extern void FreeStringNative(IntPtr value);
+    [LibraryImport(LibraryName, EntryPoint = "bw_string_free")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial void FreeStringNative(IntPtr value);
 
-    [DllImport(LibraryName, EntryPoint = "bw_auth_login_with_remember", CallingConvention = CallingConvention.Cdecl)]
-    private static extern uint LoginNative(
+    [LibraryImport(LibraryName, EntryPoint = "bw_auth_login_with_remember")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial uint LoginNative(
         IntPtr email,
         IntPtr password,
         uint provider,
@@ -41,16 +48,18 @@ internal static partial class RustCore
         byte remember,
         ulong requestId);
 
-    [DllImport(LibraryName, EntryPoint = "bw_auth_send_two_factor_email", CallingConvention = CallingConvention.Cdecl)]
-    private static extern byte SendTwoFactorEmailNative(
+    [LibraryImport(LibraryName, EntryPoint = "bw_auth_send_two_factor_email")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial byte SendTwoFactorEmailNative(
         IntPtr email,
         IntPtr password,
         uint serverMode,
         IntPtr serverUrl,
         ulong requestId);
 
-    [DllImport(LibraryName, EntryPoint = "bw_auth_resend_new_device_verification", CallingConvention = CallingConvention.Cdecl)]
-    private static extern byte ResendNewDeviceVerificationNative(
+    [LibraryImport(LibraryName, EntryPoint = "bw_auth_resend_new_device_verification")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial byte ResendNewDeviceVerificationNative(
         IntPtr email,
         IntPtr password,
         IntPtr deviceIdentifier,
@@ -58,50 +67,66 @@ internal static partial class RustCore
         IntPtr serverUrl,
         ulong requestId);
 
-    [DllImport(LibraryName, EntryPoint = "bw_auth_begin_request", CallingConvention = CallingConvention.Cdecl)]
-    private static extern ulong BeginAuthRequestNative();
+    [LibraryImport(LibraryName, EntryPoint = "bw_auth_begin_request")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial ulong BeginAuthRequestNative();
 
-    [DllImport(LibraryName, EntryPoint = "bw_auth_cancel_request", CallingConvention = CallingConvention.Cdecl)]
-    private static extern void CancelAuthRequestNative(ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_auth_cancel_request")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial void CancelAuthRequestNative(ulong requestId);
 
-    [DllImport(LibraryName, EntryPoint = "bw_auth_validate_server", CallingConvention = CallingConvention.Cdecl)]
-    private static extern byte ValidateServerNative(uint serverMode, [MarshalAs(UnmanagedType.LPUTF8Str)] string serverUrl);
+    [LibraryImport(LibraryName, EntryPoint = "bw_auth_validate_server", StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial byte ValidateServerNative(uint serverMode, string serverUrl);
 
-    [DllImport(LibraryName, EntryPoint = "bw_auth_is_authenticated", CallingConvention = CallingConvention.Cdecl)]
-    private static extern byte IsAuthenticatedNative();
+    [LibraryImport(LibraryName, EntryPoint = "bw_auth_is_authenticated")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial byte IsAuthenticatedNative();
 
-    [DllImport(LibraryName, EntryPoint = "bw_auth_session_state", CallingConvention = CallingConvention.Cdecl)]
-    private static extern byte SessionStateNative();
+    [LibraryImport(LibraryName, EntryPoint = "bw_auth_session_state")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial byte SessionStateNative();
 
-    [DllImport(LibraryName, EntryPoint = "bw_auth_logout", CallingConvention = CallingConvention.Cdecl)]
-    private static extern byte LogoutNative();
+    [LibraryImport(LibraryName, EntryPoint = "bw_auth_logout")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial byte LogoutNative();
 
-    [DllImport(LibraryName, EntryPoint = "bw_auth_lock", CallingConvention = CallingConvention.Cdecl)]
-    private static extern byte LockNative();
+    [LibraryImport(LibraryName, EntryPoint = "bw_auth_lock")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial byte LockNative();
 
-    [DllImport(LibraryName, EntryPoint = "bw_auth_unlock", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr UnlockNative(IntPtr password, ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_auth_unlock")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr UnlockNative(IntPtr password, ulong requestId);
 
-    [DllImport(LibraryName, EntryPoint = "bw_vault_overview", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr VaultOverviewNative();
+    [LibraryImport(LibraryName, EntryPoint = "bw_vault_overview")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr VaultOverviewNative();
 
-    [DllImport(LibraryName, EntryPoint = "bw_vault_sync", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr VaultSyncNative(ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_vault_sync")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr VaultSyncNative(ulong requestId);
 
-    [DllImport(LibraryName, EntryPoint = "bw_vault_detail", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr VaultDetailNative(IntPtr id, IntPtr password, ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_vault_detail")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr VaultDetailNative(IntPtr id, IntPtr password, ulong requestId);
 
-    [DllImport(LibraryName, EntryPoint = "bw_vault_totp_refresh", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr VaultTotpRefreshNative(ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_vault_totp_refresh")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr VaultTotpRefreshNative(ulong requestId);
 
-    [DllImport(LibraryName, EntryPoint = "bw_vault_editor", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr VaultEditorNative(IntPtr id, IntPtr password, ulong requestId);
-    [DllImport(LibraryName, EntryPoint = "bw_vault_create", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr VaultCreateNative(IntPtr json, ulong requestId);
-    [DllImport(LibraryName, EntryPoint = "bw_vault_update", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr VaultUpdateNative(IntPtr json, IntPtr password, ulong requestId);
-    [DllImport(LibraryName, EntryPoint = "bw_vault_action", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr VaultActionNative(IntPtr id, IntPtr action, IntPtr revision, IntPtr password, ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_vault_editor")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr VaultEditorNative(IntPtr id, IntPtr password, ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_vault_create")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr VaultCreateNative(IntPtr json, ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_vault_update")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr VaultUpdateNative(IntPtr json, IntPtr password, ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_vault_action")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr VaultActionNative(IntPtr id, IntPtr action, IntPtr revision, IntPtr password, ulong requestId);
 
     internal static VaultOverview GetVaultOverview() => ReadJson<VaultOverview>(VaultOverviewNative());
 

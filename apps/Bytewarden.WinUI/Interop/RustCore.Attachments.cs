@@ -1,15 +1,19 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Bytewarden.WinUI.Interop;
 
 internal static partial class RustCore
 {
-    [DllImport(LibraryName, EntryPoint = "bw_vault_download_attachment", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr DownloadAttachmentNative(IntPtr attachmentId, IntPtr destination, ulong detailRequestId);
-    [DllImport(LibraryName, EntryPoint = "bw_vault_upload_attachment", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr UploadAttachmentNative(IntPtr source, ulong detailRequestId);
-    [DllImport(LibraryName, EntryPoint = "bw_vault_delete_attachment", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr DeleteAttachmentNative(IntPtr attachmentId, ulong detailRequestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_vault_download_attachment")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr DownloadAttachmentNative(IntPtr attachmentId, IntPtr destination, ulong detailRequestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_vault_upload_attachment")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr UploadAttachmentNative(IntPtr source, ulong detailRequestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_vault_delete_attachment")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr DeleteAttachmentNative(IntPtr attachmentId, ulong detailRequestId);
 
     internal static void DownloadVaultAttachment(string attachmentId, string destination, ulong detailRequestId,
         CancellationToken token)

@@ -1,22 +1,26 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Bytewarden.WinUI.Interop;
 
 internal static partial class RustCore
 {
-    [DllImport(LibraryName, EntryPoint = "bw_pin_enable", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr PinEnableNative(
+    [LibraryImport(LibraryName, EntryPoint = "bw_pin_enable")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr PinEnableNative(
         IntPtr account,
         IntPtr password,
         IntPtr pin,
         byte requireMasterPasswordOnRestart,
         ulong requestId);
 
-    [DllImport(LibraryName, EntryPoint = "bw_pin_disable", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr PinDisableNative(IntPtr account);
+    [LibraryImport(LibraryName, EntryPoint = "bw_pin_disable")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr PinDisableNative(IntPtr account);
 
-    [DllImport(LibraryName, EntryPoint = "bw_pin_unlock", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr PinUnlockNative(IntPtr account, IntPtr pin, ulong requestId);
+    [LibraryImport(LibraryName, EntryPoint = "bw_pin_unlock")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr PinUnlockNative(IntPtr account, IntPtr pin, ulong requestId);
 
     internal static void EnablePin(
         string account,
