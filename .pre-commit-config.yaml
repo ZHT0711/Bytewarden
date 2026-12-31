@@ -1,0 +1,26 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-merge-conflict
+      - id: trailing-whitespace
+        exclude: ^vendor/
+      - id: check-yaml
+      - id: check-json
+
+  - repo: local
+    hooks:
+      - id: cargo-fmt-workspace
+        name: cargo fmt (root workspace)
+        entry: cargo fmt --all -- --check
+        language: system
+        types: [rust]
+        exclude: ^vendor/
+        pass_filenames: false
+
+      - id: cargo-fmt-gpui
+        name: cargo fmt (Bytewarden.Gpui)
+        entry: cargo fmt --manifest-path apps/Bytewarden.Gpui/Cargo.toml --all -- --check
+        language: system
+        files: ^apps/Bytewarden\.Gpui/.*\.rs$
+        pass_filenames: false

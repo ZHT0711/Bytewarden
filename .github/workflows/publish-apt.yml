@@ -61,7 +61,7 @@ jobs:
 
       - name: Prepare Rust
         run: |
-          rustup update stable --no-self-update
+          rustup show active-toolchain
           rustc --version
 
       - name: Restore Cargo downloads
@@ -101,8 +101,12 @@ jobs:
     if: >-
       always() && (
         (github.event_name == 'workflow_run' &&
-          github.event.workflow_run.conclusion == 'success' &&
-          github.event.workflow_run.head_branch == 'main') ||
+          (github.event.workflow_run.conclusion == 'success' ||
+           github.event.workflow_run.conclusion == 'failure' ||
+           github.event.workflow_run.conclusion == 'cancelled') &&
+          github.event.workflow_run.head_branch == 'main' &&
+          github.event.workflow_run.head_repository.full_name == github.repository &&
+          (github.event.workflow_run.event == 'schedule' || github.event.workflow_run.event == 'workflow_dispatch')) ||
         (github.event_name == 'release' && needs.build-linux-debs.result == 'success') ||
         (github.event_name == 'workflow_dispatch' &&
           (inputs.run_id != '' || needs.build-linux-debs.result == 'success'))
@@ -110,7 +114,31 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
+      - name: Check Linux artifacts availability
+        id: linux-artifacts
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$TARGET_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "Invalid workflow run ID: $TARGET_RUN_ID" >&2
+            exit 1
+          fi
+          has_both=$(
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${TARGET_RUN_ID}/artifacts" \
+              | jq -s '[.[].artifacts[]? | select(.expired == false) | .name] | (index("Bytewarden-GPUI-linux-x86_64") != null and index("Bytewarden-GPUI-linux-aarch64") != null)'
+          )
+          if [ "$has_both" = "true" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping APT publish: both Bytewarden-GPUI-linux-x86_64 and Bytewarden-GPUI-linux-aarch64 artifacts are required." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Checkout repository scripts
+        if: github.event_name != 'workflow_run' || steps.linux-artifacts.outputs.ready == 'true'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: main
@@ -118,18 +146,20 @@ jobs:
           persist-credentials: false
 
       - name: Checkout gh-pages branch
+        if: github.event_name != 'workflow_run' || steps.linux-artifacts.outputs.ready == 'true'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: gh-pages
           path: gh-pages
 
       - name: Install APT packaging tools
+        if: github.event_name != 'workflow_run' || steps.linux-artifacts.outputs.ready == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils gnupg python3 gzip
 
       - name: Download deb artifacts from completed workflow run
-        if: github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.run_id != '')
+        if: (github.event_name == 'workflow_run' && steps.linux-artifacts.outputs.ready == 'true') || (github.event_name == 'workflow_dispatch' && inputs.run_id != '')
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_RUN_ID: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.id || inputs.run_id }}
@@ -142,12 +172,31 @@ jobs:
 
       - name: Download deb artifacts from build job
         if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.run_id == '')
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: Bytewarden-GPUI-linux-*
           path: incoming-debs
 
+      - name: Verify downloaded amd64 and arm64 deb packages
+        if: github.event_name != 'workflow_run' || steps.linux-artifacts.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          has_amd64=false
+          has_arm64=false
+          while IFS= read -r -d '' deb_file; do
+            arch=$(dpkg-deb -f "$deb_file" Architecture)
+            case "$arch" in
+              amd64) has_amd64=true ;;
+              arm64) has_arm64=true ;;
+            esac
+          done < <(find incoming-debs -type f -name '*.deb' -print0)
+          if [ "$has_amd64" != true ] || [ "$has_arm64" != true ]; then
+            echo "Expected both amd64 and arm64 .deb packages under incoming-debs (amd64=$has_amd64, arm64=$has_arm64)" >&2
+            exit 1
+          fi
+
       - name: Rebuild, sign, and push APT suite
+        if: github.event_name != 'workflow_run' || steps.linux-artifacts.outputs.ready == 'true'
         env:
           APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
           APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}

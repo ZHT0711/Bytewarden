@@ -2,6 +2,8 @@ name: GPUI desktop packages
 
 on:
   push:
+    branches:
+      - main
     paths:
       - '.github/workflows/gpui-desktop.yml'
       - 'apps/Bytewarden.Gpui/**'
@@ -61,7 +63,7 @@ jobs:
 
       - name: Prepare Rust
         run: |
-          rustup update stable --no-self-update
+          rustup show active-toolchain
           rustc --version
 
       - name: Restore Cargo downloads

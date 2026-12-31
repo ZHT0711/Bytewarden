@@ -253,27 +253,68 @@ cat > "$repo_dir/index.html" <<EOF
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Bytewarden APT Repository</title>
   <style>
-    :root { color-scheme: light dark; font-family: system-ui, -apple-system, sans-serif; }
-    body { max-width: 820px; margin: 2.5rem auto; padding: 0 1.25rem; line-height: 1.6; }
+    :root {
+      color-scheme: light dark;
+      font-family: system-ui, -apple-system, sans-serif;
+      --bg: #ffffff;
+      --fg: #1f2328;
+      --muted: #57606a;
+      --link: #0969da;
+      --pre-bg: #f6f8fa;
+      --pre-border: #d0d7de;
+      --focus: #0969da;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117;
+        --fg: #e6edf3;
+        --muted: #9198a1;
+        --link: #58a6ff;
+        --pre-bg: #161b22;
+        --pre-border: #30363d;
+        --focus: #58a6ff;
+      }
+    }
+    body {
+      max-width: 820px;
+      margin: 2.5rem auto;
+      padding: 0 1.25rem;
+      line-height: 1.6;
+      background-color: var(--bg);
+      color: var(--fg);
+    }
     h1, h2 { margin-top: 1.8rem; }
-    pre { padding: 0.9rem 1rem; border-radius: 8px; overflow-x: auto; background: rgba(127,127,127,0.12); }
+    a { color: var(--link); }
+    pre {
+      padding: 0.9rem 1rem;
+      border-radius: 8px;
+      overflow-x: auto;
+      background-color: var(--pre-bg);
+      border: 1px solid var(--pre-border);
+    }
+    a:focus-visible, pre[tabindex]:focus-visible {
+      outline: 2px solid var(--focus);
+      outline-offset: 2px;
+    }
     code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.92em; }
-    .meta { opacity: 0.8; font-size: 0.92em; }
+    .meta { color: var(--muted); font-size: 0.92em; }
+    .meta code { overflow-wrap: anywhere; }
   </style>
 </head>
 <body>
-  <h1>Bytewarden APT Repository</h1>
-  <p>Ubuntu / Debian 第三方 APT 源（支持 <code>amd64</code> 与 <code>arm64</code>），由 GitHub Actions 自动构建并 GPG 签名发布。</p>
-  <p class="meta">Source: <a href="https://github.com/ZHT0711/Bytewarden">ZHT0711/Bytewarden</a> · GPG Fingerprint: <code>${fingerprint}</code></p>
+  <main>
+    <h1 lang="en">Bytewarden APT Repository</h1>
+    <p>Ubuntu / Debian 第三方 APT 源（支持 <code>amd64</code> 与 <code>arm64</code>），由 GitHub Actions 自动构建并 GPG 签名发布。</p>
+    <p class="meta" lang="en">Source: <a href="https://github.com/ZHT0711/Bytewarden">ZHT0711/Bytewarden</a> · GPG Fingerprint: <code>${fingerprint}</code></p>
 
-  <h2>一键安装 / Quick Install</h2>
-  <p>正式版（<code>stable</code>）：</p>
-  <pre><code>curl -fsSL ${base_url}/install.sh | bash</code></pre>
-  <p>每晚预览版（<code>nightly</code>）：</p>
-  <pre><code>curl -fsSL ${base_url}/install.sh | bash -s -- --nightly</code></pre>
+    <h2>一键安装 / <span lang="en">Quick Install</span></h2>
+    <p>正式版（<code>stable</code>）：</p>
+    <pre tabindex="0" role="region" aria-label="Stable install command" lang="en"><code>curl -fsSL ${base_url}/install.sh | bash</code></pre>
+    <p>每晚预览版（<code>nightly</code>）：</p>
+    <pre tabindex="0" role="region" aria-label="Nightly install command" lang="en"><code>curl -fsSL ${base_url}/install.sh | bash -s -- --nightly</code></pre>
 
-  <h2>手动配置（DEB822） / Manual Setup</h2>
-  <pre><code>sudo curl -fsSL ${base_url}/bytewarden-archive-keyring.gpg \\
+    <h2>手动配置（DEB822） / <span lang="en">Manual Setup</span></h2>
+    <pre tabindex="0" role="region" aria-label="Manual DEB822 setup commands" lang="en"><code>sudo curl -fsSL ${base_url}/bytewarden-archive-keyring.gpg \\
   -o /usr/share/keyrings/bytewarden-archive-keyring.gpg
 
 sudo tee /etc/apt/sources.list.d/bytewarden.sources &gt;/dev/null &lt;&lt;'SRC'
@@ -287,15 +328,16 @@ SRC
 
 sudo apt-get update
 sudo apt-get install bytewarden-gpui</code></pre>
-  <p>将 <code>Suites: stable</code> 改为 <code>Suites: nightly</code> 即可切换至每晚预览通道。</p>
+    <p>将 <code>Suites: stable</code> 改为 <code>Suites: nightly</code> 即可切换至每晚预览通道。</p>
 
-  <h2>验证公钥 / Public Keys</h2>
-  <ul>
-    <li><a href="bytewarden-archive-keyring.gpg">bytewarden-archive-keyring.gpg</a> (binary keyring)</li>
-    <li><a href="gpg.asc">gpg.asc</a> (ASCII-armored)</li>
-    <li><a href="install.sh">install.sh</a> (installer script)</li>
-    <li><a href="dists/stable/InRelease">dists/stable/InRelease</a> · <a href="dists/nightly/InRelease">dists/nightly/InRelease</a></li>
-  </ul>
+    <h2>验证公钥 / <span lang="en">Public Keys</span></h2>
+    <ul lang="en">
+      <li><a href="bytewarden-archive-keyring.gpg">bytewarden-archive-keyring.gpg</a> (binary keyring)</li>
+      <li><a href="gpg.asc">gpg.asc</a> (ASCII-armored)</li>
+      <li><a href="install.sh">install.sh</a> (installer script)</li>
+      <li><a href="dists/stable/InRelease">dists/stable/InRelease</a> · <a href="dists/nightly/InRelease">dists/nightly/InRelease</a></li>
+    </ul>
+  </main>
 </body>
 </html>
 EOF
