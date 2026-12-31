@@ -17,6 +17,8 @@
   let repositionRaf = 0;
   let listenersBound = false;
   let fillGeneration = 0;
+  let inlineToastTimer = null;
+  const trustedHandlers = new WeakMap();
 
   const USERNAME_HINTS = /user|email|login|account|acct|phone|mobile|id|账号|邮箱|手机|用户名/i;
   const OTP_HINTS = /otp|totp|2fa|mfa|token|auth.?code|verify|verification|验证码|动态码|安全码/i;
@@ -244,13 +246,28 @@
     const style = document.createElement("style");
     style.textContent = `
       :host { all: initial; }
+      .bw-sr-only {
+        position: fixed;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+        border: 0;
+        pointer-events: none;
+      }
       .bw-badge {
         position: fixed;
-        width: 22px;
-        height: 22px;
+        width: 24px;
+        height: 24px;
+        min-width: 24px;
+        min-height: 24px;
+        box-sizing: border-box;
         border-radius: 6px;
-        border: 1px solid rgba(139, 92, 246, 0.35);
-        background: rgba(124, 58, 237, 0.12);
+        border: 1.5px solid #8B5CF6;
+        background: rgba(255, 255, 255, 0.94);
         backdrop-filter: blur(8px);
         display: flex;
         align-items: center;
@@ -260,29 +277,34 @@
         padding: 0;
         transition: transform 120ms ease, background 120ms ease, border-color 120ms ease;
       }
+      @media (prefers-color-scheme: dark) {
+        .bw-badge {
+          background: rgba(24, 24, 27, 0.94);
+        }
+      }
       .bw-badge:hover {
         background: rgba(124, 58, 237, 0.22);
-        border-color: rgba(139, 92, 246, 0.65);
+        border-color: #7C3AED;
         transform: scale(1.05);
       }
-      .bw-badge img { width: 15px; height: 15px; display: block; }
-      .bw-popover, .bw-save-banner {
+      .bw-badge img { width: 15px; height: 15px; display: block; pointer-events: none; }
+      .bw-popover, .bw-save-banner, .bw-inline-toast {
         position: fixed;
         border-radius: 10px;
         font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
         font-size: 12.5px;
         color: #F3F4F6;
         background: rgba(26, 26, 32, 0.96);
-        border: 1px solid rgba(255, 255, 255, 0.12);
+        border: 1px solid rgba(255, 255, 255, 0.14);
         box-shadow: 0 12px 32px rgba(0, 0, 0, 0.38);
         backdrop-filter: blur(16px);
         pointer-events: auto;
       }
       @media (prefers-color-scheme: light) {
-        .bw-popover, .bw-save-banner {
+        .bw-popover, .bw-save-banner, .bw-inline-toast {
           color: #18181B;
           background: rgba(255, 255, 255, 0.97);
-          border-color: rgba(0, 0, 0, 0.1);
+          border-color: rgba(0, 0, 0, 0.14);
           box-shadow: 0 10px 28px rgba(0, 0, 0, 0.14);
         }
       }
@@ -290,6 +312,11 @@
         min-width: 250px;
         max-width: 320px;
         padding: 6px;
+      }
+      .bw-listbox {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
       }
       .bw-save-banner {
         top: 16px;
@@ -300,8 +327,36 @@
         flex-direction: column;
         gap: 9px;
       }
+      .bw-inline-toast {
+        top: 16px;
+        right: 16px;
+        max-width: 320px;
+        padding: 10px 14px;
+        font-weight: 500;
+        line-height: 1.45;
+      }
+      .bw-inline-toast.bw-is-error {
+        border-color: #DC2626;
+      }
       .bw-banner-title { font-weight: 650; font-size: 13px; }
-      .bw-banner-sub { font-size: 11.5px; opacity: 0.75; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .bw-banner-sub { font-size: 11.5px; opacity: 0.78; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .bw-banner-error {
+        font-size: 11.5px;
+        line-height: 1.4;
+        color: #FCA5A5;
+        background: rgba(220, 38, 38, 0.16);
+        border: 1px solid rgba(248, 113, 113, 0.4);
+        border-radius: 6px;
+        padding: 6px 8px;
+      }
+      @media (prefers-color-scheme: light) {
+        .bw-banner-error {
+          color: #991B1B;
+          background: #FEF2F2;
+          border-color: #FECACA;
+        }
+      }
+      .bw-banner-error[hidden] { display: none; }
       .bw-banner-actions { display: flex; justify-content: flex-end; gap: 6px; }
       .bw-head {
         display: flex;
@@ -309,7 +364,7 @@
         justify-content: space-between;
         padding: 4px 8px 6px;
         font-size: 11px;
-        opacity: 0.68;
+        opacity: 0.72;
       }
       .bw-item {
         width: 100%;
@@ -324,7 +379,7 @@
         flex-direction: column;
         gap: 2px;
       }
-      .bw-item:hover { background: rgba(139, 92, 246, 0.16); }
+      .bw-item:hover, .bw-item[aria-selected="true"] { background: rgba(139, 92, 246, 0.16); }
       .bw-item-title {
         font-weight: 600;
         font-size: 12.5px;
@@ -334,7 +389,7 @@
       }
       .bw-item-sub {
         font-size: 11.5px;
-        opacity: 0.72;
+        opacity: 0.74;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -342,10 +397,10 @@
       .bw-empty {
         padding: 8px;
         font-size: 12px;
-        opacity: 0.8;
+        opacity: 0.85;
         display: flex;
         flex-direction: column;
-        gap: 6px;
+        gap: 8px;
       }
       .bw-action-btn {
         border: none;
@@ -357,15 +412,36 @@
         background: #7C3AED;
         cursor: pointer;
       }
-      .bw-action-btn:hover { background: #6D28D9; }
+      .bw-action-btn:hover:not(:disabled) { background: #6D28D9; }
+      .bw-action-btn:disabled, .bw-ghost-btn:disabled { opacity: 0.55; cursor: not-allowed; }
       .bw-ghost-btn {
-        border: 1px solid rgba(128, 128, 138, 0.3);
+        border: 1px solid rgba(128, 128, 138, 0.45);
         border-radius: 6px;
         padding: 6px 10px;
         font-size: 12px;
         color: inherit;
         background: transparent;
         cursor: pointer;
+      }
+      .bw-badge:focus-visible,
+      .bw-item:focus-visible,
+      .bw-action-btn:focus-visible,
+      .bw-ghost-btn:focus-visible,
+      .bw-popover:focus-visible {
+        outline: 2px solid #FFFFFF;
+        outline-offset: 2px;
+        box-shadow: 0 0 0 2px #18181B;
+      }
+      @media (prefers-color-scheme: light) {
+        .bw-badge:focus-visible,
+        .bw-item:focus-visible,
+        .bw-action-btn:focus-visible,
+        .bw-ghost-btn:focus-visible,
+        .bw-popover:focus-visible {
+          outline: 2px solid #18181B;
+          outline-offset: 2px;
+          box-shadow: 0 0 0 2px #FFFFFF;
+        }
       }
     `;
     shadow.appendChild(style);
@@ -374,8 +450,171 @@
     shadow.appendChild(root);
     const bannerRoot = document.createElement("div");
     bannerRoot.id = "bw-banner-root";
+    const live = document.createElement("div");
+    live.id = "bw-banner-live";
+    live.className = "bw-sr-only";
+    live.setAttribute("role", "status");
+    live.setAttribute("aria-live", "polite");
+    live.setAttribute("aria-atomic", "true");
+    const bannerSlot = document.createElement("div");
+    bannerSlot.id = "bw-banner-slot";
+    const toastSlot = document.createElement("div");
+    toastSlot.id = "bw-toast-slot";
+    bannerRoot.append(live, bannerSlot, toastSlot);
     shadow.appendChild(bannerRoot);
     (document.documentElement || document.body).appendChild(hostEl);
+  }
+
+  function announceBannerStatus(message) {
+    if (!shadow) return;
+    const live = shadow.getElementById("bw-banner-live");
+    if (!live) return;
+    live.textContent = "";
+    if (!message) return;
+    requestAnimationFrame(() => {
+      if (live.isConnected) live.textContent = message;
+    });
+  }
+
+  function showInlineToast(message, isError = true) {
+    if (!message) return;
+    ensureOverlay();
+    const slot = shadow.getElementById("bw-toast-slot");
+    if (!slot) return;
+    clearTimeout(inlineToastTimer);
+    slot.replaceChildren();
+    const toast = document.createElement("div");
+    toast.className = isError ? "bw-inline-toast bw-is-error" : "bw-inline-toast";
+    toast.setAttribute("role", isError ? "alert" : "status");
+    toast.textContent = message;
+    slot.appendChild(toast);
+    announceBannerStatus(message);
+    inlineToastTimer = setTimeout(() => {
+      inlineToastTimer = null;
+      if (slot.isConnected) slot.replaceChildren();
+    }, 3500);
+  }
+
+  const overlayFocus = {
+    syncBadgeExpanded(expanded) {
+      if (!shadow) return;
+      const badge = shadow.querySelector(".bw-badge");
+      if (badge) badge.setAttribute("aria-expanded", expanded ? "true" : "false");
+    },
+
+    getOptions(pop) {
+      return pop ? Array.from(pop.querySelectorAll('[role="option"]')) : [];
+    },
+
+    setActiveOption(pop, index, shouldFocus = true) {
+      const options = this.getOptions(pop);
+      if (options.length === 0) return -1;
+      const next = ((index % options.length) + options.length) % options.length;
+      options.forEach((opt, idx) => {
+        const active = idx === next;
+        opt.setAttribute("tabindex", active ? "0" : "-1");
+        opt.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      if (shouldFocus && typeof options[next].focus === "function") {
+        options[next].focus({ preventScroll: true });
+      }
+      return next;
+    },
+
+    focusPopover(pop) {
+      if (!pop || !pop.isConnected) return;
+      const options = this.getOptions(pop);
+      if (options.length > 0) {
+        this.setActiveOption(pop, 0, true);
+        return;
+      }
+      const firstBtn = pop.querySelector("button:not(:disabled)");
+      if (firstBtn && typeof firstBtn.focus === "function") {
+        firstBtn.focus({ preventScroll: true });
+        return;
+      }
+      if (typeof pop.focus === "function") {
+        pop.focus({ preventScroll: true });
+      }
+    },
+
+    restoreInputFocus() {
+      if (activeInput && document.contains(activeInput) && isVisibleControl(activeInput)) {
+        activeInput.focus({ preventScroll: true });
+      }
+    },
+
+    closePopover({ restoreFocus = false } = {}) {
+      fillGeneration++;
+      menuOpen = false;
+      this.syncBadgeExpanded(false);
+      if (shadow) {
+        const root = shadow.getElementById("bw-root");
+        const existing = root && root.querySelector(".bw-popover");
+        if (existing) existing.remove();
+      }
+      if (restoreFocus) {
+        this.restoreInputFocus();
+      }
+    },
+
+    bindPopoverKeyboard(pop) {
+      pop.addEventListener("keydown", (e) => {
+        const key = e.key;
+        const handled =
+          key === "ArrowDown" ||
+          key === "ArrowUp" ||
+          key === "Home" ||
+          key === "End" ||
+          key === "Escape" ||
+          key === "Enter" ||
+          key === " ";
+        if (!handled) return;
+
+        e.stopPropagation();
+
+        if (key === "Escape") {
+          e.preventDefault();
+          this.closePopover({ restoreFocus: true });
+          return;
+        }
+
+        const options = this.getOptions(pop);
+        const current = shadow && shadow.activeElement;
+        const currentIdx = options.indexOf(current);
+
+        if (key === "ArrowDown" || key === "ArrowUp" || key === "Home" || key === "End") {
+          if (options.length === 0) return;
+          e.preventDefault();
+          if (key === "Home") {
+            this.setActiveOption(pop, 0, true);
+          } else if (key === "End") {
+            this.setActiveOption(pop, options.length - 1, true);
+          } else if (key === "ArrowDown") {
+            this.setActiveOption(pop, currentIdx < 0 ? 0 : currentIdx + 1, true);
+          } else {
+            this.setActiveOption(pop, currentIdx < 0 ? options.length - 1 : currentIdx - 1, true);
+          }
+          return;
+        }
+
+        if (key === "Enter" || key === " ") {
+          const handler = current && trustedHandlers.get(current);
+          if (handler) {
+            e.preventDefault();
+            if (e.isTrusted) handler(e);
+          }
+        }
+      });
+    },
+  };
+
+  function bindTrustedAction(btn, handler) {
+    trustedHandlers.set(btn, handler);
+    btn.addEventListener("click", (e) => {
+      if (!e.isTrusted) return;
+      handler(e);
+    });
   }
 
   const scheduleReposition = () => {
@@ -404,7 +643,7 @@
     }
   }
 
-  function hideOverlay() {
+  function hideOverlay({ restoreFocus = false } = {}) {
     fillGeneration++;
     menuOpen = false;
     unbindViewportListeners();
@@ -412,35 +651,47 @@
       const root = shadow.getElementById("bw-root");
       if (root) root.replaceChildren();
     }
+    if (restoreFocus) {
+      overlayFocus.restoreInputFocus();
+    }
   }
 
   function hideSaveBanner() {
     if (shadow) {
-      const br = shadow.getElementById("bw-banner-root");
-      if (br) br.replaceChildren();
+      const slot = shadow.getElementById("bw-banner-slot");
+      if (slot) slot.replaceChildren();
     }
   }
 
   function renderSaveBanner(host, username, mode = "create") {
     if (window !== window.top) return;
     ensureOverlay();
-    const br = shadow.getElementById("bw-banner-root");
-    if (!br) return;
-    br.replaceChildren();
+    const slot = shadow.getElementById("bw-banner-slot");
+    if (!slot) return;
+    slot.replaceChildren();
 
     const isUpdate = mode === "update";
     const card = document.createElement("div");
     card.className = "bw-save-banner";
+    card.setAttribute("role", "region");
+    card.setAttribute("aria-labelledby", "bw-save-banner-title");
     const t = document.createElement("div");
+    t.id = "bw-save-banner-title";
     t.className = "bw-banner-title";
     t.textContent = isUpdate ? "更新 Bytewarden 中已保存的密码？" : "保存到 Bytewarden 保险库？";
     const sub = document.createElement("div");
     sub.className = "bw-banner-sub";
     sub.textContent = username ? `${host} · ${username}` : host;
 
+    const errorEl = document.createElement("div");
+    errorEl.className = "bw-banner-error";
+    errorEl.setAttribute("role", "alert");
+    errorEl.hidden = true;
+
     const actions = document.createElement("div");
     actions.className = "bw-banner-actions";
     const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
     cancelBtn.className = "bw-ghost-btn";
     cancelBtn.textContent = "忽略";
     cancelBtn.addEventListener("click", () => {
@@ -448,17 +699,32 @@
       sendRuntimeMessage({ type: "bw:dismiss_save_banner" });
     });
     const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
     saveBtn.className = "bw-action-btn";
-    saveBtn.textContent = isUpdate ? "更新密码" : "保存登录项";
+    const defaultLabel = isUpdate ? "更新密码" : "保存登录项";
+    saveBtn.textContent = defaultLabel;
     saveBtn.addEventListener("click", async (e) => {
-      if (!e.isTrusted) return;
+      if (!e.isTrusted || saveBtn.disabled) return;
+      saveBtn.disabled = true;
+      errorEl.hidden = true;
+      errorEl.textContent = "";
       saveBtn.textContent = "请在桌面端确认…";
-      await sendRuntimeMessage({ type: "bw:confirm_save_banner" });
-      hideSaveBanner();
+      const res = await sendRuntimeMessage({ type: "bw:confirm_save_banner" });
+      if (res && res.ok) {
+        hideSaveBanner();
+        return;
+      }
+      saveBtn.disabled = false;
+      saveBtn.textContent = "重试";
+      const errMsg = (res && res.message) || "保存失败，请检查桌面端连接后重试";
+      errorEl.textContent = errMsg;
+      errorEl.hidden = false;
+      announceBannerStatus(errMsg);
     });
     actions.append(cancelBtn, saveBtn);
-    card.append(t, sub, actions);
-    br.appendChild(card);
+    card.append(t, sub, errorEl, actions);
+    slot.appendChild(card);
+    announceBannerStatus(`${t.textContent} ${sub.textContent}`);
   }
 
   function positionBadgeAndMenu() {
@@ -471,8 +737,8 @@
     const badge = root.querySelector(".bw-badge");
     if (!badge) return;
     const rect = activeInput.getBoundingClientRect();
-    const top = Math.round(rect.top + (rect.height - 22) / 2);
-    const left = Math.round(rect.right - 28);
+    const top = Math.round(rect.top + (rect.height - 24) / 2);
+    const left = Math.round(rect.right - 30);
     badge.style.top = `${top}px`;
     badge.style.left = `${Math.max(rect.left + 4, left)}px`;
 
@@ -492,11 +758,15 @@
     const root = shadow.getElementById("bw-root");
     if (!root) return;
     root.replaceChildren();
+    menuOpen = false;
 
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "bw-badge";
     btn.title = "使用 Bytewarden 自动填充 (Alt+Shift+L)";
+    btn.setAttribute("aria-label", "使用 Bytewarden 自动填充 (Alt+Shift+L)");
+    btn.setAttribute("aria-haspopup", "dialog");
+    btn.setAttribute("aria-expanded", "false");
     const isDarkPage = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
     const iconImg = document.createElement("img");
     iconImg.src = isDarkPage ? MARK_LIGHT_URI : MARK_DARK_URI;
@@ -506,90 +776,178 @@
       if (!e.isTrusted) return;
       e.preventDefault();
       e.stopPropagation();
-      toggleInlineMenu();
+    });
+    btn.addEventListener("click", (e) => {
+      if (!e.isTrusted) return;
+      e.stopPropagation();
+      toggleInlineMenu({ moveFocus: true });
+    });
+    btn.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        if (!e.isTrusted) return;
+        e.preventDefault();
+        e.stopPropagation();
+        toggleInlineMenu({ moveFocus: true });
+      } else if (e.key === "ArrowDown") {
+        if (!e.isTrusted) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const existing = root.querySelector(".bw-popover");
+        if (existing) {
+          overlayFocus.focusPopover(existing);
+        } else {
+          toggleInlineMenu({ moveFocus: true });
+        }
+      } else if (e.key === "Escape" && menuOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        overlayFocus.closePopover({ restoreFocus: true });
+      }
     });
     root.appendChild(btn);
     bindViewportListeners();
     positionBadgeAndMenu();
   }
 
-  async function toggleInlineMenu() {
+  async function toggleInlineMenu({ moveFocus = true } = {}) {
     if (!shadow || !activeInput) return;
     const root = shadow.getElementById("bw-root");
     if (!root) return;
     const existing = root.querySelector(".bw-popover");
     if (existing) {
-      fillGeneration++;
-      existing.remove();
-      menuOpen = false;
+      overlayFocus.closePopover({ restoreFocus: true });
       return;
     }
     const generation = ++fillGeneration;
     menuOpen = true;
+    overlayFocus.syncBadgeExpanded(true);
+
     const pop = document.createElement("div");
     pop.className = "bw-popover";
+    pop.setAttribute("role", "dialog");
+    pop.setAttribute("aria-labelledby", "bw-popover-title");
+    pop.tabIndex = -1;
     pop.addEventListener("mousedown", (e) => e.stopPropagation());
+    overlayFocus.bindPopoverKeyboard(pop);
 
     const head = document.createElement("div");
+    head.id = "bw-popover-title";
     head.className = "bw-head";
     head.textContent = "Bytewarden 快速填充";
     pop.appendChild(head);
 
+    const body = document.createElement("div");
+    body.className = "bw-empty";
+    body.textContent = "正在加载匹配登录项…";
+    pop.appendChild(body);
+    root.appendChild(pop);
+    positionBadgeAndMenu();
+    if (moveFocus) overlayFocus.focusPopover(pop);
+
     const res = await sendRuntimeMessage({ type: "bw:inline_query", url: location.href });
-    if (generation !== fillGeneration || !menuOpen || !root.isConnected) return;
+    if (generation !== fillGeneration || !menuOpen || !root.isConnected || !pop.isConnected) return;
     if (res && res.error === "sessionChanged") {
       hideOverlay();
       return;
     }
 
+    body.remove();
     const state = res && res.state ? res.state : { session: "offline" };
     if (!state.desktopRunning || state.session === "offline") {
       const box = document.createElement("div");
       box.className = "bw-empty";
       box.textContent = "Bytewarden 桌面端尚未运行";
       const launchBtn = document.createElement("button");
+      launchBtn.type = "button";
       launchBtn.className = "bw-action-btn";
       launchBtn.textContent = "启动 Bytewarden 桌面端";
-      launchBtn.addEventListener("click", async (e) => {
-        if (!e.isTrusted) return;
-        await sendRuntimeMessage({ type: "bw:native", command: "launch_desktop" });
-        hideOverlay();
+      bindTrustedAction(launchBtn, async () => {
+        if (launchBtn.disabled) return;
+        launchBtn.disabled = true;
+        launchBtn.textContent = "正在启动…";
+        const r = await sendRuntimeMessage({ type: "bw:native", command: "launch_desktop" });
+        if (r && r.ok) {
+          hideOverlay();
+        } else {
+          launchBtn.disabled = false;
+          launchBtn.textContent = "启动 Bytewarden 桌面端";
+          showInlineToast((r && r.message) || "无法启动 Bytewarden 桌面端");
+        }
       });
       box.appendChild(launchBtn);
+      pop.appendChild(box);
+    } else if (state.enabled === false) {
+      const box = document.createElement("div");
+      box.className = "bw-empty";
+      box.textContent = "桌面端已关闭浏览器联动，请在桌面端设置中开启";
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "bw-action-btn";
+      openBtn.textContent = "打开 Bytewarden 桌面端";
+      bindTrustedAction(openBtn, async () => {
+        if (openBtn.disabled) return;
+        openBtn.disabled = true;
+        const r = await sendRuntimeMessage({ type: "bw:native", command: "focus_desktop" });
+        if (r && r.ok) {
+          hideOverlay();
+        } else {
+          openBtn.disabled = false;
+          showInlineToast((r && r.message) || "无法切换到 Bytewarden 桌面端");
+        }
+      });
+      box.appendChild(openBtn);
       pop.appendChild(box);
     } else if (state.session !== "unlocked") {
       const box = document.createElement("div");
       box.className = "bw-empty";
       box.textContent = "保险库已锁定";
       const unlockBtn = document.createElement("button");
+      unlockBtn.type = "button";
       unlockBtn.className = "bw-action-btn";
-      unlockBtn.textContent = state.helloEnabled ? "生物识别 / Hello 解锁" : "打开桌面端解锁";
-      unlockBtn.addEventListener("click", async (e) => {
-        if (!e.isTrusted) return;
+      const defaultUnlockLabel = state.helloEnabled ? "生物识别 / Hello 解锁" : "打开桌面端解锁";
+      unlockBtn.textContent = defaultUnlockLabel;
+      bindTrustedAction(unlockBtn, async () => {
+        if (unlockBtn.disabled) return;
+        unlockBtn.disabled = true;
         const cmd = state.helloEnabled ? "unlock_hello" : "focus_desktop";
         const r = await sendRuntimeMessage({ type: "bw:native", command: cmd });
         if (r && r.ok && cmd === "unlock_hello") {
           pop.remove();
           menuOpen = false;
-          toggleInlineMenu();
-        } else {
+          overlayFocus.syncBadgeExpanded(false);
+          toggleInlineMenu({ moveFocus: true });
+        } else if (r && r.ok) {
           hideOverlay();
+        } else {
+          unlockBtn.disabled = false;
+          unlockBtn.textContent = defaultUnlockLabel;
+          showInlineToast((r && r.message) || "解锁失败，请重试");
         }
       });
       box.appendChild(unlockBtn);
       pop.appendChild(box);
     } else {
       const matches = (res && res.matches) || [];
+      const canGen = isGeneratedPasswordField(activeInput);
       if (matches.length === 0) {
         const empty = document.createElement("div");
         empty.className = "bw-empty";
         empty.textContent = "当前网站暂无匹配登录项（可在右上角扩展图标搜索全库）";
         pop.appendChild(empty);
-      } else {
+      }
+      if (matches.length > 0 || canGen) {
+        const listbox = document.createElement("div");
+        listbox.className = "bw-listbox";
+        listbox.setAttribute("role", "listbox");
+        listbox.setAttribute("aria-labelledby", "bw-popover-title");
+
         for (const item of matches) {
           const row = document.createElement("button");
           row.type = "button";
           row.className = "bw-item";
+          row.setAttribute("role", "option");
+          row.setAttribute("aria-selected", "false");
+          row.setAttribute("tabindex", "-1");
           const title = document.createElement("div");
           title.className = "bw-item-title";
           title.textContent = item.name || "未命名登录";
@@ -598,59 +956,73 @@
           sub.textContent = item.username || item.host || "";
           row.appendChild(title);
           row.appendChild(sub);
-          row.addEventListener("click", async (e) => {
-            if (!e.isTrusted) return;
+          bindTrustedAction(row, async () => {
             hideOverlay();
-            await sendRuntimeMessage({
+            const filled = await sendRuntimeMessage({
               type: "bw:fill_item",
               itemId: item.id,
               tabUrl: location.href,
             });
+            if (filled && !filled.ok && filled.message) {
+              showInlineToast(filled.message);
+            }
           });
-          pop.appendChild(row);
+          listbox.appendChild(row);
         }
-      }
-      if (isGeneratedPasswordField(activeInput)) {
-        const genRow = document.createElement("button");
-        genRow.type = "button";
-        genRow.className = "bw-item";
-        genRow.style.borderTop = "1px solid rgba(128, 128, 138, 0.18)";
-        genRow.style.marginTop = "4px";
-        const gTitle = document.createElement("div");
-        gTitle.className = "bw-item-title";
-        gTitle.textContent = "生成高强度密码并填入";
-        const gSub = document.createElement("div");
-        gSub.className = "bw-item-sub";
-        gSub.textContent = "生成并填入 20 位随机密码，不复制到剪贴板";
-        genRow.append(gTitle, gSub);
-        const targetInput = activeInput;
-        genRow.addEventListener("click", async (e) => {
-          if (!e.isTrusted || !safeFillPage()) return;
-          const generation = fillGeneration;
-          const expectedUrl = location.href;
-          const gen = await sendRuntimeMessage({
-            type: "bw:native",
-            command: "generate_password",
-            payload: {
-              length: 20,
-              uppercase: true,
-              lowercase: true,
-              numbers: true,
-              symbols: true,
-            },
-          });
-          if (generation === fillGeneration && expectedUrl === location.href && safeFillPage() &&
-              gen?.ok && gen.data?.value) {
-            fillGeneratedPassword(targetInput, gen.data.value);
+
+        if (canGen) {
+          const genRow = document.createElement("button");
+          genRow.type = "button";
+          genRow.className = "bw-item";
+          genRow.setAttribute("role", "option");
+          genRow.setAttribute("aria-selected", "false");
+          genRow.setAttribute("tabindex", "-1");
+          if (matches.length > 0) {
+            genRow.style.borderTop = "1px solid rgba(128, 128, 138, 0.18)";
+            genRow.style.marginTop = "4px";
           }
-          hideOverlay();
-        });
-        pop.appendChild(genRow);
+          const gTitle = document.createElement("div");
+          gTitle.className = "bw-item-title";
+          gTitle.textContent = "生成高强度密码并填入";
+          const gSub = document.createElement("div");
+          gSub.className = "bw-item-sub";
+          gSub.textContent = "生成并填入 20 位随机密码，不复制到剪贴板";
+          genRow.append(gTitle, gSub);
+          const targetInput = activeInput;
+          bindTrustedAction(genRow, async () => {
+            if (!safeFillPage()) return;
+            const genId = fillGeneration;
+            const expectedUrl = location.href;
+            const gen = await sendRuntimeMessage({
+              type: "bw:native",
+              command: "generate_password",
+              payload: {
+                length: 20,
+                uppercase: true,
+                lowercase: true,
+                numbers: true,
+                symbols: true,
+              },
+            });
+            if (genId === fillGeneration && expectedUrl === location.href && safeFillPage() &&
+                gen?.ok && gen.data?.value) {
+              if (!fillGeneratedPassword(targetInput, gen.data.value)) {
+                showInlineToast("无法填入当前密码框");
+              }
+            } else if (!gen?.ok) {
+              showInlineToast((gen && gen.message) || "生成密码失败，请检查桌面端连接");
+            }
+            hideOverlay();
+          });
+          listbox.appendChild(genRow);
+        }
+
+        pop.appendChild(listbox);
       }
     }
 
-    root.appendChild(pop);
     positionBadgeAndMenu();
+    if (moveFocus) overlayFocus.focusPopover(pop);
   }
 
   // The desktop compares a submitted password with the saved one, and a page
@@ -714,6 +1086,18 @@
     true
   );
 
+  document.addEventListener(
+    "keydown",
+    (e) => {
+      if (menuOpen && e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        overlayFocus.closePopover({ restoreFocus: true });
+      }
+    },
+    true
+  );
+
   browser.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || typeof msg !== "object") return undefined;
     if (!sender || sender.id !== browser.runtime.id) return undefined;
@@ -759,9 +1143,19 @@
         .find(el => isLoginEligibleField(el) && isVisibleControl(el));
       if (seed) {
         renderBadgeForInput(seed);
-        void toggleInlineMenu();
+        void toggleInlineMenu({ moveFocus: true });
       }
       sendResponse({ ok: Boolean(seed) });
+      return false;
+    }
+
+    if (msg.type === "bw:show_toast") {
+      if (typeof msg.message === "string" && msg.message.trim()) {
+        showInlineToast(msg.message.trim(), msg.isError !== false);
+        sendResponse({ ok: true });
+      } else {
+        sendResponse({ ok: false });
+      }
       return false;
     }
 
