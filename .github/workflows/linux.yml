@@ -35,8 +35,7 @@ jobs:
       - name: Prepare Rust toolchain
         id: rust-toolchain
         run: |
-          rustup update stable --no-self-update
-          rustup component add rustfmt clippy
+          rustup show active-toolchain
           version="$(rustc --version | tr -c 'A-Za-z0-9._-' '_')"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
       - name: Restore Linux Cargo cache

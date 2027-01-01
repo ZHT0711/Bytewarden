@@ -33,9 +33,7 @@ jobs:
         id: rust-toolchain
         shell: pwsh
         run: |
-          rustup update stable --no-self-update
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          rustup component add rustfmt clippy
+          rustup show active-toolchain
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $version = (& rustc --version).Trim()
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -204,9 +202,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          rustup update stable --no-self-update
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          rustup component add rustfmt clippy
+          rustup show active-toolchain
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $version = (& rustc --version).Trim()
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
