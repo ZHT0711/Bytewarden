@@ -163,25 +163,95 @@ pub(super) fn open_portable(doc: &Value, password: &str) -> Result<Zeroizing<Str
     Ok(clear)
 }
 
-pub(crate) async fn prepare(
-    cache: &VaultCache,
-    client: &Client,
+async fn parse_source_doc(
     source: &Path,
-    password: &str,
-    request_id: u64,
-) -> Result<ImportCiphersRequestModel, VaultError> {
-    cache.ensure_synced()?;
+    format: Option<importers::ImportFormat>,
+) -> Result<(usize, Value, importers::ImportPreview), VaultError> {
     let bytes = attachments::read_upload_file(source, MAX_FILE)
         .await
         .map_err(|_| VaultError::FileAccess)?;
     let size = bytes.len();
-    let input = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
-    let mut doc: Value = if input.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{') {
-        serde_json::from_slice(input).map_err(|_| VaultError::ImportFormat)?
-    } else {
-        transfer_csv::parse(input, MAX_ROWS)?
+    let parsed = match format {
+        Some(fmt) => importers::parse_format(fmt, &bytes, MAX_ROWS)?,
+        None => {
+            let input = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+            if input.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{') {
+                importers::parse_format(importers::ImportFormat::BitwardenJson, &bytes, MAX_ROWS)?
+            } else {
+                importers::parse_format(importers::ImportFormat::BitwardenCsv, &bytes, MAX_ROWS)?
+            }
+        }
     };
-    drop(bytes);
+    Ok((size, parsed.doc, parsed.preview))
+}
+
+/// Runs a local dry-run preview without encrypting or issuing any network requests.
+/// Enforces file size, row limits, password decryption, and organization export policies.
+pub(crate) async fn preview(
+    cache: &VaultCache,
+    client: &Client,
+    source: &Path,
+    format: Option<importers::ImportFormat>,
+    password: &str,
+) -> Result<importers::ImportPreview, VaultError> {
+    cache.ensure_synced()?;
+    let (size, mut doc, mut preview) = parse_source_doc(source, format).await?;
+    let encrypted = doc
+        .get("encrypted")
+        .and_then(Value::as_bool)
+        .ok_or(VaultError::ImportFormat)?;
+    let portable = doc
+        .get("passwordProtected")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if portable && !encrypted {
+        return Err(VaultError::ImportFormat);
+    }
+    if portable {
+        let clear = open_portable(&doc, password)?;
+        doc = serde_json::from_str(&clear).map_err(|_| VaultError::ImportFormat)?;
+        if doc.get("encrypted").and_then(Value::as_bool) != Some(false) {
+            return Err(VaultError::ImportFormat);
+        }
+    } else if encrypted {
+        let store = client.internal.get_key_store();
+        let mut ctx = store.context();
+        let marker: String = enc(&doc, "encKeyValidation_DO_NOT_EDIT")?
+            .decrypt(&mut ctx, SymmetricKeySlotId::User)
+            .map_err(|_| VaultError::ImportPassword)?;
+        Uuid::parse_str(&marker).map_err(|_| VaultError::ImportPassword)?;
+    }
+    let doc = doc.as_object_mut().ok_or(VaultError::ImportFormat)?;
+    let items = rows(doc, "items")?;
+    let folders = rows(doc, "folders")?;
+    if !within_import_limits(size, items.len() + folders.len()) {
+        return Err(VaultError::ImportFormat);
+    }
+    for row in &items {
+        let ctype: CipherType = row
+            .get("type")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .ok_or(VaultError::ImportFormat)?;
+        if cache.export_policy.restricts(ctype) {
+            return Err(VaultError::PermissionDenied);
+        }
+    }
+    preview.items = items.len();
+    preview.folders = folders.len();
+    Ok(preview)
+}
+
+pub(crate) async fn prepare(
+    cache: &VaultCache,
+    client: &Client,
+    source: &Path,
+    format: Option<importers::ImportFormat>,
+    password: &str,
+    request_id: u64,
+) -> Result<ImportCiphersRequestModel, VaultError> {
+    cache.ensure_synced()?;
+    let (size, mut doc, _preview) = parse_source_doc(source, format).await?;
     let encrypted = doc
         .get("encrypted")
         .and_then(Value::as_bool)

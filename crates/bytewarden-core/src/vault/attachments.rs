@@ -223,6 +223,79 @@ impl VaultCache {
         Ok(temporary)
     }
 
+    pub(crate) async fn stage_export_attachment(
+        client: &Client,
+        api_url: &str,
+        cipher: Cipher,
+        attachment: bitwarden_vault::AttachmentView,
+        destination: &Path,
+    ) -> Result<tempfile::NamedTempFile, VaultError> {
+        let attachment_id = attachment
+            .id
+            .clone()
+            .filter(|id| valid_id(id))
+            .ok_or(VaultError::AttachmentDownloadFailed)?;
+        let attachments = client.vault().attachments();
+        let url = tokio::time::timeout(
+            auth_request::TIMEOUT,
+            attachments.get_attachment_download_url(
+                cipher.id.ok_or(VaultError::NotFound)?,
+                attachment_id,
+                None,
+            ),
+        )
+        .await
+        .map_err(|_| VaultError::AttachmentDownloadFailed)?
+        .map_err(|_| VaultError::AttachmentDownloadFailed)?;
+        let (mut encrypted, length) = download_blob(api_url, &url).await?;
+        if encrypted
+            .read_u8()
+            .await
+            .map_err(|_| VaultError::DecryptionFailed)?
+            == stream::LEGACY_FORMAT
+        {
+            let key = match attachment.key {
+                Some(key) => key,
+                None => {
+                    let ctx = client.internal.get_key_store().context();
+                    #[allow(deprecated)]
+                    ctx.dangerous_get_symmetric_key(cipher.key_identifier())
+                        .map_err(|_| VaultError::DecryptionFailed)?
+                        .clone()
+                }
+            };
+            return stream::decrypt(encrypted, length, &key, destination).await;
+        }
+        encrypted
+            .seek(SeekFrom::Start(0))
+            .await
+            .map_err(|_| VaultError::FileAccess)?;
+        let mut contents = Vec::new();
+        contents
+            .try_reserve_exact(length as usize)
+            .map_err(|_| VaultError::AttachmentTooLarge)?;
+        encrypted
+            .read_to_end(&mut contents)
+            .await
+            .map_err(|_| VaultError::FileAccess)?;
+        let plaintext = Zeroizing::new(
+            attachments
+                .decrypt_buffer(cipher, attachment, &contents)
+                .map_err(|_| VaultError::DecryptionFailed)?,
+        );
+        drop(contents);
+        let temporary = download_temporary(destination)?;
+        let mut file = File::from_std(temporary.reopen().map_err(|_| VaultError::FileAccess)?);
+        for block in plaintext.chunks(64 * 1024) {
+            file.write_all(block)
+                .await
+                .map_err(|_| VaultError::FileAccess)?;
+        }
+        file.flush().await.map_err(|_| VaultError::FileAccess)?;
+        file.sync_all().await.map_err(|_| VaultError::FileAccess)?;
+        Ok(temporary)
+    }
+
     pub(crate) async fn upload_attachment(
         &mut self,
         client: &Client,
@@ -634,7 +707,9 @@ async fn download_blob(api_url: &str, blob_url: &str) -> Result<(File, u64), Vau
     Ok((contents, length))
 }
 
-fn download_temporary(destination: &Path) -> Result<tempfile::NamedTempFile, VaultError> {
+pub(crate) fn download_temporary(
+    destination: &Path,
+) -> Result<tempfile::NamedTempFile, VaultError> {
     let directory = destination.parent().ok_or(VaultError::FileAccess)?;
     tempfile::Builder::new()
         .prefix(".bytewarden-")

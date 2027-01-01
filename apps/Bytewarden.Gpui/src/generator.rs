@@ -24,6 +24,12 @@ const PASSWORD_ERROR: &str = "当前选项无法在所选长度内满足，请�
 const PASSPHRASE_ERROR: &str = "密码短语需要 3–20 个单词，分隔符最多 16 个 UTF-16 字符。";
 const USERNAME_ERROR: &str =
     "请检查基础邮箱、邮箱域名和网站名称；网站名称仅支持字母、数字、点、横线与下划线。";
+const FORWARDER_UNAUTHORIZED_ERROR: &str = "转发服务认证失败，请检查 API 密钥或访问令牌。";
+const FORWARDER_RATE_LIMIT_ERROR: &str = "转发服务请求过于频繁，请稍后再试。";
+const FORWARDER_TIMEOUT_ERROR: &str = "连接转发服务超时，请检查网络后重试。";
+const FORWARDER_INSECURE_URL_ERROR: &str = "自定义转发服务地址必须使用 HTTPS。";
+const FORWARDER_VALIDATION_ERROR: &str = "请检查 API 密钥、域名（如需要）和自定义服务地址。";
+const FORWARDER_PROVIDER_ERROR: &str = "转发服务返回异常，请检查服务配置后重试。";
 const MAX_HISTORY: usize = 50;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,13 +37,25 @@ enum UsernameKind {
     Word,
     Subaddress,
     Catchall,
+    Forwarded,
 }
 
 struct UsernameFields {
     email: Entity<Input>,
     domain: Entity<Input>,
     website: Entity<Input>,
+    forwarder_api_key: Entity<Input>,
+    forwarder_base_url: Entity<Input>,
 }
+
+const FORWARDER_PROVIDERS: [(desktop::ForwarderProvider, &str); 6] = [
+    (desktop::ForwarderProvider::SimpleLogin, "SimpleLogin"),
+    (desktop::ForwarderProvider::AddyIo, "Addy.io"),
+    (desktop::ForwarderProvider::Fastmail, "Fastmail"),
+    (desktop::ForwarderProvider::FirefoxRelay, "Firefox Relay"),
+    (desktop::ForwarderProvider::DuckDuckGo, "DuckDuckGo"),
+    (desktop::ForwarderProvider::ForwardEmail, "ForwardEmail"),
+];
 
 const HISTORY_TTL: Duration = Duration::from_secs(10 * 60);
 
@@ -121,6 +139,7 @@ pub(super) struct Generator {
     username_capitalize: bool,
     username_number: bool,
     username_website: bool,
+    forwarder_provider: desktop::ForwarderProvider,
     username_fields: Option<UsernameFields>,
 }
 
@@ -435,11 +454,35 @@ struct UsernameJob {
     email: Zeroizing<String>,
     domain: Zeroizing<String>,
     website: Option<Zeroizing<String>>,
+    forwarder_provider: desktop::ForwarderProvider,
+    forwarder_api_key: Zeroizing<String>,
+    forwarder_base_url: Zeroizing<String>,
 }
 
 impl UsernameJob {
     fn generate(self, request: desktop::Request) -> Result<Zeroizing<String>, &'static str> {
         let website = self.website.as_ref().map(|value| value.as_str());
+        if self.kind == UsernameKind::Forwarded {
+            let domain = (!self.domain.is_empty()).then_some(self.domain.as_str());
+            let base_url =
+                (!self.forwarder_base_url.is_empty()).then_some(self.forwarder_base_url.as_str());
+            return request
+                .generate_forwarded_alias(desktop::ForwarderRequest {
+                    provider: self.forwarder_provider,
+                    api_key: &self.forwarder_api_key,
+                    domain,
+                    base_url,
+                    website,
+                })
+                .map_err(|err| match err.code() {
+                    "unauthorized" => FORWARDER_UNAUTHORIZED_ERROR,
+                    "rateLimited" => FORWARDER_RATE_LIMIT_ERROR,
+                    "timedOut" => FORWARDER_TIMEOUT_ERROR,
+                    "insecureUrl" => FORWARDER_INSECURE_URL_ERROR,
+                    "validation" => FORWARDER_VALIDATION_ERROR,
+                    _ => FORWARDER_PROVIDER_ERROR,
+                });
+        }
         let options = match self.kind {
             UsernameKind::Word => desktop::Username::Word {
                 capitalize: self.capitalize,
@@ -453,6 +496,7 @@ impl UsernameJob {
                 domain: &self.domain,
                 website,
             },
+            UsernameKind::Forwarded => unreachable!(),
         };
         request.username(options).map_err(|_| USERNAME_ERROR)
     }
@@ -530,6 +574,7 @@ impl Generator {
             username_capitalize: true,
             username_number: true,
             username_website: false,
+            forwarder_provider: desktop::ForwarderProvider::SimpleLogin,
             username_fields: None,
         }
     }
@@ -663,7 +708,13 @@ impl Generator {
 
     pub(super) fn clear_inputs(&self, cx: &mut gpui::App) {
         if let Some(fields) = &self.username_fields {
-            for input in [&fields.email, &fields.domain, &fields.website] {
+            for input in [
+                &fields.email,
+                &fields.domain,
+                &fields.website,
+                &fields.forwarder_api_key,
+                &fields.forwarder_base_url,
+            ] {
                 input.update(cx, |input, cx| input.set("", cx));
             }
         }
@@ -680,6 +731,7 @@ impl Generator {
         self.username_capitalize = true;
         self.username_number = true;
         self.username_website = false;
+        self.forwarder_provider = desktop::ForwarderProvider::SimpleLogin;
     }
 }
 
@@ -765,11 +817,15 @@ impl VaultPreview {
             email: cx.new(|cx| Input::new("基础邮箱：name@example.com", false, cx)),
             domain: cx.new(|cx| Input::new("邮箱域名：example.com", false, cx)),
             website: cx.new(|cx| Input::new("网站名称：example.com", false, cx)),
+            forwarder_api_key: cx.new(|cx| Input::new("转发服务 API 密钥 / 令牌", true, cx)),
+            forwarder_base_url: cx
+                .new(|cx| Input::new("自定义服务地址（可选，需 HTTPS）", false, cx)),
         };
         for input in [&fields.email, &fields.domain, &fields.website] {
             cx.observe(input, |this, input, cx| {
                 if input.read(cx).committed()
                     && this.generator.username
+                    && this.generator.username_kind != UsernameKind::Forwarded
                     && this.page == Page::Generator
                 {
                     this.schedule_generation(cx);
@@ -780,9 +836,90 @@ impl VaultPreview {
         self.generator.username_fields = Some(fields);
     }
 
+    fn load_saved_forwarder(&mut self, cx: &mut Context<Self>) {
+        self.ensure_username_fields(cx);
+        let Some(account) = self.client.active().map(|a| a.id.clone()) else {
+            return;
+        };
+        let provider = self.generator.forwarder_provider;
+        let saved = desktop::load_forwarder_config(&account, provider);
+        if let Some(fields) = &self.generator.username_fields {
+            if let Some(cfg) = saved {
+                fields
+                    .forwarder_api_key
+                    .update(cx, |input, cx| input.set(&cfg.api_key, cx));
+                if provider.requires_domain() {
+                    fields
+                        .domain
+                        .update(cx, |input, cx| input.set(&cfg.domain, cx));
+                }
+                fields
+                    .forwarder_base_url
+                    .update(cx, |input, cx| input.set(&cfg.base_url, cx));
+            } else {
+                fields
+                    .forwarder_api_key
+                    .update(cx, |input, cx| input.set("", cx));
+                fields
+                    .forwarder_base_url
+                    .update(cx, |input, cx| input.set("", cx));
+            }
+        }
+    }
+
+    fn save_current_forwarder(&mut self, cx: &mut Context<Self>) {
+        let Some(account) = self.client.active().map(|a| a.id.clone()) else {
+            self.client.notice = "请先登录账户再保存转发服务凭据。".into();
+            cx.notify();
+            return;
+        };
+        self.ensure_username_fields(cx);
+        let fields = self.generator.username_fields.as_ref().unwrap();
+        let cfg = desktop::ForwarderConfig {
+            provider: self.generator.forwarder_provider,
+            api_key: Zeroizing::new(fields.forwarder_api_key.read(cx).value().trim().to_owned()),
+            domain: fields.domain.read(cx).value().trim().to_owned(),
+            base_url: fields.forwarder_base_url.read(cx).value().trim().to_owned(),
+        };
+        match desktop::save_forwarder_config(&account, &cfg) {
+            Ok(()) => {
+                self.client.notice = "已将转发服务凭据加密保存至当前账户的系统凭据存储。".into();
+                self.generator.error = None;
+            }
+            Err(err) => {
+                self.client.notice = crate::client::status_text(&err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn clear_current_forwarder(&mut self, cx: &mut Context<Self>) {
+        if let Some(fields) = &self.generator.username_fields {
+            fields
+                .forwarder_api_key
+                .update(cx, |input, cx| input.set("", cx));
+            fields
+                .forwarder_base_url
+                .update(cx, |input, cx| input.set("", cx));
+        }
+        if let Some(account) = self.client.active().map(|a| a.id.clone()) {
+            let _ =
+                desktop::clear_forwarder_config(&account, Some(self.generator.forwarder_provider));
+        }
+        self.client.notice = "已清除当前转发服务凭据。".into();
+        cx.notify();
+    }
+
     fn schedule_generation(&mut self, cx: &mut Context<Self>) {
         if !self.client.ready() || self.lock_queued || self.closing || self.page != Page::Generator
         {
+            return;
+        }
+        if self.generator.username && self.generator.username_kind == UsernameKind::Forwarded {
+            // Never auto-regenerate forwarded aliases on debounced input edits;
+            // external API calls only run on explicit user Generate click.
+            self.generator.cancel_generation();
+            cx.notify();
             return;
         }
         self.generator.cancel_generation();
@@ -829,10 +966,20 @@ impl VaultPreview {
                 include_number: self.generator.username_number,
                 email: Zeroizing::new(fields.email.read(cx).value().trim().to_owned()),
                 domain: Zeroizing::new(fields.domain.read(cx).value().trim().to_owned()),
-                website: self
-                    .generator
-                    .username_website
-                    .then(|| Zeroizing::new(fields.website.read(cx).value().trim().to_owned())),
+                website: (self.generator.username_website
+                    || self.generator.username_kind == UsernameKind::Forwarded)
+                    .then(|| {
+                        let raw = fields.website.read(cx).value().trim().to_owned();
+                        (!raw.is_empty()).then(|| Zeroizing::new(raw))
+                    })
+                    .flatten(),
+                forwarder_provider: self.generator.forwarder_provider,
+                forwarder_api_key: Zeroizing::new(
+                    fields.forwarder_api_key.read(cx).value().trim().to_owned(),
+                ),
+                forwarder_base_url: Zeroizing::new(
+                    fields.forwarder_base_url.read(cx).value().trim().to_owned(),
+                ),
             };
             let request = desktop::Request::begin();
             self.generator.request = Some(request);
@@ -1141,6 +1288,7 @@ impl VaultPreview {
                         (UsernameKind::Word, "随机词"),
                         (UsernameKind::Subaddress, "加号邮箱别名"),
                         (UsernameKind::Catchall, "Catch-all 邮箱"),
+                        (UsernameKind::Forwarded, "转发邮箱别名"),
                     ]
                     .into_iter()
                     .enumerate()
@@ -1153,7 +1301,13 @@ impl VaultPreview {
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.generator.username_kind = kind;
-                            this.schedule_generation(cx);
+                            if kind == UsernameKind::Forwarded {
+                                this.load_saved_forwarder(cx);
+                                this.generator.cancel_generation();
+                                cx.notify();
+                            } else {
+                                this.schedule_generation(cx);
+                            }
                         }))
                     }),
                 ),
@@ -1231,7 +1385,29 @@ impl VaultPreview {
                             .child(fields.email.clone()),
                     )
                 })
-                .when(generator.username_kind == UsernameKind::Catchall, |el| {
+                .when(
+                    generator.username_kind == UsernameKind::Catchall
+                        || (generator.username_kind == UsernameKind::Forwarded
+                            && generator.forwarder_provider.requires_domain()),
+                    |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .text_size(px(font::CAPTION))
+                                        .text_color(hex(pal.text_secondary))
+                                        .child("邮箱域名"),
+                                )
+                                .child(fields.domain.clone()),
+                        )
+                    },
+                )
+                .when(generator.username_kind == UsernameKind::Forwarded, |el| {
+                    use crate::ui::components::{BtnVariant, btn};
+                    let provider = generator.forwarder_provider;
                     el.child(
                         div()
                             .flex()
@@ -1241,12 +1417,98 @@ impl VaultPreview {
                                 div()
                                     .text_size(px(font::CAPTION))
                                     .text_color(hex(pal.text_secondary))
-                                    .child("邮箱域名"),
+                                    .child("转发服务提供商"),
                             )
-                            .child(fields.domain.clone()),
+                            .child(div().flex().flex_wrap().gap(px(6.)).children(
+                                FORWARDER_PROVIDERS.into_iter().enumerate().map(
+                                    |(i, (choice, label))| {
+                                        pill_chip(
+                                            ("forwarder-provider", i),
+                                            label,
+                                            None,
+                                            provider == choice,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.generator.forwarder_provider = choice;
+                                            this.load_saved_forwarder(cx);
+                                            cx.notify();
+                                        }))
+                                    },
+                                ),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(font::CAPTION))
+                                    .text_color(hex(pal.text_secondary))
+                                    .child("API 密钥 / 访问令牌（遮罩保护）"),
+                            )
+                            .child(fields.forwarder_api_key.clone()),
+                    )
+                    .when(provider.supports_base_url(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .text_size(px(font::CAPTION))
+                                        .text_color(hex(pal.text_secondary))
+                                        .child("自托管服务地址（留空使用官方默认地址）"),
+                                )
+                                .child(fields.forwarder_base_url.clone()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(font::CAPTION))
+                                    .text_color(hex(pal.text_secondary))
+                                    .child("网站标签（可选，用于标注别名用途）"),
+                            )
+                            .child(fields.website.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(
+                                btn("forwarder-save-cred", BtnVariant::Secondary)
+                                    .h(px(30.))
+                                    .text_size(px(font::CAPTION))
+                                    .child("保存凭据到本机")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_current_forwarder(cx);
+                                    })),
+                            )
+                            .child(
+                                btn("forwarder-clear-cred", BtnVariant::Subtle)
+                                    .h(px(30.))
+                                    .text_size(px(font::CAPTION))
+                                    .child("清除凭据")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.clear_current_forwarder(cx);
+                                    })),
+                            ),
                     )
                 })
-                .when(generator.username_kind != UsernameKind::Word, |el| {
+                .when(
+                    matches!(
+                        generator.username_kind,
+                        UsernameKind::Subaddress | UsernameKind::Catchall
+                    ),
+                    |el| {
                     el.child(
                         div()
                             .py(px(4.))
@@ -1289,7 +1551,11 @@ impl VaultPreview {
                 div()
                     .text_size(px(font::CAPTION))
                     .text_color(hex(pal.text_muted))
-                    .child("转发邮箱服务尚未接入。用户名选项仅在本次会话有效。"),
+                    .child(if generator.username_kind == UsernameKind::Forwarded {
+                        "转发邮箱 API 密钥仅保存在系统受保护凭据存储（按账户隔离），锁定/退出时清空内存。仅在点击「重新生成」时请求服务。"
+                    } else {
+                        "用户名选项仅在本次会话有效。"
+                    }),
             )
     }
 

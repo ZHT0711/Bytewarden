@@ -68,6 +68,8 @@ pub(crate) enum Format {
     Csv,
     Account,
     Password(Zeroizing<String>),
+    PlainZip,
+    PasswordZip(Zeroizing<String>),
 }
 
 #[derive(Serialize)]
@@ -86,6 +88,7 @@ impl VaultCache {
     pub(crate) async fn export_personal(
         &self,
         client: &Client,
+        api_url: &str,
         format: Format,
         path: &Path,
         request_id: u64,
@@ -100,6 +103,7 @@ impl VaultCache {
         }
         let account_key = matches!(format, Format::Account);
         let csv = matches!(format, Format::Csv);
+        let is_zip = matches!(format, Format::PlainZip | Format::PasswordZip(_));
         let store = client.internal.get_key_store();
         let mut folders = self.folders.snapshot().map_err(|_| VaultError::Internal)?;
         folders.sort_unstable_by_key(|f| f.id.map(Uuid::from));
@@ -123,6 +127,8 @@ impl VaultCache {
         let mut ciphers = self.ciphers.snapshot().map_err(|_| VaultError::Internal)?;
         ciphers.sort_unstable_by_key(|c| c.id.map(Uuid::from));
         let mut items = Vec::new();
+        let mut zip_attachments: Vec<(Cipher, String, bitwarden_vault::AttachmentView)> =
+            Vec::new();
         let mut skipped_restricted = 0;
         let mut omitted_attachments = 0;
         let mut omitted_unsupported = 0;
@@ -140,7 +146,9 @@ impl VaultCache {
                 skipped_restricted += 1;
                 continue;
             }
-            omitted_attachments += cipher.attachments.as_ref().map_or(0, Vec::len);
+            if !is_zip {
+                omitted_attachments += cipher.attachments.as_ref().map_or(0, Vec::len);
+            }
             if csv && !matches!(cipher.r#type, CipherType::Login | CipherType::SecureNote) {
                 omitted_unsupported += 1;
                 continue;
@@ -149,6 +157,11 @@ impl VaultCache {
             if account_key {
                 encrypted_fields(&cipher, &mut item)?;
             } else {
+                let cipher_for_zip = is_zip.then(|| cipher.clone());
+                let cipher_id_str = cipher
+                    .id
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "unknown".to_owned());
                 let view = client
                     .vault()
                     .ciphers()
@@ -157,6 +170,17 @@ impl VaultCache {
                     .map_err(|_| VaultError::DecryptionFailed)?;
                 if view.partial || !view.view_password {
                     return Err(VaultError::PermissionDenied);
+                }
+                if let Some(cipher_clone) = cipher_for_zip {
+                    if let Some(attachments) = view.attachments.clone() {
+                        for att in attachments {
+                            zip_attachments.push((
+                                cipher_clone.clone(),
+                                cipher_id_str.clone(),
+                                att,
+                            ));
+                        }
+                    }
                 }
                 clear_fields(view, &mut item)?;
             }
@@ -208,10 +232,91 @@ impl VaultCache {
                 ));
                 attachments::save_download(encrypted.as_bytes(), path, false, request_id)?;
             }
+            Format::PlainZip => {
+                write_zip_export(
+                    client,
+                    api_url,
+                    &bytes,
+                    zip_attachments,
+                    None,
+                    path,
+                    request_id,
+                )
+                .await?;
+            }
+            Format::PasswordZip(password) => {
+                write_zip_export(
+                    client,
+                    api_url,
+                    &bytes,
+                    zip_attachments,
+                    Some(password),
+                    path,
+                    request_id,
+                )
+                .await?;
+                report.within_import_limits = Some(import::within_import_limits(
+                    bytes.len(),
+                    report.items + report.folders,
+                ));
+            }
             _ => attachments::save_download(&bytes, path, false, request_id)?,
         }
         Ok(report)
     }
+}
+
+async fn write_zip_export(
+    client: &Client,
+    api_url: &str,
+    data_json: &[u8],
+    zip_attachments: Vec<(Cipher, String, bitwarden_vault::AttachmentView)>,
+    password: Option<Zeroizing<String>>,
+    destination: &Path,
+    request_id: u64,
+) -> Result<(), VaultError> {
+    if !auth_request::is_current(request_id) {
+        return Err(VaultError::Cancelled);
+    }
+    let staged = attachments::download_temporary(destination)?;
+    let writer_file = staged.reopen().map_err(|_| VaultError::FileAccess)?;
+    let mut archive = zip_archive::ZipWriter::new(writer_file, password.clone());
+    archive.add_bytes("data.json", data_json)?;
+
+    let mut used_names = HashSet::new();
+    for (cipher, cipher_id, att) in zip_attachments {
+        if !auth_request::is_current(request_id) {
+            return Err(VaultError::Cancelled);
+        }
+        let raw_name = att
+            .file_name
+            .clone()
+            .unwrap_or_else(|| "attachment".to_owned());
+        let entry_name =
+            zip_archive::unique_attachment_entry(&mut used_names, &cipher_id, &raw_name);
+        let temp_att =
+            VaultCache::stage_export_attachment(client, api_url, cipher, att, destination).await?;
+        if !auth_request::is_current(request_id) {
+            return Err(VaultError::Cancelled);
+        }
+        let mut att_file = temp_att.reopen().map_err(|_| VaultError::FileAccess)?;
+        archive.add_file(&entry_name, &mut att_file)?;
+        drop(att_file);
+        drop(temp_att);
+    }
+    let finished = archive.finish()?;
+    finished.sync_all().map_err(|_| VaultError::FileAccess)?;
+    drop(finished);
+
+    let mut verify_file = staged.reopen().map_err(|_| VaultError::FileAccess)?;
+    let (_names, verified_json) =
+        zip_archive::verify_archive(&mut verify_file, password.as_deref().map(String::as_str))?;
+    if verified_json.as_slice() != data_json {
+        return Err(VaultError::Internal);
+    }
+    drop(verify_file);
+
+    attachments::commit_download(staged, destination, false, request_id)
 }
 
 fn common(cipher: &Cipher) -> Map<String, Value> {
@@ -426,6 +531,7 @@ mod tests {
         let report = cache
             .export_personal(
                 &source,
+                "https://api.bitwarden.com",
                 Format::Password(Zeroizing::new(password.to_owned())),
                 &file,
                 request,
@@ -443,7 +549,7 @@ mod tests {
         let empty = VaultCache::from_response(&target, sync.clone(), &mut None)
             .await
             .unwrap();
-        let body = import::prepare(&empty, &target, &file, password, request)
+        let body = import::prepare(&empty, &target, &file, None, password, request)
             .await
             .unwrap();
         let expected = import::ExpectedImport::from_request(&body).unwrap();
@@ -493,5 +599,102 @@ mod tests {
         doc["data"] = json!("broken");
         assert!(verify_portable(&doc.to_string(), password, clear).is_err());
         assert!(verify_portable(&envelope[..envelope.len() / 2], password, clear).is_err());
+    }
+
+    #[test]
+    fn zip_exports_round_trip_and_cancelled_export_leaves_no_file() {
+        let _guard = crate::ffi::AUTH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let source = Client::init_test_account(test_bitwarden_com_account()).await;
+                let original = response_for(&source, test_view()).await;
+                let cache = VaultCache::from_response(&source, original, &mut None)
+                    .await
+                    .unwrap();
+                let dir = tempfile::tempdir().unwrap();
+
+                // PlainZip export
+                let plain_path = dir.path().join("vault-plain.zip");
+                let req = auth_request::begin();
+                let plain_report = cache
+                    .export_personal(
+                        &source,
+                        "https://api.bitwarden.com",
+                        Format::PlainZip,
+                        &plain_path,
+                        req,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(plain_report.items, 1);
+                assert_eq!(plain_report.omitted_attachments, 0);
+                let plain_bytes = std::fs::read(&plain_path).unwrap();
+                let (plain_names, plain_data) = super::zip_archive::verify_archive(
+                    &mut std::io::Cursor::new(&plain_bytes),
+                    None,
+                )
+                .unwrap();
+                assert!(plain_names.iter().any(|name| name == "data.json"));
+                let parsed: Value = serde_json::from_slice(&plain_data).unwrap();
+                assert_eq!(parsed["items"][0]["name"], "Synthetic login");
+
+                // PasswordZip export
+                let enc_path = dir.path().join("vault-enc.zip");
+                let zip_pw = "synthetic-zip-password";
+                let req2 = auth_request::begin();
+                let enc_report = cache
+                    .export_personal(
+                        &source,
+                        "https://api.bitwarden.com",
+                        Format::PasswordZip(Zeroizing::new(zip_pw.to_owned())),
+                        &enc_path,
+                        req2,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(enc_report.items, 1);
+                assert_eq!(enc_report.omitted_attachments, 0);
+                let enc_bytes = std::fs::read(&enc_path).unwrap();
+                // Must not contain plaintext secret
+                assert!(!enc_bytes
+                    .windows(b"synthetic-password-DO-NOT-USE".len())
+                    .any(|w| w == b"synthetic-password-DO-NOT-USE"));
+                // Round-trip with right password succeeds
+                let (enc_names, enc_data) = super::zip_archive::verify_archive(
+                    &mut std::io::Cursor::new(&enc_bytes),
+                    Some(zip_pw),
+                )
+                .unwrap();
+                assert!(enc_names.iter().any(|name| name == "data.json"));
+                let enc_parsed: Value = serde_json::from_slice(&enc_data).unwrap();
+                assert_eq!(enc_parsed["items"][0]["name"], "Synthetic login");
+                // Wrong password fails
+                assert!(super::zip_archive::verify_archive(
+                    &mut std::io::Cursor::new(&enc_bytes),
+                    Some("wrong-password"),
+                )
+                .is_err());
+
+                // Cancelled export leaves no output file
+                let cancel_path = dir.path().join("vault-cancelled.zip");
+                let req3 = auth_request::begin();
+                auth_request::cancel(req3);
+                let cancelled = cache
+                    .export_personal(
+                        &source,
+                        "https://api.bitwarden.com",
+                        Format::PlainZip,
+                        &cancel_path,
+                        req3,
+                    )
+                    .await;
+                assert!(cancelled.is_err());
+                assert!(!cancel_path.exists());
+            });
     }
 }

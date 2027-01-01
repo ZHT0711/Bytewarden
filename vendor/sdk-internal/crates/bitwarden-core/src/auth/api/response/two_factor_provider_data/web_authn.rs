@@ -5,6 +5,7 @@ use serde_json::Value;
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Default)]
 pub struct WebAuthn {
-    /// Stores unknown api response fields
-    extra: Option<HashMap<String, Value>>,
+    /// Stores raw WebAuthn challenge parameters returned by the server.
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
 }

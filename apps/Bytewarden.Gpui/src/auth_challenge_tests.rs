@@ -247,7 +247,7 @@ fn login_tab_and_shift_tab_follow_visible_fields_and_add_https(gpui: &mut gpui::
 }
 
 fn authenticator_options() -> TwoFactorOptions {
-    TwoFactorOptions::new(Region::Us, [true, false, false])
+    TwoFactorOptions::new(Region::Us, [true, false, false, false, false, false])
 }
 
 fn device_then_two_factor() -> LoginChallenge {
@@ -441,10 +441,17 @@ fn renewed_device_challenge_discards_previously_accepted_otp() {
 #[test]
 fn manual_authenticator_matches_winui_for_every_supported_provider_projection() {
     // Empty metadata and masks containing only unknown/unsupported providers
-    // both project to [false; 3]; no raw-mask constructor or core FFI is needed.
+    // both project to [false; 6]; no raw-mask constructor or core FFI is needed.
     for region in [Region::Us, Region::Eu, Region::Custom] {
-        for bits in 0..8 {
-            let supported = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0];
+        for bits in 0..64 {
+            let supported = [
+                bits & 1 != 0,
+                bits & 2 != 0,
+                bits & 4 != 0,
+                bits & 8 != 0,
+                bits & 16 != 0,
+                bits & 32 != 0,
+            ];
             let options = TwoFactorOptions::new(region, supported);
             let manual = region == Region::Custom && bits == 0;
             assert_eq!(options.manual_authenticator, manual);
@@ -460,7 +467,7 @@ fn manual_authenticator_matches_winui_for_every_supported_provider_projection() 
 
 #[test]
 fn manual_fallback_replaces_stale_provider_with_authenticator_and_remains_a_challenge() {
-    let options = TwoFactorOptions::new(Region::Custom, [false; 3]);
+    let options = TwoFactorOptions::new(Region::Custom, [false; 6]);
     assert_eq!(
         options.selected(Provider::Email),
         Some(Provider::Authenticator)
@@ -474,15 +481,23 @@ fn manual_fallback_replaces_stale_provider_with_authenticator_and_remains_a_chal
 
 #[test]
 fn advertised_provider_selection_preserves_previous_choice_and_cloud_has_no_fallback() {
-    let options = TwoFactorOptions::new(Region::Custom, [true, true, false]);
+    let options = TwoFactorOptions::new(Region::Custom, [true, true, false, false, false, true]);
     assert!(!options.manual_authenticator);
     assert_eq!(options.selected(Provider::Email), Some(Provider::Email));
+    assert_eq!(
+        options.selected(Provider::WebAuthn),
+        Some(Provider::WebAuthn)
+    );
     assert_eq!(
         options.selected(Provider::YubiKey),
         Some(Provider::Authenticator)
     );
+    assert!(is_browser_provider(Provider::WebAuthn));
+    assert!(is_browser_provider(Provider::Duo));
+    assert!(is_browser_provider(Provider::OrganizationDuo));
+    assert!(!is_browser_provider(Provider::Authenticator));
     for region in [Region::Us, Region::Eu] {
-        let unsupported = TwoFactorOptions::new(region, [false; 3]);
+        let unsupported = TwoFactorOptions::new(region, [false; 6]);
         assert!(!unsupported.manual_authenticator);
         assert_eq!(unsupported.selected(Provider::Authenticator), None);
     }

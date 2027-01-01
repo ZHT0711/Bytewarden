@@ -98,6 +98,18 @@ pub(crate) async fn run_transfer<F: Future>(
         .await
 }
 
+pub(crate) async fn run_browser_auth<F: Future>(
+    id: u64,
+    request: F,
+) -> Result<F::Output, RequestError> {
+    // Interactive browser 2FA, SSO, and remote device approval need more than the
+    // 45-second network timeout, while still respecting immediate cancellation.
+    CURRENT_REQUEST
+        .get_or_init(RequestGate::new)
+        .run(id, request, Duration::from_secs(180))
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

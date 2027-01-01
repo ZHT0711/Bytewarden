@@ -26,6 +26,10 @@ enum ExportFormat {
     Account,
     #[serde(rename = "passwordJson")]
     Password,
+    #[serde(rename = "plainZip")]
+    PlainZip,
+    #[serde(rename = "passwordZip")]
+    PasswordZip,
 }
 
 impl Drop for Request {
@@ -80,12 +84,23 @@ pub unsafe extern "C" fn bw_vault_export(
             {
                 Format::Password(Zeroizing::new(std::mem::take(&mut request.export_password)))
             }
+            ExportFormat::PlainZip
+                if request.allow_plaintext && request.export_password.is_empty() =>
+            {
+                Format::PlainZip
+            }
+            ExportFormat::PasswordZip
+                if !request.allow_plaintext
+                    && (1..=1024).contains(&request.export_password.encode_utf16().count()) =>
+            {
+                Format::PasswordZip(Zeroizing::new(std::mem::take(&mut request.export_password)))
+            }
             _ => return vault_error("validation"),
         };
         let Some(runtime) = runtime() else {
             return vault_error("internal");
         };
-        let (session_epoch, client, mut unlock_data, identity) = {
+        let (session_epoch, client, mut unlock_data, identity, api_url) = {
             let guard = auth_client()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -111,9 +126,11 @@ pub unsafe extern "C" fn bw_vault_export(
                 session.client.clone(),
                 super::clone_unlock_data(&session.unlock_data),
                 identity,
+                session.server.api_url.clone(),
             )
         };
-        let result = runtime.block_on(auth_request::run(request_id, async {
+        let is_zip = matches!(format, Format::PlainZip | Format::PasswordZip(_));
+        let fut = async {
             let keys = unlock_data.as_ref().ok_or(VaultError::PasswordRequired)?;
             if !client
                 .internal
@@ -127,9 +144,14 @@ pub unsafe extern "C" fn bw_vault_export(
                 return Err(VaultError::NotAuthenticated);
             }
             cache
-                .export_personal(&client, format, path, request_id)
+                .export_personal(&client, &api_url, format, path, request_id)
                 .await
-        }));
+        };
+        let result = if is_zip {
+            runtime.block_on(auth_request::run_transfer(request_id, fut))
+        } else {
+            runtime.block_on(auth_request::run(request_id, fut))
+        };
         if unlock_data.is_none() {
             {
                 let mut guard = auth_client()
@@ -160,6 +182,119 @@ pub unsafe extern "C" fn bw_vault_export(
 }
 
 #[no_mangle]
+pub extern "C" fn bw_vault_import_formats() -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        vault_success(&crate::vault::importers::SUPPORTED_FORMATS)
+    }))
+    .unwrap_or_else(|_| vault_error("internal"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bw_vault_import_preview(
+    account: *const c_char,
+    source: *const c_char,
+    format: *const c_char,
+    password: *const c_char,
+    request_id: u64,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(account_id) =
+            (unsafe { read_utf8(account) }).and_then(|v| Uuid::parse_str(&v).ok())
+        else {
+            return vault_error("validation");
+        };
+        let Some(source) = (unsafe { read_utf8(source) }).filter(|v| Path::new(v).is_absolute())
+        else {
+            return vault_error("fileAccess");
+        };
+        let format_raw = unsafe { read_utf8(format) };
+        let parsed_format = match format_raw.as_deref() {
+            None | Some("") => None,
+            Some(id) => match crate::vault::importers::ImportFormat::from_id(id) {
+                Some(fmt) => Some(fmt),
+                None => return vault_error("validation"),
+            },
+        };
+        let Some(password) = (unsafe { read_utf8(password) }).map(Zeroizing::new) else {
+            return vault_error("validation");
+        };
+        if password.encode_utf16().count() > 1024 {
+            return vault_error("validation");
+        }
+        let Some(runtime) = runtime() else {
+            return vault_error("internal");
+        };
+        let guard = auth_client()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(session) = guard
+            .active
+            .as_ref()
+            .filter(|_| bw_auth_session_state() == SESSION_UNLOCKED)
+        else {
+            return vault_access_error();
+        };
+        if session.account_id != account_id {
+            return vault_error("cancelled");
+        }
+        let result = runtime.block_on(auth_request::run(
+            request_id,
+            import::preview(
+                &session.vault,
+                &session.client,
+                Path::new(&source),
+                parsed_format,
+                &password,
+            ),
+        ));
+        match result {
+            Ok(Ok(preview)) => vault_success(&preview),
+            Ok(Err(error)) => vault_error(&error.to_string()),
+            Err(RequestError::Cancelled) => vault_error("cancelled"),
+            Err(RequestError::TimedOut) => vault_error("timedOut"),
+        }
+    }))
+    .unwrap_or_else(|_| vault_error("internal"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bw_vault_import_with_format(
+    account: *const c_char,
+    source: *const c_char,
+    format: *const c_char,
+    password: *const c_char,
+    request_id: u64,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(account_id) =
+            (unsafe { read_utf8(account) }).and_then(|v| Uuid::parse_str(&v).ok())
+        else {
+            return vault_error("validation");
+        };
+        let Some(source) = (unsafe { read_utf8(source) }).filter(|v| Path::new(v).is_absolute())
+        else {
+            return vault_error("fileAccess");
+        };
+        let format_raw = unsafe { read_utf8(format) };
+        let parsed_format = match format_raw.as_deref() {
+            None | Some("") => None,
+            Some(id) => match crate::vault::importers::ImportFormat::from_id(id) {
+                Some(fmt) => Some(fmt),
+                None => return vault_error("validation"),
+            },
+        };
+        let Some(password) = (unsafe { read_utf8(password) }).map(Zeroizing::new) else {
+            return vault_error("validation");
+        };
+        match import_command(account_id, source, parsed_format, password) {
+            Ok(command) => perform_vault_write(command, request_id),
+            Err(code) => vault_error(code),
+        }
+    }))
+    .unwrap_or_else(|_| vault_error("internal"))
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn bw_vault_import(
     account: *const c_char,
     source: *const c_char,
@@ -179,7 +314,7 @@ pub unsafe extern "C" fn bw_vault_import(
         let Some(password) = (unsafe { read_utf8(password) }).map(Zeroizing::new) else {
             return vault_error("validation");
         };
-        match import_command(account_id, source, password) {
+        match import_command(account_id, source, None, password) {
             Ok(command) => perform_vault_write(command, request_id),
             Err(code) => vault_error(code),
         }
@@ -190,6 +325,7 @@ pub unsafe extern "C" fn bw_vault_import(
 pub(super) fn import_command(
     account_id: Uuid,
     source: String,
+    format: Option<crate::vault::importers::ImportFormat>,
     password: Zeroizing<String>,
 ) -> Result<VaultWriteCommand, &'static str> {
     if !Path::new(&source).is_absolute() {
@@ -201,6 +337,7 @@ pub(super) fn import_command(
     Ok(VaultWriteCommand::Import {
         account_id,
         source,
+        format,
         password,
     })
 }
@@ -210,6 +347,7 @@ pub(super) async fn import(
     vault: &mut VaultCache,
     unlock_data: &mut Option<PasswordLoginUnlockData>,
     source: &str,
+    format: Option<crate::vault::importers::ImportFormat>,
     password: &str,
     request_id: u64,
 ) -> Result<VaultMutationResult, VaultError> {
@@ -223,7 +361,15 @@ pub(super) async fn import(
     if unlock_data.is_none() {
         return Err(VaultError::NotAuthenticated);
     }
-    let body = import::prepare(&fresh, client, Path::new(source), password, request_id).await?;
+    let body = import::prepare(
+        &fresh,
+        client,
+        Path::new(source),
+        format,
+        password,
+        request_id,
+    )
+    .await?;
     let expected = import::ExpectedImport::from_request(&body)?;
     vault.submit_import(client, body, request_id).await?;
     let refreshed = tokio::time::timeout(

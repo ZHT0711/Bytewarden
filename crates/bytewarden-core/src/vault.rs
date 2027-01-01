@@ -10,6 +10,7 @@ pub mod developer_limits;
 pub(crate) mod export;
 mod folder_repository;
 pub(crate) mod import;
+pub(crate) mod importers;
 mod linked_fields;
 mod mutations;
 // Native passkey entry points are Windows-only; retain portable crypto tests on Unix.
@@ -21,6 +22,7 @@ mod repository;
 pub mod token_expiry;
 mod totp;
 mod transfer_csv;
+pub(crate) mod zip_archive;
 use folder_repository::FolderRepository;
 pub(crate) use mutations::VaultEditorData;
 pub use mutations::{BrowserSite, MutationImpact, VaultMutationDelta, VaultMutationResult};

@@ -56,14 +56,22 @@ enum Challenge {
     Device,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum SignInMethod {
+    #[default]
+    Password,
+    Device,
+    Sso,
+}
+
 #[derive(Clone, Copy)]
 struct TwoFactorOptions {
-    supported: [bool; 3],
+    supported: [bool; 6],
     manual_authenticator: bool,
 }
 
 impl TwoFactorOptions {
-    fn new(region: Region, supported: [bool; 3]) -> Self {
+    fn new(region: Region, supported: [bool; 6]) -> Self {
         Self {
             supported,
             // Match WinUI TwoFactorMethods.OffersManualAuthenticator: the server
@@ -83,7 +91,10 @@ impl TwoFactorOptions {
         let index = match provider {
             Provider::Authenticator => 0,
             Provider::Email => 1,
-            Provider::YubiKey => 2,
+            Provider::Duo => 2,
+            Provider::YubiKey => 3,
+            Provider::OrganizationDuo => 4,
+            Provider::WebAuthn => 5,
         };
         self.supported[index] || (provider == Provider::Authenticator && self.manual_authenticator)
     }
@@ -98,6 +109,13 @@ impl TwoFactorOptions {
                 .find(|provider| self.offers(*provider))
         }
     }
+}
+
+fn is_browser_provider(provider: Provider) -> bool {
+    matches!(
+        provider,
+        Provider::WebAuthn | Provider::Duo | Provider::OrganizationDuo
+    )
 }
 
 #[derive(Default)]
@@ -309,12 +327,15 @@ pub struct Client {
     initialization_results: std::collections::VecDeque<Result<(Uuid, Snapshot), String>>,
     pub(crate) session_transition_pending: bool,
     region: Region,
+    sign_in_method: SignInMethod,
     login_challenge: LoginChallenge,
     provider: Provider,
     remember: bool,
     device: Option<Uuid>,
     email: Entity<Input>,
     server: Entity<Input>,
+    sso_org: Entity<Input>,
+    pending_device_fingerprint: Option<String>,
     pub(crate) password: Entity<Input>,
     pub(crate) pin: Entity<Input>,
     pub(crate) pin_require_mp_on_restart: bool,
@@ -366,6 +387,7 @@ impl Client {
             initialization_results: Default::default(),
             session_transition_pending: false,
             region: Region::Us,
+            sign_in_method: SignInMethod::Password,
             login_challenge: LoginChallenge::default(),
             provider: Provider::Authenticator,
             remember: false,
@@ -373,6 +395,8 @@ impl Client {
             search: cx.new(|cx| Input::new("搜索…", false, cx)),
             email: cx.new(|cx| Input::new("电子邮箱", false, cx)),
             server,
+            sso_org: cx.new(|cx| Input::new("组织标识符（例如 my-company）", false, cx)),
+            pending_device_fingerprint: None,
             password: cx.new(|cx| Input::new("主密码", true, cx)),
             pin: cx.new(|cx| Input::new("输入 PIN 码（至少 6 位）", true, cx)),
             pin_require_mp_on_restart: false,
@@ -462,6 +486,7 @@ impl Client {
         for field in [
             &self.email,
             &self.server,
+            &self.sso_org,
             &self.password,
             &self.pin,
             &self.code,
@@ -984,6 +1009,12 @@ impl VaultPreview {
         self.clone_pending = false;
         self.client.login_challenge.reset();
         self.client.remember = false;
+        self.client.sign_in_method = SignInMethod::Password;
+        self.client.pending_device_fingerprint = None;
+        self.client
+            .sso_org
+            .update(cx, |field, cx| field.set("", cx));
+        desktop::cancel_device_login();
         self.client
             .password
             .update(cx, |field, cx| field.set("", cx));
@@ -1116,7 +1147,35 @@ impl VaultPreview {
             return;
         }
         match self.client.form {
-            Some(Form::SignIn) => self.request_login(cx),
+            Some(Form::SignIn) => {
+                if let Some(Challenge::TwoFactor(options)) = self.client.login_challenge.challenge
+                    && options.offers(self.client.provider)
+                    && is_browser_provider(self.client.provider)
+                {
+                    self.run_browser_two_factor(cx);
+                    return;
+                }
+                if self.client.login_challenge.challenge.is_none()
+                    && self.client.reconnect().is_none()
+                {
+                    match self.client.sign_in_method {
+                        SignInMethod::Device => {
+                            if self.client.pending_device_fingerprint.is_some() {
+                                self.request_device_login_complete(cx);
+                            } else {
+                                self.request_device_login_start(cx);
+                            }
+                            return;
+                        }
+                        SignInMethod::Sso => {
+                            self.request_sso_login(cx);
+                            return;
+                        }
+                        SignInMethod::Password => {}
+                    }
+                }
+                self.request_login(cx);
+            }
             Some(Form::Unlock) => {
                 let use_pin = self.client.unlock_with_pin
                     && self
@@ -1403,6 +1462,290 @@ impl VaultPreview {
 
     fn request_login(&mut self, cx: &mut Context<Self>) {
         self.run_login(LoginMode::Login, cx);
+    }
+
+    fn run_browser_two_factor(&mut self, cx: &mut Context<Self>) {
+        let Some(device) = self.client.device else {
+            return;
+        };
+        self.client.normalize_server_input(cx);
+        let (email, url, region) = match self.client.reconnect() {
+            Some(account) => (
+                account.email.clone(),
+                account.server_url.clone(),
+                Region::from_mode(account.server_mode),
+            ),
+            None if self.client.reconnect_account.is_none() => (
+                self.client.email.read(cx).value().trim().to_owned(),
+                self.client.server.read(cx).value().trim().to_owned(),
+                self.client.region,
+            ),
+            None => return,
+        };
+        let password = Zeroizing::new(self.client.password.read(cx).value().to_string());
+        if email.is_empty() || password.is_empty() || !region.server(&url).is_valid() {
+            self.client.notice = "请重新输入账号和主密码。".into();
+            cx.notify();
+            return;
+        }
+        let mut empty_code = Zeroizing::default();
+        let device_code = self.client.login_challenge.device_code(&mut empty_code);
+        let login_generation = self.client.login_challenge.generation;
+        let provider = self.client.provider;
+        let remember = self.client.remember;
+        self.client.session_transition_pending = true;
+        let req = Request::begin();
+        self.client.freeze_auth_inputs(true, cx);
+        self.run(
+            "正在浏览器中完成二步验证",
+            Some(req),
+            cx,
+            move || {
+                let token = match req.complete_browser_two_factor(provider) {
+                    Ok(token) => token,
+                    Err(err) => {
+                        drop(password);
+                        return (Err(err), None, device_code);
+                    }
+                };
+                let result = req.login(Login {
+                    email: &email,
+                    password: &password,
+                    server: region.server(&url),
+                    device,
+                    two_factor: Some((provider, token.as_str())),
+                    device_code: &device_code,
+                    remember_2fa: remember,
+                });
+                let state =
+                    matches!(&result, Ok(AuthStatus::Authenticated)).then(|| match req.sync() {
+                        Ok(overview) => (
+                            desktop::accounts().map(|accounts| Snapshot {
+                                accounts,
+                                overview: Some(overview),
+                                overview_error: None,
+                            }),
+                            None,
+                        ),
+                        Err(error) => (snapshot(), Some(error)),
+                    });
+                drop(token);
+                drop(password);
+                (result, state, device_code)
+            },
+            move |this, (result, state, device_code), cx| {
+                this.client.freeze_auth_inputs(false, cx);
+                this.client.session_transition_pending = false;
+                if !this.client.login_challenge.is_current(login_generation) {
+                    if matches!(&result, Ok(AuthStatus::Authenticated)) {
+                        this.clear_account_view(cx);
+                        this.lock_queued = true;
+                        if let Some((Ok(state), _)) = state {
+                            this.apply_snapshot(state, cx);
+                        }
+                    }
+                    return;
+                }
+                match result {
+                    Ok(AuthStatus::Authenticated) => {
+                        this.clear_account_view(cx);
+                        this.ui.trigger_page_motion(this.animate);
+                        if let Some((Ok(state), sync_error)) = state {
+                            this.apply_snapshot(state, cx);
+                            this.session_notice();
+                            if let Some(error) = sync_error {
+                                this.client.notice =
+                                    format!("已登录，但同步未完成。{}", status_text(&error));
+                            }
+                        } else if let Some((Err(e), _)) = state {
+                            this.client.notice = status_text(&e);
+                        }
+                    }
+                    Ok(status) => {
+                        this.client.notice = auth_message(status).into();
+                        this.ui.trigger_auth_shake(this.animate);
+                        if this
+                            .client
+                            .login_challenge
+                            .failure(Some(status), !device_code.is_empty())
+                        {
+                            this.restart_login(cx);
+                        }
+                    }
+                    Err(e) => {
+                        this.client.notice = status_text(&e);
+                        this.ui.trigger_auth_shake(this.animate);
+                    }
+                }
+            },
+        );
+    }
+
+    fn request_device_login_start(&mut self, cx: &mut Context<Self>) {
+        let Some(device) = self.client.device else {
+            return;
+        };
+        self.client.normalize_server_input(cx);
+        let email = self.client.email.read(cx).value().trim().to_owned();
+        let url = self.client.server.read(cx).value().trim().to_owned();
+        let region = self.client.region;
+        if email.is_empty() || !region.server(&url).is_valid() {
+            self.client.notice = "请输入电子邮箱和有效的服务器地址。".into();
+            cx.notify();
+            return;
+        }
+        let req = Request::begin();
+        self.client.freeze_auth_inputs(true, cx);
+        self.run(
+            "正在发送设备登录请求",
+            Some(req),
+            cx,
+            move || req.start_device_login(&email, region.server(&url), device),
+            move |this, result, cx| {
+                this.client.freeze_auth_inputs(false, cx);
+                match result {
+                    Ok(fingerprint) => {
+                        this.client.pending_device_fingerprint = Some(fingerprint);
+                        this.client.notice =
+                            "请在另一台已登录设备上核对以下指纹词组并批准登录请求。".into();
+                    }
+                    Err(e) => {
+                        this.client.notice = status_text(&e);
+                        this.ui.trigger_auth_shake(this.animate);
+                    }
+                }
+            },
+        );
+    }
+
+    fn request_device_login_complete(&mut self, cx: &mut Context<Self>) {
+        let req = Request::begin();
+        self.client.session_transition_pending = true;
+        self.client.freeze_auth_inputs(true, cx);
+        self.run(
+            "正在验证设备批准状态并同步",
+            Some(req),
+            cx,
+            move || {
+                let result = req.complete_device_login();
+                let state = matches!(&result, Ok(true)).then(|| match req.sync() {
+                    Ok(overview) => (
+                        desktop::accounts().map(|accounts| Snapshot {
+                            accounts,
+                            overview: Some(overview),
+                            overview_error: None,
+                        }),
+                        None,
+                    ),
+                    Err(error) => (snapshot(), Some(error)),
+                });
+                (result, state)
+            },
+            move |this, (result, state), cx| {
+                this.client.freeze_auth_inputs(false, cx);
+                this.client.session_transition_pending = false;
+                match result {
+                    Ok(true) => {
+                        this.client.pending_device_fingerprint = None;
+                        this.clear_account_view(cx);
+                        this.ui.trigger_page_motion(this.animate);
+                        if let Some((Ok(state), sync_error)) = state {
+                            this.apply_snapshot(state, cx);
+                            this.session_notice();
+                            if let Some(error) = sync_error {
+                                this.client.notice =
+                                    format!("已登录，但同步未完成。{}", status_text(&error));
+                            }
+                        }
+                    }
+                    Ok(false) => {
+                        this.client.notice =
+                            "设备登录请求仍在等待另一台设备批准，请在批准后再次点击确认。".into();
+                        this.ui.trigger_auth_shake(this.animate);
+                    }
+                    Err(e) => {
+                        this.client.notice = status_text(&e);
+                        this.ui.trigger_auth_shake(this.animate);
+                    }
+                }
+            },
+        );
+    }
+
+    fn request_sso_login(&mut self, cx: &mut Context<Self>) {
+        let Some(device) = self.client.device else {
+            return;
+        };
+        self.client.normalize_server_input(cx);
+        let org_id = self.client.sso_org.read(cx).value().trim().to_owned();
+        let url = self.client.server.read(cx).value().trim().to_owned();
+        let region = self.client.region;
+        if org_id.is_empty() || !region.server(&url).is_valid() {
+            self.client.notice = "请输入组织标识符和有效的服务器地址。".into();
+            cx.notify();
+            return;
+        }
+        let req = Request::begin();
+        self.client.session_transition_pending = true;
+        self.client.freeze_auth_inputs(true, cx);
+        self.run(
+            "正在浏览器中进行企业 SSO 登录",
+            Some(req),
+            cx,
+            move || {
+                let outcome = req.sso_login(&org_id, region.server(&url), device);
+                let ready = matches!(
+                    &outcome,
+                    Ok(o) if !o.requires_master_password && !o.requires_two_factor
+                );
+                let state = ready.then(|| match req.sync() {
+                    Ok(overview) => (
+                        desktop::accounts().map(|accounts| Snapshot {
+                            accounts,
+                            overview: Some(overview),
+                            overview_error: None,
+                        }),
+                        None,
+                    ),
+                    Err(error) => (snapshot(), Some(error)),
+                });
+                (outcome, state)
+            },
+            move |this, (outcome, state), cx| {
+                this.client.freeze_auth_inputs(false, cx);
+                this.client.session_transition_pending = false;
+                match outcome {
+                    Ok(o) if o.requires_two_factor => {
+                        this.client.sign_in_method = SignInMethod::Password;
+                        this.client.notice =
+                            "SSO 身份验证需要双重验证，请使用密码与两步验证完成登录。".into();
+                        cx.notify();
+                    }
+                    Ok(o) if o.requires_master_password => {
+                        this.client.sign_in_method = SignInMethod::Password;
+                        this.client.notice =
+                            "SSO 身份验证已完成，请输入主密码以解密并同步保险库。".into();
+                        cx.notify();
+                    }
+                    Ok(_) => {
+                        this.clear_account_view(cx);
+                        this.ui.trigger_page_motion(this.animate);
+                        if let Some((Ok(state), sync_error)) = state {
+                            this.apply_snapshot(state, cx);
+                            this.session_notice();
+                            if let Some(error) = sync_error {
+                                this.client.notice =
+                                    format!("已登录，但同步未完成。{}", status_text(&error));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        this.client.notice = status_text(&e);
+                        this.ui.trigger_auth_shake(this.animate);
+                    }
+                }
+            },
+        );
     }
 
     fn request_unlock(&mut self, cx: &mut Context<Self>) {
@@ -2421,16 +2764,113 @@ impl VaultPreview {
                 panel = panel.child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap(px(4.))
+                        .flex_wrap()
+                        .gap(px(6.))
                         .child(
-                            div()
-                                .text_size(px(font::CAPTION))
-                                .text_color(hex(pal.text_secondary))
-                                .child("电子邮箱"),
+                            pill_chip(
+                                "signin-method-password",
+                                "主密码",
+                                None,
+                                self.client.sign_in_method == SignInMethod::Password,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.client.ready() {
+                                    this.client.sign_in_method = SignInMethod::Password;
+                                    this.client.pending_device_fingerprint = None;
+                                    desktop::cancel_device_login();
+                                    cx.notify();
+                                }
+                            })),
                         )
-                        .child(self.client.email.clone()),
+                        .child(
+                            pill_chip(
+                                "signin-method-device",
+                                "使用设备登录",
+                                None,
+                                self.client.sign_in_method == SignInMethod::Device,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.client.ready() {
+                                    this.client.sign_in_method = SignInMethod::Device;
+                                    cx.notify();
+                                }
+                            })),
+                        )
+                        .child(
+                            pill_chip(
+                                "signin-method-sso",
+                                "企业 SSO",
+                                None,
+                                self.client.sign_in_method == SignInMethod::Sso,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.client.ready() {
+                                    this.client.sign_in_method = SignInMethod::Sso;
+                                    this.client.pending_device_fingerprint = None;
+                                    desktop::cancel_device_login();
+                                    cx.notify();
+                                }
+                            })),
+                        ),
                 );
+                if self.client.sign_in_method != SignInMethod::Sso {
+                    panel = panel.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(font::CAPTION))
+                                    .text_color(hex(pal.text_secondary))
+                                    .child("电子邮箱"),
+                            )
+                            .child(self.client.email.clone()),
+                    );
+                }
+                if self.client.sign_in_method == SignInMethod::Sso {
+                    panel = panel.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(font::CAPTION))
+                                    .text_color(hex(pal.text_secondary))
+                                    .child("组织标识符"),
+                            )
+                            .child(self.client.sso_org.clone()),
+                    );
+                }
+                if self.client.sign_in_method == SignInMethod::Device
+                    && let Some(fp) = &self.client.pending_device_fingerprint
+                {
+                    panel = panel.child(
+                        div()
+                            .p(px(10.))
+                            .rounded(px(8.))
+                            .bg(hex(pal.layer))
+                            .border_1()
+                            .border_color(hex(pal.border))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(font::CAPTION))
+                                    .text_color(hex(pal.text_secondary))
+                                    .child("设备登录指纹词组（请在另一台设备核对并批准）："),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(font::BODY))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(hex(pal.accent_text))
+                                    .child(fp.clone()),
+                            ),
+                    );
+                }
             } else if challenge.is_some() {
                 panel = panel.child(
                     div()
@@ -2541,6 +2981,18 @@ impl VaultPreview {
                                 }
                             })),
                     );
+                } else if is_browser_provider(self.client.provider) {
+                    panel = panel.child(
+                        btn("browser-2fa-launch", BtnVariant::Primary)
+                            .h(px(34.))
+                            .text_size(px(font::CAPTION))
+                            .child("在浏览器中完成安全验证")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.client.ready() {
+                                    this.run_browser_two_factor(cx);
+                                }
+                            })),
+                    );
                 }
             } else if matches!(challenge, Some(Challenge::Device)) {
                 panel = panel.child(
@@ -2556,7 +3008,7 @@ impl VaultPreview {
                 );
             }
             if matches!(challenge, Some(Challenge::Device))
-                || matches!(challenge, Some(Challenge::TwoFactor(options)) if options.offers(self.client.provider))
+                || matches!(challenge, Some(Challenge::TwoFactor(options)) if options.offers(self.client.provider) && !is_browser_provider(self.client.provider))
             {
                 panel = panel.child(
                     div()
@@ -2635,7 +3087,9 @@ impl VaultPreview {
                 | Form::Detail
                 | Form::EditorPassword
                 | Form::Reverify(_)
-        ) || (form == Form::SignIn && challenge.is_none())
+        ) || (form == Form::SignIn
+            && challenge.is_none()
+            && (reconnect.is_some() || self.client.sign_in_method == SignInMethod::Password))
         {
             panel = panel.child(
                 div()
@@ -2800,6 +3254,24 @@ impl VaultPreview {
                             .h(px(36.))
                             .child(match form {
                                 Form::SignIn if allow_local => "解锁并同步",
+                                Form::SignIn
+                                    if challenge.is_none()
+                                        && reconnect.is_none()
+                                        && self.client.sign_in_method == SignInMethod::Device =>
+                                {
+                                    if self.client.pending_device_fingerprint.is_some() {
+                                        "确认已批准并登录"
+                                    } else {
+                                        "发送设备登录请求"
+                                    }
+                                }
+                                Form::SignIn
+                                    if challenge.is_none()
+                                        && reconnect.is_none()
+                                        && self.client.sign_in_method == SignInMethod::Sso =>
+                                {
+                                    "使用企业 SSO 登录"
+                                }
                                 Form::SignIn => "登录并同步",
                                 Form::Unlock => "解锁",
                                 Form::HelloEnrollment => "继续",
@@ -2996,10 +3468,13 @@ enum LoginMode {
     Device,
 }
 
-const PROVIDERS: [(Provider, &str); 3] = [
+const PROVIDERS: [(Provider, &str); 6] = [
     (Provider::Authenticator, "身份验证器"),
     (Provider::Email, "邮箱"),
+    (Provider::Duo, "Duo"),
     (Provider::YubiKey, "YubiKey"),
+    (Provider::OrganizationDuo, "组织 Duo"),
+    (Provider::WebAuthn, "安全密钥 (WebAuthn)"),
 ];
 
 fn auth_message(status: AuthStatus) -> &'static str {

@@ -896,6 +896,7 @@ mod tests {
                 open_detail: None,
                 offline_only: false,
                 send_write_uncertain: false,
+                two_factor_challenge: None,
                 pin_enrollment: None,
                 restored_tokens: None,
             };

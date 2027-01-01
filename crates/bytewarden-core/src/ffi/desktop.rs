@@ -15,8 +15,10 @@ use std::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
+pub use super::browser_auth::SsoExchangeOutcome;
 pub use super::desktop_transfer::{
-    ExportFormat, ExportReport, SendDetail, SendDraft, SendSummary, Sends,
+    ExportFormat, ExportReport, ImportFormat, ImportFormatInfo, ImportPreview, SendDetail,
+    SendDraft, SendSummary, Sends, IMPORT_FORMATS,
 };
 use super::{accounts, *};
 pub use crate::crypto::HistorySecret;
@@ -225,7 +227,10 @@ impl<'a> Server<'a> {
 pub enum Provider {
     Authenticator,
     Email,
+    Duo,
     YubiKey,
+    OrganizationDuo,
+    WebAuthn,
 }
 
 impl Provider {
@@ -233,8 +238,15 @@ impl Provider {
         match self {
             Self::Authenticator => 0,
             Self::Email => 1,
+            Self::Duo => 2,
             Self::YubiKey => 3,
+            Self::OrganizationDuo => 6,
+            Self::WebAuthn => 7,
         }
+    }
+
+    pub fn is_browser(self) -> bool {
+        matches!(self, Self::Duo | Self::OrganizationDuo | Self::WebAuthn)
     }
 }
 
@@ -379,6 +391,75 @@ impl Request {
                 self.0,
             )
         })))
+    }
+
+    /// Launches the system browser for WebAuthn, Duo, or Organization Duo 2FA and
+    /// awaits the single-use loopback callback token.
+    pub fn complete_browser_two_factor(
+        self,
+        provider: Provider,
+    ) -> Result<Zeroizing<String>, Error> {
+        if !provider.is_browser() {
+            return Err(Error::validation());
+        }
+        let (server, challenge) = {
+            let guard = accounts::sessions();
+            let pending = guard.pending.as_ref().ok_or_else(Error::validation)?;
+            let challenge = pending
+                .two_factor_challenge
+                .clone()
+                .ok_or_else(Error::validation)?;
+            (pending.server.clone(), challenge)
+        };
+        let rt = runtime().ok_or_else(Error::internal)?;
+        rt.block_on(browser_auth::run_browser_two_factor(
+            &server,
+            provider.raw(),
+            &challenge,
+            self.0,
+        ))
+        .map_err(Error::from_code)
+    }
+
+    /// Initiates passwordless Login with Device and returns the 5-word verification
+    /// fingerprint phrase to display while awaiting remote approval.
+    pub fn start_device_login(
+        self,
+        email: &str,
+        server: Server<'_>,
+        device: uuid::Uuid,
+    ) -> Result<String, Error> {
+        let (mode, url) = server.parts();
+        browser_auth::start_device_login(email, mode, url, &device.to_string(), self.0)
+            .map_err(Error::from_code)
+    }
+
+    /// Completes a pending Login with Device request after remote approval.
+    /// Returns `Ok(true)` if approved and unlocked, `Ok(false)` if not yet approved.
+    pub fn complete_device_login(self) -> Result<bool, Error> {
+        browser_auth::complete_device_login(self.0).map_err(Error::from_code)
+    }
+
+    /// Runs the Enterprise SSO PKCE (S256) system browser flow and exchanges the
+    /// authorization code at the Identity server.
+    pub fn sso_login(
+        self,
+        org_identifier: &str,
+        server: Server<'_>,
+        device: uuid::Uuid,
+    ) -> Result<SsoExchangeOutcome, Error> {
+        let (mode, url) = server.parts();
+        let auth_srv = auth_server(mode, url).ok_or_else(Error::validation)?;
+        let rt = runtime().ok_or_else(Error::internal)?;
+        let (_access, _refresh, _expires, outcome) = rt
+            .block_on(browser_auth::run_sso_flow(
+                &auth_srv,
+                org_identifier,
+                &device.to_string(),
+                self.0,
+            ))
+            .map_err(Error::from_code)?;
+        Ok(outcome)
     }
 
     pub fn unlock(self, password: &str) -> Result<(), Error> {
@@ -1263,7 +1344,11 @@ pub fn logout() -> Result<(), Error> {
     Ok(())
 }
 pub fn cancel_login() {
+    browser_auth::clear_pending_device_login();
     accounts::bw_auth_cancel_login();
+}
+pub fn cancel_device_login() {
+    browser_auth::clear_pending_device_login();
 }
 pub fn shutdown() {
     accounts::bw_auth_shutdown();
@@ -1411,6 +1496,26 @@ fn username_payload(options: Username<'_>) -> Result<Zeroizing<Vec<u8>>, Error> 
     serial(&payload)
 }
 
+pub use crate::forwarders::{ForwarderConfig, ForwarderProvider, ForwarderRequest};
+
+pub fn save_forwarder_config(account_id: &str, config: &ForwarderConfig) -> Result<(), Error> {
+    crate::forwarders::save_config(account_id, config).map_err(Error::from_code)
+}
+
+pub fn load_forwarder_config(
+    account_id: &str,
+    provider: ForwarderProvider,
+) -> Option<ForwarderConfig> {
+    crate::forwarders::load_config(account_id, provider)
+}
+
+pub fn clear_forwarder_config(
+    account_id: &str,
+    provider: Option<ForwarderProvider>,
+) -> Result<(), Error> {
+    crate::forwarders::clear_config(account_id, provider).map_err(Error::from_code)
+}
+
 impl Request {
     /// Uses the shared cancellable FFI operation; reserve this token on the UI
     /// thread and run the call on a worker. This typed subset cannot use a provider.
@@ -1421,6 +1526,25 @@ impl Request {
         let json = username_payload(options)?;
         let value = read::<String>(unsafe { bw_generate_username(ptr(&json), self.0) })
             .map(Zeroizing::new)?;
+        if !self.is_current() {
+            return Err(Error("cancelled".into()));
+        }
+        Ok(value)
+    }
+
+    /// Generate a forwarded email alias using the zeroizing forwarder clients.
+    /// Must only be invoked on explicit user action (never from debounced input edits).
+    pub fn generate_forwarded_alias(
+        self,
+        request: ForwarderRequest<'_>,
+    ) -> Result<Zeroizing<String>, Error> {
+        if !self.is_current() {
+            return Err(Error("cancelled".into()));
+        }
+        let runtime = super::runtime().ok_or_else(|| Error::from_code("runtime"))?;
+        let value = runtime
+            .block_on(crate::forwarders::generate_alias(request, self.0))
+            .map_err(Error::from_code)?;
         if !self.is_current() {
             return Err(Error("cancelled".into()));
         }

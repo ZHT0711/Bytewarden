@@ -924,8 +924,53 @@ pub(crate) fn remove(identity: &str) -> bool {
         let hello_revoked = remove_hello_at(&root, identity);
         let pin_revoked = remove_pin_at(&root, identity);
         let tokens_revoked = remove_session_tokens_at(&root, identity);
-        hello_revoked && pin_revoked && tokens_revoked && snapshot_revoked
+        let forwarders_revoked = remove_forwarder_credentials_at(&root, identity);
+        hello_revoked && pin_revoked && tokens_revoked && forwarders_revoked && snapshot_revoked
     })
+}
+
+fn forwarder_credentials_paths(root: &Path, identity: &str) -> (PathBuf, PathBuf, [u8; 32]) {
+    let digest = account_digest(&format!("ForwarderCredentials/v1\n{identity}"));
+    let path = cache_path(root, &digest);
+    (
+        path.with_extension("forwarders"),
+        path.with_extension("forwarders-revoked"),
+        digest,
+    )
+}
+
+pub(crate) fn load_forwarder_credentials(identity: &str) -> Option<Zeroizing<Vec<u8>>> {
+    let root = configured_root()?;
+    let (path, marker, digest) = forwarder_credentials_paths(&root, identity);
+    load_protected_bounded(&path, &digest, &marker, 64 * 1024)
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn save_forwarder_credentials(identity: &str, record: &[u8]) -> bool {
+    configured_root().is_some_and(|root| {
+        let (path, marker, digest) = forwarder_credentials_paths(&root, identity);
+        save_protected_at(&path, &digest, record).is_ok() && remove_if_present(&marker).is_ok()
+    })
+}
+
+fn remove_forwarder_credentials_at(root: &Path, identity: &str) -> bool {
+    let (path, marker, digest) = forwarder_credentials_paths(root, identity);
+    if remove_if_present(&path).is_ok() {
+        let _ = remove_if_present(&marker);
+        return true;
+    }
+    fs::symlink_metadata(&marker).is_ok()
+        || save_protected_at(
+            &marker,
+            &digest,
+            b"Bytewarden/revoked-forwarder-credentials/v1",
+        )
+        .is_ok()
+}
+
+pub(crate) fn remove_forwarder_credentials(identity: &str) -> bool {
+    configured_root().is_none_or(|root| remove_forwarder_credentials_at(&root, identity))
 }
 
 fn session_token_paths(root: &Path, identity: &str) -> (PathBuf, PathBuf, [u8; 32]) {
