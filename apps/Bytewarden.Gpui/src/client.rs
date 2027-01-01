@@ -158,6 +158,128 @@ impl LoginChallenge {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeAction {
+    Sync,
+    Reconnect,
+    RetryInit,
+    OpenSettings,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub message: String,
+    pub severity: crate::ui::toast::ToastKind,
+    pub persistent: bool,
+    pub action: Option<NoticeAction>,
+}
+
+impl Notice {
+    pub fn info(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            severity: crate::ui::toast::ToastKind::Info,
+            persistent: false,
+            action: None,
+        }
+    }
+
+    pub fn warning(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            severity: crate::ui::toast::ToastKind::Warning,
+            persistent: true,
+            action: None,
+        }
+    }
+
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            severity: crate::ui::toast::ToastKind::Error,
+            persistent: true,
+            action: None,
+        }
+    }
+
+    pub fn from_text(message: impl Into<String>) -> Self {
+        let message = message.into();
+        let (severity, persistent) = crate::ui::state::UiState::classify_notice(message.trim());
+        Self {
+            message,
+            severity,
+            persistent,
+            action: None,
+        }
+    }
+
+    pub fn with_action(mut self, action: NoticeAction) -> Self {
+        self.action = Some(action);
+        self
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.message
+    }
+
+    pub fn trim(&self) -> &str {
+        self.message.trim()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.message.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn contains(&self, pattern: &str) -> bool {
+        self.message.contains(pattern)
+    }
+
+    pub fn clear(&mut self) {
+        self.message.clear();
+        self.severity = crate::ui::toast::ToastKind::Info;
+        self.persistent = false;
+        self.action = None;
+    }
+}
+
+impl Default for Notice {
+    fn default() -> Self {
+        Self::info(String::new())
+    }
+}
+
+impl From<String> for Notice {
+    fn from(value: String) -> Self {
+        Self::from_text(value)
+    }
+}
+
+impl From<&str> for Notice {
+    fn from(value: &str) -> Self {
+        Self::from_text(value)
+    }
+}
+
+impl PartialEq<&str> for Notice {
+    fn eq(&self, other: &&str) -> bool {
+        self.message == *other
+    }
+}
+
+impl PartialEq<String> for Notice {
+    fn eq(&self, other: &String) -> bool {
+        self.message == *other
+    }
+}
+
+impl std::fmt::Display for Notice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 pub struct Client {
     pub accounts: Vec<Account>,
     pub overview: Option<Overview>,
@@ -174,7 +296,7 @@ pub struct Client {
     reconnect_account: Option<String>,
     local_unlock_pending: bool,
     hello_window: Option<usize>,
-    pub notice: String,
+    pub notice: Notice,
     pub busy: Option<&'static str>,
     pub search: Entity<Input>,
     pub generation: u64,
@@ -461,31 +583,91 @@ fn hello_hwnd(window: &Window) -> Option<usize> {
     }
 }
 
-pub(crate) fn status_text(err: &Error) -> String {
-    match err.code() {
-        "cancelled" => "操作已取消。",
-        "timedOut" => "连接超时，请重试。",
-        "locked" | "unlockUnavailable" => "保险库未解锁或本机解锁不可用。",
-        "passwordRequired" | "wrongPassword" => "请验证主密码后重试。",
-        "helloCancelled" => "Windows Hello 验证已取消，可使用主密码继续。",
-        "helloUnavailable" => "Windows Hello 当前不可用，请使用主密码。",
-        "helloFailed" => "Windows Hello 验证失败。请用主密码解锁后重新设置。",
-        "helloNotEnabled" => "当前账户尚未启用 Windows Hello。",
-        "wrongPin" => "PIN 码不正确，稍等片刻再试（连续输错 5 次将退回主密码）。",
-        "pinRevoked" => "PIN 码连续输错次数超限，已自动撤销并退回主密码解锁。",
-        "pinNotEnabled" => "当前账户尚未启用 PIN 码解锁。",
-        "localStorage" => "无法保存本机设置，请检查存储后重试。",
-        "signInRequired" => "离线快照只读，请重新登录并同步。",
-        "notSynced" => "本机存在尚待核对的写入结果。请同步后再继续操作。",
-        "notFound" => "没有找到数据，或账户尚未同步。",
-        "validation" => "请检查输入内容。",
-        "developerFieldTooLong" => {
-            "名称、备注、密钥或字段历史超出服务器可同步长度，未提交修改。请缩短内容或拆分条目。"
-        }
-        "cacheRevocationFailed" => "无法撤销本机缓存，请重试；若仍失败，请检查本机存储。",
-        _ => "操作未完成。请重试或同步后核对。",
+pub(crate) fn notice_for_code(code: &str) -> Notice {
+    if code == "passkeyProvider" || code.starts_with("passkeyProvider:") {
+        return Notice::error("系统通行密钥提供程序操作失败，请在设置中检查注册状态后重试。")
+            .with_action(NoticeAction::OpenSettings);
     }
-    .into()
+    match code {
+        "notAuthenticated" => {
+            Notice::error("登录状态已失效，请重新登录账户。").with_action(NoticeAction::Reconnect)
+        }
+        "network" => Notice::error("网络连接失败，请检查网络或代理设置后重试。")
+            .with_action(NoticeAction::Sync),
+        "invalidResponse" => Notice::error("服务器返回了异常数据，请稍后重试或同步核对。")
+            .with_action(NoticeAction::Sync),
+        "notFound" => Notice::warning("没有找到对应数据，可能已被移除或尚未同步。")
+            .with_action(NoticeAction::Sync),
+        "decryptionFailed" => Notice::error("无法解密该数据，请同步保险库或重新登录后核对。")
+            .with_action(NoticeAction::Sync),
+        "passwordRequired" => Notice::warning("此操作需要验证主密码，请输入主密码后重试。"),
+        "wrongPassword" => Notice::error("主密码不正确，请核对后重试。"),
+        "validation" => Notice::warning("输入内容格式有误，请检查后重试。"),
+        "developerFieldTooLong" => Notice::warning(
+            "名称、备注、密钥或字段历史超出服务器可同步长度，未提交修改。请缩短内容或拆分条目。",
+        ),
+        "permissionDenied" => Notice::error("当前账户没有执行此操作的权限。"),
+        "conflict" => Notice::warning("云端数据已更新，当前修改存在冲突。请先同步核对后再重试。")
+            .with_action(NoticeAction::Sync),
+        "writeUncertain" => {
+            Notice::warning("写入结果尚不确定，为避免重复提交，请先同步核对当前状态。")
+                .with_action(NoticeAction::Sync)
+        }
+        "notSynced" => Notice::warning("本机存在尚待核对的写入结果，请先同步后再继续操作。")
+            .with_action(NoticeAction::Sync),
+        "unsupported" => Notice::warning("当前账户或客户端暂不支持此操作。"),
+        "premiumRequired" => Notice::warning("此功能需要 Bitwarden 高级订阅后才能使用。"),
+        "attachmentUnavailable" => {
+            Notice::warning("附件当前不可用，请同步保险库后再试。").with_action(NoticeAction::Sync)
+        }
+        "attachmentDownloadFailed" => {
+            Notice::error("附件下载失败，请检查网络后重试。").with_action(NoticeAction::Sync)
+        }
+        "attachmentViewExpired" => Notice::warning("附件访问链接已过期，请重新打开条目后再试。"),
+        "attachmentUploadFailed" => Notice::error("附件上传失败，请检查网络或文件状态后重试。")
+            .with_action(NoticeAction::Sync),
+        "attachmentFileRead" => {
+            Notice::error("无法读取所选附件文件，请检查文件是否存在及读取权限。")
+        }
+        "localStorage" => Notice::error("无法读写本机存储，请检查磁盘空间和目录权限后重试。"),
+        "attachmentTooLarge" => Notice::warning("所选附件体积超出限制，请选择更小的文件。"),
+        "fileAccess" => Notice::error("无法访问所选文件或目录，请检查路径与读写权限。"),
+        "exportCsvField" => {
+            Notice::warning("导出内容包含 CSV 不支持的字段格式，请改用加密 JSON 格式导出。")
+        }
+        "importFormat" => Notice::error("导入文件格式无效或不受支持，请确认文件来源后重试。"),
+        "importPassword" => Notice::error("加密备份密码不正确，无法解密导入文件，请核对后重试。"),
+        "cancelled" => Notice::info("操作已取消。"),
+        "internal" => Notice::error("客户端内部处理异常，请重试或重启应用后核对。")
+            .with_action(NoticeAction::Sync),
+        "credentialExcluded" => Notice::warning("该通行密钥已存在于当前保险库中，无需重复创建。"),
+        "timedOut" => {
+            Notice::warning("连接超时，请检查网络后重试。").with_action(NoticeAction::Sync)
+        }
+        "locked" | "unlockUnavailable" => Notice::warning("保险库未解锁或本机解锁不可用。"),
+        "helloCancelled" => Notice::info("Windows Hello 验证已取消，可使用主密码继续。"),
+        "helloUnavailable" => Notice::warning("Windows Hello 当前不可用，请使用主密码。"),
+        "helloFailed" => Notice::error("Windows Hello 验证失败。请用主密码解锁后重新设置。"),
+        "helloNotEnabled" => Notice::warning("当前账户尚未启用 Windows Hello。"),
+        "wrongPin" => Notice::error("PIN 码不正确，稍等片刻再试（连续输错 5 次将退回主密码）。"),
+        "pinRevoked" => Notice::warning("PIN 码连续输错次数超限，已自动撤销并退回主密码解锁。"),
+        "pinNotEnabled" => Notice::warning("当前账户尚未启用 PIN 码解锁。"),
+        "signInRequired" => {
+            Notice::warning("离线快照只读，请重新登录并同步。").with_action(NoticeAction::Reconnect)
+        }
+        "cacheRevocationFailed" => {
+            Notice::error("无法撤销本机缓存，请重试；若仍失败，请检查本机存储。")
+        }
+        _ => Notice::error("操作未完成，请重试或同步后核对。").with_action(NoticeAction::Sync),
+    }
+}
+
+pub(crate) fn notice_for_error(err: &Error) -> Notice {
+    notice_for_code(err.code())
+}
+
+pub(crate) fn status_text(err: &Error) -> String {
+    notice_for_error(err).message
 }
 
 impl VaultPreview {
@@ -547,9 +729,11 @@ impl VaultPreview {
                     return result;
                 }
                 let root = profile_directory().map_err(|_| "找不到用户数据目录。")?;
-                fs::create_dir_all(&root).map_err(|_| "无法创建 GPUI 配置目录。")?;
-                desktop::configure_cache(&root)
-                    .map_err(|_| "无法打开 GPUI 保险库缓存，可能已有另一个 GPUI 实例正在运行。")?;
+                fs::create_dir_all(&root)
+                    .map_err(|_| "无法创建 Bytewarden 配置目录，请检查目录权限后重试。")?;
+                desktop::configure_cache(&root).map_err(
+                    |_| "无法打开 Bytewarden 保险库缓存，可能已有另一个 Bytewarden 实例正在运行。",
+                )?;
                 let device = device_id(&root).map_err(|_| "无法读取设备标识。")?;
                 Ok((device, snapshot().map_err(|e| status_text(&e))?))
             },
@@ -574,7 +758,10 @@ impl VaultPreview {
                         });
                     }
                 }
-                Err(message) => this.client.notice = message,
+                Err(message) => {
+                    this.client.notice =
+                        Notice::error(message).with_action(NoticeAction::RetryInit);
+                }
             },
         );
     }
@@ -588,8 +775,8 @@ impl VaultPreview {
         self.client.accounts = accounts;
         self.client.overview_error = overview_error.as_ref().map(status_text);
         self.client.write_guard = overview_error.is_some();
-        if let Some(error) = &self.client.overview_error {
-            self.client.notice = error.clone();
+        if let Some(error) = overview_error.as_ref() {
+            self.client.notice = notice_for_error(error);
         }
         if let Some(overview) = overview {
             self.client.set_overview(overview);
@@ -619,8 +806,16 @@ impl VaultPreview {
         self.broadcast_browser_state();
     }
 
+    pub(crate) fn set_notice(&mut self, notice: Notice) {
+        self.client.notice = notice;
+    }
+
+    pub(crate) fn set_error_notice(&mut self, error: &Error) {
+        self.client.notice = notice_for_error(error);
+    }
+
     pub(crate) fn mark_write_uncertain(&mut self, error: &Error) {
-        self.client.notice = status_text(error);
+        self.client.notice = notice_for_error(error);
         if matches!(error.code(), "conflict" | "notSynced" | "writeUncertain") {
             self.client.write_guard = true;
             self.client.overview_error = Some(status_text(error));
@@ -631,12 +826,12 @@ impl VaultPreview {
         if self.client.state() == Session::Unlocked
             && let Some(issue) = &self.client.overview_error
         {
-            self.client.notice = issue.clone();
+            self.client.notice = Notice::warning(issue.clone()).with_action(NoticeAction::Sync);
             return;
         }
         self.client.notice = match self.client.state() {
-            Session::Locked => "保险库已锁定。可离线解锁本机加密快照。",
-            Session::SignedOut => "请先登录。登录后同步并在本机解密保险库。",
+            Session::Locked => Notice::info("保险库已锁定。可离线解锁本机加密快照。"),
+            Session::SignedOut => Notice::info("请先登录。登录后同步并在本机解密保险库。"),
             Session::Unlocked
                 if self
                     .client
@@ -644,12 +839,11 @@ impl VaultPreview {
                     .as_ref()
                     .is_some_and(|overview| overview.read_only) =>
             {
-                "本机离线快照 · 只读。"
+                Notice::info("本机离线快照 · 只读。")
             }
-            Session::Unlocked if self.client.overview.is_some() => "保险库已加载。",
-            Session::Unlocked => "已登录，请同步保险库。",
-        }
-        .into();
+            Session::Unlocked if self.client.overview.is_some() => Notice::info("保险库已加载。"),
+            Session::Unlocked => Notice::info("已登录，请同步保险库。"),
+        };
     }
 
     pub fn cancel_pending(&mut self, cx: &mut Context<Self>) {
@@ -711,6 +905,7 @@ impl VaultPreview {
             });
         }
         self.ui.account_fingerprint = None;
+        self.pending_editor_exit = None;
         self.close_detail();
         self.clear_clipboard(cx);
         self.flush_generator_preferences(cx);
@@ -781,6 +976,7 @@ impl VaultPreview {
         self.client.form = None;
         self.client.reconnect_account = None;
         self.client.hello_window = None;
+        self.pending_editor_exit = None;
         if let Some(editor) = &mut self.client.editor {
             editor.clear(cx);
         }
@@ -836,7 +1032,7 @@ impl VaultPreview {
                     this.apply_snapshot(state, cx);
                     this.session_notice();
                 }
-                Err(e) => this.client.notice = status_text(&e),
+                Err(e) => this.set_error_notice(&e),
             },
         );
     }
@@ -871,7 +1067,7 @@ impl VaultPreview {
                     this.apply_snapshot(state, cx);
                 }
                 if let Err(error) = status {
-                    this.client.notice = status_text(&error);
+                    this.set_error_notice(&error);
                 } else {
                     this.session_notice();
                 }
@@ -903,7 +1099,7 @@ impl VaultPreview {
                     this.generator.reset_saved_selection(scope);
                 }
                 if let Err(err) = result {
-                    this.client.notice = status_text(&err);
+                    this.set_error_notice(&err);
                 } else {
                     this.session_notice();
                 }
@@ -1113,8 +1309,13 @@ impl VaultPreview {
                                 this.apply_snapshot(state, cx);
                                 this.session_notice();
                                 if let Some(error) = sync_error {
-                                    this.client.notice =
-                                        format!("已登录，但同步未完成。{}", status_text(&error));
+                                    this.set_notice(
+                                        Notice::warning(format!(
+                                            "已登录，但同步未完成。{}",
+                                            status_text(&error)
+                                        ))
+                                        .with_action(NoticeAction::Sync),
+                                    );
                                 } else if hello_enrolled {
                                     this.client.notice =
                                         "已登录并开启 Windows Hello 面部/指纹免密解锁。".into();
@@ -1126,7 +1327,7 @@ impl VaultPreview {
                                     );
                                 }
                             }
-                            Err(e) => this.client.notice = status_text(&e),
+                            Err(e) => this.set_error_notice(&e),
                         }
                     }
                     Ok(AuthStatus::Authenticated) => {
@@ -1179,7 +1380,7 @@ impl VaultPreview {
                         }
                     }
                     Err(e) => {
-                        this.client.notice = status_text(&e);
+                        this.set_error_notice(&e);
                         this.ui.trigger_auth_shake(this.animate);
                         this.client
                             .login_challenge
@@ -1261,7 +1462,7 @@ impl VaultPreview {
                         this.client.notice = "已关闭本机 PIN 码快速解锁。".into();
                         this.broadcast_browser_state();
                     }
-                    Err(error) => this.client.notice = status_text(&error),
+                    Err(error) => this.set_error_notice(&error),
                 },
             );
             return;
@@ -1337,7 +1538,7 @@ impl VaultPreview {
                     }
                     Err(error) => {
                         this.ui.trigger_auth_shake(this.animate);
-                        this.client.notice = status_text(&error);
+                        this.set_error_notice(&error);
                     }
                 }
             },
@@ -1390,7 +1591,7 @@ impl VaultPreview {
                         this.client.accounts = accounts;
                         this.client.notice = "已关闭 Windows Hello 解锁。".into();
                     }
-                    Err(error) => this.client.notice = status_text(&error),
+                    Err(error) => this.set_error_notice(&error),
                 },
             );
             return;
@@ -1464,7 +1665,7 @@ impl VaultPreview {
                     }
                     Err(error) => {
                         this.ui.trigger_auth_shake(this.animate);
-                        this.client.notice = status_text(&error);
+                        this.set_error_notice(&error);
                     }
                 }
             },
@@ -1513,7 +1714,7 @@ impl VaultPreview {
                     // execute the queued compensating lock immediately afterward.
                     this.lock_queued = true;
                     if let Err((error, _)) = result {
-                        this.client.notice = status_text(&error);
+                        this.set_error_notice(&error);
                     }
                     return;
                 }
@@ -1541,7 +1742,7 @@ impl VaultPreview {
                             this.broadcast_browser_state();
                         }
                         this.ui.trigger_auth_shake(this.animate);
-                        this.client.notice = status_text(&e);
+                        this.set_error_notice(&e);
                     }
                 }
             },
@@ -1595,7 +1796,7 @@ impl VaultPreview {
                         this.client.accounts = accounts;
                         this.broadcast_browser_state();
                     }
-                    this.client.notice = status_text(&e);
+                    this.set_error_notice(&e);
                 }
             },
         );
@@ -1611,7 +1812,11 @@ impl VaultPreview {
 
     pub fn choose_item(&mut self, index: usize, cx: &mut Context<Self>) {
         self.pending_quick_copy = None;
-        if !self.client.ready() || self.client.form.is_some() || self.client.editor.is_some() {
+        if !self.client.ready() || self.client.form.is_some() {
+            return;
+        }
+        if self.client.editor.is_some() {
+            self.request_editor_exit(crate::PendingEditorExit::ChooseItem(index), cx);
             return;
         }
         if self.selected == Some(index) && self.client.detail.is_some() {
@@ -1751,12 +1956,12 @@ impl VaultPreview {
                         this.ui.trigger_auth_shake(this.animate);
                     }
                     this.client.form = Some(Form::Detail);
-                    this.client.notice = status_text(&e);
+                    this.set_error_notice(&e);
                 }
                 Err(e) => {
                     this.close_detail();
                     this.close_form(cx);
-                    this.client.notice = status_text(&e);
+                    this.set_error_notice(&e);
                 }
             },
         );
@@ -1865,12 +2070,12 @@ impl VaultPreview {
                 }
                 Err(e) if matches!(e.code(), "passwordRequired" | "wrongPassword") => {
                     this.client.form = Some(Form::Reverify(action));
-                    this.client.notice = status_text(&e);
+                    this.set_error_notice(&e);
                 }
                 Err(e) => {
                     this.close_form(cx);
                     this.close_detail();
-                    this.client.notice = status_text(&e);
+                    this.set_error_notice(&e);
                 }
             },
         );
@@ -2670,6 +2875,117 @@ mod initialization_tests {
             assert!(view.client.initialization_results.is_empty());
         });
         assert!(cx.debug_bounds("retry-initialization").is_none());
+    }
+
+    #[test]
+    fn every_core_vault_error_code_maps_to_distinct_plain_language_notice() {
+        let generic_fallback = notice_for_code("unmappedSyntheticCode").message;
+        let core_codes = [
+            "notAuthenticated",
+            "network",
+            "invalidResponse",
+            "notFound",
+            "decryptionFailed",
+            "passwordRequired",
+            "wrongPassword",
+            "validation",
+            "developerFieldTooLong",
+            "permissionDenied",
+            "conflict",
+            "writeUncertain",
+            "notSynced",
+            "unsupported",
+            "premiumRequired",
+            "attachmentUnavailable",
+            "attachmentDownloadFailed",
+            "attachmentViewExpired",
+            "attachmentUploadFailed",
+            "attachmentFileRead",
+            "localStorage",
+            "attachmentTooLarge",
+            "fileAccess",
+            "exportCsvField",
+            "importFormat",
+            "importPassword",
+            "cancelled",
+            "internal",
+            "credentialExcluded",
+            "passkeyProvider:synthetic",
+        ];
+        for code in core_codes {
+            let notice = notice_for_code(code);
+            assert!(
+                !notice.message.is_empty(),
+                "code `{code}` must produce a non-empty message"
+            );
+            assert_ne!(
+                notice.message, generic_fallback,
+                "code `{code}` must not collapse to the generic fallback"
+            );
+            assert!(
+                !notice.message.contains("GPUI"),
+                "code `{code}` must not expose internal framework names"
+            );
+            assert!(
+                !notice.message.contains("synthetic"),
+                "code `{code}` must not leak raw provider detail text"
+            );
+        }
+
+        // Verify distinct messages for key user-facing failure categories.
+        let key_codes = [
+            "network",
+            "notAuthenticated",
+            "permissionDenied",
+            "premiumRequired",
+            "attachmentTooLarge",
+            "fileAccess",
+            "importFormat",
+            "importPassword",
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for code in key_codes {
+            let msg = notice_for_code(code).message;
+            assert!(
+                seen.insert(msg.clone()),
+                "code `{code}` collided with another error message: {msg}"
+            );
+        }
+
+        // Verify contextual recovery actions.
+        assert_eq!(
+            notice_for_code("notAuthenticated").action,
+            Some(NoticeAction::Reconnect)
+        );
+        assert_eq!(notice_for_code("network").action, Some(NoticeAction::Sync));
+        assert_eq!(notice_for_code("conflict").action, Some(NoticeAction::Sync));
+        assert_eq!(
+            notice_for_code("writeUncertain").action,
+            Some(NoticeAction::Sync)
+        );
+        assert_eq!(
+            notice_for_code("notSynced").action,
+            Some(NoticeAction::Sync)
+        );
+    }
+
+    #[gpui::test]
+    fn shared_banner_renders_recovery_action_when_not_read_only(gpui: &mut gpui::TestAppContext) {
+        let (view, cx) = crate::workflow_tests::window(gpui);
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                crate::workflow_tests::ready(view);
+                assert!(!view.client.overview.as_ref().is_some_and(|o| o.read_only));
+                view.set_notice(notice_for_code("network"));
+                assert_eq!(view.client.notice.action, Some(NoticeAction::Sync));
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("banner-recovery-action").is_some(),
+            "banner must render recovery action button even when vault is writable"
+        );
     }
 }
 

@@ -32,8 +32,10 @@ mod platform {
         let key = wide(RUN_KEY);
         let name = wide(VALUE_NAME);
         let status = if enabled {
-            let executable =
-                std::env::current_exe().map_err(|error| format!("无法获取应用路径：{error}"))?;
+            let executable = std::env::current_exe().map_err(|error| {
+                eprintln!("[bytewarden-startup] current_exe failed: {error}");
+                "无法获取应用路径，自启动设置未更改。".to_string()
+            })?;
             let command = startup_command(&executable)
                 .ok_or_else(|| "应用启动命令超出 Windows 注册表限制。".to_string())?;
             let byte_length = u32::try_from(command.len() * std::mem::size_of::<u16>())
@@ -54,7 +56,8 @@ mod platform {
         if status == ERROR_SUCCESS || (!enabled && status == ERROR_FILE_NOT_FOUND) {
             Ok(())
         } else {
-            Err(format!("无法更新 Windows 自启动设置（错误 {status}）。"))
+            eprintln!("[bytewarden-startup] registry update failed with status {status}");
+            Err("无法更新开机自启动设置，请检查当前用户权限后重试。".to_string())
         }
     }
 
@@ -181,22 +184,32 @@ mod platform {
     }
 
     pub(super) fn set_enabled(enabled: bool) -> Result<(), String> {
-        let path =
-            autostart_path().ok_or_else(|| "无法定位 XDG autostart 配置目录。".to_owned())?;
+        let path = autostart_path().ok_or_else(|| "无法定位系统自启动配置目录。".to_owned())?;
         if enabled {
-            let executable =
-                std::env::current_exe().map_err(|e| format!("无法获取应用路径：{e}"))?;
+            let executable = std::env::current_exe().map_err(|e| {
+                eprintln!("[bytewarden-startup] current_exe failed: {e}");
+                "无法获取应用路径，自启动设置未更改。".to_owned()
+            })?;
             let contents = desktop_entry_contents(&executable)
-                .ok_or_else(|| "应用路径包含无效字符，无法写入 XDG 自启动配置。".to_owned())?;
+                .ok_or_else(|| "应用路径包含无效字符，无法写入自启动配置。".to_owned())?;
             if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(|e| format!("无法创建 autostart 目录：{e}"))?;
+                fs::create_dir_all(parent).map_err(|e| {
+                    eprintln!("[bytewarden-startup] create autostart dir failed: {e}");
+                    "无法创建系统自启动目录，请检查目录权限后重试。".to_owned()
+                })?;
             }
-            fs::write(&path, contents).map_err(|e| format!("写入 XDG 自启动文件失败：{e}"))
+            fs::write(&path, contents).map_err(|e| {
+                eprintln!("[bytewarden-startup] write autostart file failed: {e}");
+                "无法写入开机自启动配置文件，请检查目录权限后重试。".to_owned()
+            })
         } else {
             match fs::remove_file(&path) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(format!("移除 XDG 自启动文件失败：{e}")),
+                Err(e) => {
+                    eprintln!("[bytewarden-startup] remove autostart file failed: {e}");
+                    Err("无法移除开机自启动配置文件，请检查目录权限后重试。".to_owned())
+                }
             }
         }
     }

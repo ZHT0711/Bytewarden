@@ -478,7 +478,11 @@ impl VaultPreview {
                     self.broadcast_browser_state();
                 }
                 Err(err) => {
-                    self.client.notice = format!("浏览器桥接服务启动失败：{err}");
+                    eprintln!("[bytewarden-bridge] bridge service startup failed: {err}");
+                    self.set_notice(
+                        crate::client::Notice::error(err)
+                            .with_action(crate::client::NoticeAction::OpenSettings),
+                    );
                 }
             }
         }

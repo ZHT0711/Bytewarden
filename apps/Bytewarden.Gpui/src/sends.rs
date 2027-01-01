@@ -9,7 +9,6 @@ use gpui::{Context, Entity, div, prelude::*, px};
 
 use crate::{
     Page, VaultPreview,
-    client::status_text,
     detail_tools::{FileChooser, choose_file},
     editor::reveal_button,
     input::Input,
@@ -35,6 +34,21 @@ enum SendWrite {
     RemoveAuth,
 }
 
+#[derive(PartialEq, Eq)]
+struct SendEditorSnapshot {
+    name: String,
+    text: zeroize::Zeroizing<String>,
+    notes: zeroize::Zeroizing<String>,
+    password: zeroize::Zeroizing<String>,
+    emails: String,
+    deletion: String,
+    expiration: String,
+    count: String,
+    hidden: bool,
+    hide_email: bool,
+    disabled: bool,
+}
+
 struct SendEditor {
     current: Option<SendSummary>,
     existing_file: bool,
@@ -52,6 +66,7 @@ struct SendEditor {
     hidden: bool,
     hide_email: bool,
     disabled: bool,
+    initial_snapshot: SendEditorSnapshot,
 }
 
 impl SendEditor {
@@ -80,16 +95,28 @@ impl SendEditor {
         let access_count = detail
             .and_then(|d| d.max_access_count)
             .map_or_else(String::new, |n| n.to_string());
+        let name_initial = detail.map_or("", |d| d.summary.name.as_str());
+        let hidden = detail.is_some_and(|d| d.hidden);
+        let hide_email = detail.is_some_and(|d| d.hide_email);
+        let disabled = detail.is_some_and(|d| d.summary.disabled);
+        let initial_snapshot = SendEditorSnapshot {
+            name: name_initial.to_owned(),
+            text: zeroize::Zeroizing::new(text.to_owned()),
+            notes: zeroize::Zeroizing::new(notes.to_owned()),
+            password: zeroize::Zeroizing::new(String::new()),
+            emails: String::new(),
+            deletion: deletion.clone(),
+            expiration: expiration.to_owned(),
+            count: access_count.clone(),
+            hidden,
+            hide_email,
+            disabled,
+        };
         Self {
             current: detail.map(|d| d.summary.clone()),
             existing_file,
             source,
-            name: new_field(
-                cx,
-                "名称",
-                detail.map_or("", |d| d.summary.name.as_str()),
-                false,
-            ),
+            name: new_field(cx, "名称", name_initial, false),
             text: new_field(cx, "文本内容", text, true),
             notes: new_field(cx, "备注", notes, true),
             password: new_field(cx, "新访问密码（可选）", "", true),
@@ -99,10 +126,29 @@ impl SendEditor {
             count: new_field(cx, "最大访问次数（可选）", &access_count, false),
             must_resync: false,
             saving: false,
-            hidden: detail.is_some_and(|d| d.hidden),
-            hide_email: detail.is_some_and(|d| d.hide_email),
-            disabled: detail.is_some_and(|d| d.summary.disabled),
+            hidden,
+            hide_email,
+            disabled,
+            initial_snapshot,
         }
+    }
+    fn snapshot(&self, cx: &gpui::App) -> SendEditorSnapshot {
+        SendEditorSnapshot {
+            name: self.name.read(cx).value().to_owned(),
+            text: zeroize::Zeroizing::new(self.text.read(cx).value().to_owned()),
+            notes: zeroize::Zeroizing::new(self.notes.read(cx).value().to_owned()),
+            password: zeroize::Zeroizing::new(self.password.read(cx).value().to_owned()),
+            emails: self.emails.read(cx).value().to_owned(),
+            deletion: self.deletion.read(cx).value().to_owned(),
+            expiration: self.expiration.read(cx).value().to_owned(),
+            count: self.count.read(cx).value().to_owned(),
+            hidden: self.hidden,
+            hide_email: self.hide_email,
+            disabled: self.disabled,
+        }
+    }
+    fn is_dirty(&self, cx: &gpui::App) -> bool {
+        self.must_resync || !self.committed(cx) || self.snapshot(cx) != self.initial_snapshot
     }
     fn file(&self) -> bool {
         self.existing_file || self.source.is_some()
@@ -186,7 +232,13 @@ impl SendPage {
         self.editor.is_some()
     }
 
-    fn close_editor(&mut self, cx: &mut gpui::App) {
+    pub(crate) fn is_dirty(&self, cx: &gpui::App) -> bool {
+        self.editor
+            .as_ref()
+            .is_some_and(|editor| editor.is_dirty(cx))
+    }
+
+    pub(crate) fn close_editor(&mut self, cx: &mut gpui::App) {
         if let Some(editor) = self.editor.take() {
             editor.clear(cx);
         }
@@ -236,18 +288,27 @@ impl VaultPreview {
                 Ok(list) if !this.lock_queued => this.sends.apply_refresh(list),
                 Ok(_) => {}
                 Err(e) => {
-                    this.client.notice = if this.sends.refresh_required {
-                        "刷新 Send 失败。列表仍不可写，请重试刷新并核对结果。".into()
+                    if this.sends.refresh_required {
+                        this.set_notice(
+                            crate::client::Notice::warning(
+                                "刷新 Send 失败。列表仍不可写，请重试刷新并核对结果。",
+                            )
+                            .with_action(crate::client::NoticeAction::Sync),
+                        );
                     } else {
-                        status_text(&e)
-                    };
+                        this.set_error_notice(&e);
+                    }
                 }
             },
         );
     }
 
-    fn select_send(&mut self, id: String, cx: &mut Context<Self>) {
-        if !self.client.sync_available() || self.sends.editor.is_some() {
+    pub(crate) fn select_send(&mut self, id: String, cx: &mut Context<Self>) {
+        if !self.client.sync_available() {
+            return;
+        }
+        if self.sends.editor.is_some() {
+            self.request_editor_exit(crate::PendingEditorExit::SelectSend(id), cx);
             return;
         }
         let Some(account) = self.client.active().map(|a| a.id.clone()) else {
@@ -268,7 +329,7 @@ impl VaultPreview {
                     this.ui.trigger_send_detail_motion(this.animate);
                 }
                 Ok(_) => {}
-                Err(e) => this.client.notice = status_text(&e),
+                Err(e) => this.set_error_notice(&e),
             },
         );
     }
@@ -369,11 +430,12 @@ impl VaultPreview {
                             editor.must_resync = true;
                             editor.saving = false;
                         }
-                        this.client
-                            .notice
-                            .push_str(" 请取消编辑后刷新 Send 列表并核对结果。");
+                        let mut notice = crate::client::notice_for_error(&e);
+                        notice.message =
+                            format!("{} 请取消编辑后刷新 Send 列表并核对结果。", notice.message);
+                        this.set_notice(notice);
                     } else {
-                        this.client.notice = status_text(&e);
+                        this.set_error_notice(&e);
                         if let Some(editor) = &mut this.sends.editor {
                             editor.saving = false;
                             editor.set_read_only(false, cx);
@@ -405,7 +467,7 @@ impl VaultPreview {
                     this.copy_protected(value, cx)
                 }
                 Ok(_) => {}
-                Err(e) => this.client.notice = status_text(&e),
+                Err(e) => this.set_error_notice(&e),
             },
         );
     }
@@ -442,12 +504,12 @@ impl VaultPreview {
                 Ok(()) => {}
                 Err(e) if matches!(e.code(), "conflict" | "notSynced" | "writeUncertain") => {
                     this.sends.mark_refresh_required();
-                    this.client.notice = format!(
-                        "{} Send 列表已禁写；请刷新并核对操作结果。",
-                        status_text(&e)
-                    );
+                    let mut notice = crate::client::notice_for_error(&e);
+                    notice.message =
+                        format!("{} Send 列表已禁写；请刷新并核对操作结果。", notice.message);
+                    this.set_notice(notice);
                 }
-                Err(e) => this.client.notice = status_text(&e),
+                Err(e) => this.set_error_notice(&e),
             },
         );
     }
@@ -899,11 +961,10 @@ impl VaultPreview {
                                                     btn("send-edit-cancel", BtnVariant::Secondary)
                                                         .child("取消")
                                                         .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.sends.close_editor(cx);
-                                                            this.ui.trigger_send_detail_motion(
-                                                                this.animate,
+                                                            this.request_editor_exit(
+                                                                crate::PendingEditorExit::CancelSendEditor,
+                                                                cx,
                                                             );
-                                                            cx.notify();
                                                         })),
                                                 ),
                                         )

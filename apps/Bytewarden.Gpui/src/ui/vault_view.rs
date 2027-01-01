@@ -1507,7 +1507,7 @@ impl VaultPreview {
         if let Some(value) = detail.quick_copy_value(target_label) {
             self.copy_protected_labeled(value, tag, target_label, cx);
         } else {
-            self.client.notice = format!("此条目没有可复制的{target_label}。");
+            self.client.notice = format!("此条目没有可复制的{target_label}。").into();
             cx.notify();
         }
     }

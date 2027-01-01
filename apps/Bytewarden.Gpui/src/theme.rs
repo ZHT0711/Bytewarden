@@ -413,7 +413,7 @@ pub enum Theme {
 
 impl Theme {
     pub const CHOICES: [(Self, &'static str); 3] = [
-        (Self::System, "跟随 Windows"),
+        (Self::System, "跟随系统"),
         (Self::Light, "浅色"),
         (Self::Dark, "深色"),
     ];

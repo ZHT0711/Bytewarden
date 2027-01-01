@@ -145,3 +145,72 @@ fn composing_send_content_cannot_be_saved(cx: &mut TestAppContext) {
         })
         .unwrap();
 }
+
+#[gpui::test]
+fn send_editor_is_dirty_tracks_fields_and_toggles(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        let mut editor = SendEditor::new(Some(&detail()), None, cx);
+        assert!(!editor.is_dirty(cx));
+
+        editor
+            .text
+            .update(cx, |input, cx| input.set("modified send text", cx));
+        assert!(editor.is_dirty(cx));
+
+        editor
+            .text
+            .update(cx, |input, cx| input.set("第一行\r\nsecond line😀", cx));
+        assert!(!editor.is_dirty(cx));
+
+        editor.hidden = !editor.hidden;
+        assert!(editor.is_dirty(cx));
+        editor.hidden = !editor.hidden;
+        assert!(!editor.is_dirty(cx));
+
+        editor
+            .password
+            .update(cx, |input, cx| input.set("new-pass", cx));
+        assert!(editor.is_dirty(cx));
+    });
+}
+
+#[gpui::test]
+fn send_editor_dirty_exit_prompts_and_clean_exit_closes_immediately(gpui: &mut TestAppContext) {
+    let (view, cx) = crate::workflow_tests::window(gpui);
+    view.update(cx, |view, cx| {
+        crate::workflow_tests::ready(view);
+        view.page = crate::Page::Sends;
+
+        // Clean Send editor closes immediately on CancelSendEditor.
+        view.sends.editor = Some(SendEditor::new(Some(&detail()), None, cx));
+        assert!(!view.sends.is_dirty(cx));
+        view.request_editor_exit(crate::PendingEditorExit::CancelSendEditor, cx);
+        assert!(!view.sends.editing());
+        assert!(view.pending_editor_exit.is_none());
+
+        // Dirty Send editor opens confirmation prompt on page switch, then wipes on discard.
+        let editor = SendEditor::new(Some(&detail()), None, cx);
+        editor
+            .password
+            .update(cx, |input, cx| input.set("send-secret", cx));
+        let retained = editor.inputs().into_iter().cloned().collect::<Vec<_>>();
+        view.sends.editor = Some(editor);
+        assert!(view.sends.is_dirty(cx));
+
+        view.open_page(crate::Page::Settings, cx);
+        assert!(view.sends.editing());
+        assert!(matches!(
+            view.pending_editor_exit,
+            Some(crate::PendingEditorExit::OpenPage(crate::Page::Settings))
+        ));
+        assert!(view.page == crate::Page::Sends);
+
+        view.confirm_editor_exit(cx);
+        assert!(!view.sends.editing());
+        assert!(view.pending_editor_exit.is_none());
+        assert!(view.page == crate::Page::Settings);
+        for input in retained {
+            assert!(input.read(cx).value().is_empty());
+        }
+    });
+}

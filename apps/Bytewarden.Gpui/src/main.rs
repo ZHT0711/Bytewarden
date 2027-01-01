@@ -128,6 +128,7 @@ struct VaultPreview {
     selection: VaultSelection,
     selected_item_id: Option<String>,
     pending_quick_copy: Option<PendingQuickCopy>,
+    pending_editor_exit: Option<PendingEditorExit>,
     selection_password: gpui::Entity<input::Input>,
     ui: ui::UiState,
 }
@@ -242,8 +243,21 @@ mod main_selection_tests;
 #[path = "main_shutdown_tests.rs"]
 mod main_shutdown_tests;
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum PendingEditorExit {
+    CancelItemEditor,
+    CancelSendEditor,
+    OpenPage(Page),
+    SelectVaultView {
+        filter: Filter,
+        folder: Option<String>,
+    },
+    ChooseItem(usize),
+    SelectSend(String),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Page {
+pub(crate) enum Page {
     Vault,
     Folders,
     Sends,
@@ -334,6 +348,7 @@ impl VaultPreview {
             selection: VaultSelection::default(),
             selected_item_id: None,
             pending_quick_copy: None,
+            pending_editor_exit: None,
             selection_password: cx.new(|cx| input::Input::new("主密码", true, cx)),
             ui: ui_state,
         }
@@ -846,13 +861,20 @@ impl VaultPreview {
                         this.selection.needs_password = false;
                     }
                     this.client.notice = if uncertain {
-                        format!("已确认完成 {} 个条目，其余选择已保留。请先同步核对结果，不要重复提交。", confirmed.len())
+                        client::Notice::warning(format!(
+                            "已确认完成 {} 个条目，其余选择已保留。请先同步核对结果，不要重复提交。",
+                            confirmed.len()
+                        ))
+                        .with_action(client::NoticeAction::Sync)
                     } else {
-                        format!("{} 所选条目已保留。", client::status_text(&error))
+                        client::Notice::error(format!(
+                            "{} 所选条目已保留。",
+                            client::status_text(&error)
+                        ))
                     };
                 } else {
                     let label = this.selection.pending.as_ref().map_or("更新", |operation| operation.action.label());
-                    this.client.notice = format!("已{label} {} 个条目。", confirmed.len());
+                    this.client.notice = format!("已{label} {} 个条目。", confirmed.len()).into();
                     this.selection.clear();
                 }
             },
@@ -1387,12 +1409,163 @@ impl VaultPreview {
         self.client.form.is_none()
             && self.client.editor.is_none()
             && !self.sends.editing()
+            && self.pending_editor_exit.is_none()
             && !self.lock_queued
             && self.selection.pending.is_none()
     }
 
+    pub(crate) fn request_editor_exit(&mut self, next: PendingEditorExit, cx: &mut Context<Self>) {
+        if !self.client.ready() || self.lock_queued || self.closing {
+            return;
+        }
+        let dirty = if let Some(editor) = self.client.editor.as_ref() {
+            editor.is_dirty(cx)
+        } else if self.sends.editing() {
+            self.sends.is_dirty(cx)
+        } else {
+            return;
+        };
+        if dirty {
+            self.pending_editor_exit = Some(next);
+            cx.notify();
+        } else {
+            self.discard_active_editor_and_continue(next, cx);
+        }
+    }
+
+    pub(crate) fn cancel_editor_exit(&mut self, cx: &mut Context<Self>) {
+        if self.pending_editor_exit.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_editor_exit(&mut self, cx: &mut Context<Self>) {
+        if let Some(next) = self.pending_editor_exit.take() {
+            self.discard_active_editor_and_continue(next, cx);
+        }
+    }
+
+    fn discard_active_editor_and_continue(
+        &mut self,
+        next: PendingEditorExit,
+        cx: &mut Context<Self>,
+    ) {
+        if self.lock_queued || self.closing {
+            return;
+        }
+        let restore_index = self
+            .client
+            .editor
+            .as_ref()
+            .and_then(|e| e.draft.id.as_ref())
+            .and(self.selected)
+            .filter(|&idx| {
+                self.client
+                    .overview
+                    .as_ref()
+                    .and_then(|o| o.items.get(idx))
+                    .is_some_and(|it| !it.reprompt)
+            });
+        self.ui.close_popovers(self.animate);
+        if self.client.editor.is_some() {
+            self.close_form(cx);
+        }
+        if self.sends.editing() {
+            self.sends.close_editor(cx);
+        }
+        match next {
+            PendingEditorExit::CancelItemEditor => {
+                if let Some(idx) = restore_index {
+                    self.choose_item(idx, cx);
+                } else {
+                    self.close_detail();
+                }
+                cx.notify();
+            }
+            PendingEditorExit::CancelSendEditor => {
+                self.ui.trigger_send_detail_motion(self.animate);
+                cx.notify();
+            }
+            PendingEditorExit::OpenPage(page) => {
+                self.open_page(page, cx);
+            }
+            PendingEditorExit::SelectVaultView { filter, folder } => {
+                self.select_vault_view(filter, folder, cx);
+            }
+            PendingEditorExit::ChooseItem(index) => {
+                self.choose_item(index, cx);
+            }
+            PendingEditorExit::SelectSend(id) => {
+                self.select_send(id, cx);
+            }
+        }
+    }
+
+    fn render_editor_exit_confirmation(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let pal = theme::palette();
+        div()
+            .w_full()
+            .max_w(px(400.))
+            .rounded(px(ui::tokens::radius::OVERLAY))
+            .bg(theme::hex(pal.card_elevated))
+            .border_1()
+            .border_color(theme::hex(pal.border))
+            .p(px(ui::tokens::space::XL))
+            .flex()
+            .flex_col()
+            .gap(px(ui::tokens::space::M))
+            .child(
+                div()
+                    .text_size(px(ui::tokens::font::SUBTITLE))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme::hex(pal.text))
+                    .child("放弃未保存的更改？"),
+            )
+            .child(
+                div()
+                    .text_size(px(ui::tokens::font::BODY))
+                    .text_color(theme::hex(pal.text_secondary))
+                    .child("当前编辑中有尚未保存的修改。继续离开将丢弃这些未保存的内容。"),
+            )
+            .child(
+                div()
+                    .pt(px(ui::tokens::space::S))
+                    .flex()
+                    .justify_end()
+                    .gap(px(ui::tokens::space::S))
+                    .child(
+                        ui::components::btn(
+                            "editor-exit-keep",
+                            ui::components::BtnVariant::Secondary,
+                        )
+                        .child("继续编辑")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_editor_exit(cx);
+                        })),
+                    )
+                    .child(
+                        ui::components::btn(
+                            "editor-exit-discard",
+                            ui::components::BtnVariant::Danger,
+                        )
+                        .child("放弃更改")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_editor_exit(cx);
+                        })),
+                    ),
+            )
+    }
+
     fn open_page(&mut self, page: Page, cx: &mut Context<Self>) {
-        if !self.navigation_available() {
+        if self.client.form.is_some()
+            || self.lock_queued
+            || self.selection.pending.is_some()
+            || self.pending_editor_exit.is_some()
+        {
+            return;
+        }
+        if self.client.editor.is_some() || self.sends.editing() {
+            self.request_editor_exit(PendingEditorExit::OpenPage(page), cx);
             return;
         }
         if self.page == Page::Generator && page != Page::Generator {
@@ -1481,7 +1654,7 @@ impl VaultPreview {
         }
         let delay = self.settings.clipboard_seconds;
         let duration = Duration::from_secs(delay);
-        self.client.notice = format!("已复制{label}，{delay} 秒后清除本应用的剪贴板内容。");
+        self.client.notice = format!("已复制{label}，{delay} 秒后清除本应用的剪贴板内容。").into();
         self.ui.mark_copied(tag, label, duration, self.animate);
         self.schedule_clipboard_clear(duration, cx);
         if self.settings.minimize_after_copy {
@@ -1595,7 +1768,7 @@ impl Render for VaultPreview {
                 .items_center()
                 .justify_center()
                 .p_5()
-                .child(self.client.notice.clone());
+                .child(self.client.notice.message.clone());
         }
         self.animate = self.settings.animations && motion::effects_enabled();
         let compact_navigation = compact(window);
@@ -2059,6 +2232,8 @@ impl Render for VaultPreview {
                 } else if this.folders.has_form() && this.client.ready() {
                     this.folders.dismiss_form();
                     cx.notify();
+                } else if this.pending_editor_exit.is_some() {
+                    this.cancel_editor_exit(cx);
                 } else if this
                     .client
                     .editor
@@ -2066,6 +2241,10 @@ impl Render for VaultPreview {
                     .is_some_and(|e| e.previewing_paste())
                 {
                     this.cancel_paste_preview(window, cx);
+                } else if this.client.editor.is_some() {
+                    this.request_editor_exit(PendingEditorExit::CancelItemEditor, cx);
+                } else if this.sends.editing() {
+                    this.request_editor_exit(PendingEditorExit::CancelSendEditor, cx);
                 } else if this.sidebar.dismiss() {
                     cx.notify();
                 } else if this.page == Page::Generator {
@@ -2373,6 +2552,17 @@ impl Render for VaultPreview {
                     self.render_browser_approval_modal(cx),
                     |this, _, cx| {
                         this.cancel_browser_approval(cx);
+                    },
+                    cx,
+                ))
+            })
+            // Centered Modal for Unsaved Editor Draft Exit Confirmation.
+            .when(self.pending_editor_exit.is_some(), |root| {
+                root.child(self.render_modal_overlay(
+                    1.,
+                    self.render_editor_exit_confirmation(cx),
+                    |this, _, cx| {
+                        this.cancel_editor_exit(cx);
                     },
                     cx,
                 ))

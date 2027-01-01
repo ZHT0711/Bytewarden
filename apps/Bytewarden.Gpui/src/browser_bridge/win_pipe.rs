@@ -507,7 +507,8 @@ fn write_registry_host_key(
         )
     };
     if status != 0 {
-        return Err(format!("RegCreateKeyExW 失败 (code {status})"));
+        eprintln!("[bytewarden-bridge] RegCreateKeyExW failed with status {status}");
+        return Err("无法创建浏览器注册表项，请检查当前用户权限后重试。".to_owned());
     }
     let set_status = unsafe {
         RegSetValueExW(
@@ -523,7 +524,8 @@ fn write_registry_host_key(
         let _ = RegCloseKey(hkey);
     }
     if set_status != 0 {
-        return Err(format!("RegSetValueExW 失败 (code {set_status})"));
+        eprintln!("[bytewarden-bridge] RegSetValueExW failed with status {set_status}");
+        return Err("无法写入浏览器注册表项，请检查当前用户权限后重试。".to_owned());
     }
     Ok(())
 }

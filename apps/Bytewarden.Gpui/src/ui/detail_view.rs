@@ -1487,30 +1487,10 @@ impl VaultPreview {
                                     this.cancel_paste_preview(window, cx);
                                     return;
                                 }
-                                if !this.client.ready() {
-                                    return;
-                                }
-                                let restore_index = this
-                                    .client
-                                    .editor
-                                    .as_ref()
-                                    .and_then(|e| e.draft.id.as_ref())
-                                    .and(this.selected)
-                                    .filter(|&idx| {
-                                        this.client
-                                            .overview
-                                            .as_ref()
-                                            .and_then(|o| o.items.get(idx))
-                                            .is_some_and(|it| !it.reprompt)
-                                    });
-                                this.ui.close_popovers(this.animate);
-                                this.close_form(cx);
-                                if let Some(idx) = restore_index {
-                                    this.choose_item(idx, cx);
-                                } else {
-                                    this.close_detail();
-                                }
-                                cx.notify();
+                                this.request_editor_exit(
+                                    crate::PendingEditorExit::CancelItemEditor,
+                                    cx,
+                                );
                             })),
                     )
                     .child(
@@ -1527,30 +1507,38 @@ impl VaultPreview {
                     .when(previewing, |top| {
                         top.child(div().w(px(84.)).flex_shrink_0())
                     })
-                    .when(!previewing, |top| {
+                    .when(!previewing && must_resync, |top| {
+                        let can_sync = self.client.sync_available();
                         top.child(
-                            btn(
-                                "save-editor",
-                                if must_resync {
-                                    BtnVariant::Secondary
-                                } else {
-                                    BtnVariant::Primary
-                                },
-                            )
-                            .h(px(30.))
-                            .px(px(14.))
-                            .text_size(px(font::CAPTION))
-                            .when(must_resync, |el| el.opacity(0.55))
-                            .child(glyph_icon(glyph::CHECK, 12.))
-                            .child(if must_resync {
-                                "请先同步核对"
-                            } else {
-                                "保存"
-                            })
-                            .tooltip(|_, cx| {
-                                make_tooltip("保存修改", Some(crate::shortcuts::SAVE_EDITOR), cx)
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| this.save_editor(cx))),
+                            btn("sync-editor-draft", BtnVariant::Primary)
+                                .h(px(30.))
+                                .px(px(14.))
+                                .text_size(px(font::CAPTION))
+                                .when(!can_sync, |el| el.opacity(0.55))
+                                .child(glyph_icon(glyph::SYNC, 12.))
+                                .child("同步并保留草稿")
+                                .tooltip(|_, cx| {
+                                    make_tooltip("同步云端状态并保留当前编辑草稿", None, cx)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| this.resync_editor(cx))),
+                        )
+                    })
+                    .when(!previewing && !must_resync, |top| {
+                        top.child(
+                            btn("save-editor", BtnVariant::Primary)
+                                .h(px(30.))
+                                .px(px(14.))
+                                .text_size(px(font::CAPTION))
+                                .child(glyph_icon(glyph::CHECK, 12.))
+                                .child("保存")
+                                .tooltip(|_, cx| {
+                                    make_tooltip(
+                                        "保存修改",
+                                        Some(crate::shortcuts::SAVE_EDITOR),
+                                        cx,
+                                    )
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| this.save_editor(cx))),
                         )
                     }),
             )

@@ -23,7 +23,10 @@ pub(super) fn user_home_dir() -> Option<PathBuf> {
 
 /// Opens the staged unpacked extension, restoring it first if it is missing.
 pub fn open_staged_extension_directory() -> Result<(), String> {
-    let dir = extension::restage().map_err(|e| format!("无法释放浏览器扩展文件：{e}"))?;
+    let dir = extension::restage().map_err(|e| {
+        eprintln!("[bytewarden-bridge] restage extension failed: {e}");
+        "无法释放浏览器扩展文件，请检查应用数据目录权限后重试。".to_owned()
+    })?;
     open_directory_in_file_manager(&dir);
     Ok(())
 }
@@ -118,27 +121,43 @@ pub fn is_firefox_host_registered() -> bool {
 
 #[cfg(windows)]
 pub fn register_firefox_native_host() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
+    let exe = std::env::current_exe().map_err(|e| {
+        eprintln!("[bytewarden-bridge] current_exe failed: {e}");
+        "无法获取当前应用路径，请重试。".to_owned()
+    })?;
     let ff_manifest_path =
-        native_manifest_path().ok_or_else(|| "无法读取 USERPROFILE 目录".to_owned())?;
+        native_manifest_path().ok_or_else(|| "无法定位当前用户主目录。".to_owned())?;
     let cr_manifest_path =
-        chromium_native_manifest_path().ok_or_else(|| "无法读取 USERPROFILE 目录".to_owned())?;
+        chromium_native_manifest_path().ok_or_else(|| "无法定位当前用户主目录。".to_owned())?;
     if let Some(parent) = ff_manifest_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("无法创建清单目录：{e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            eprintln!("[bytewarden-bridge] create manifest dir failed: {e}");
+            "无法创建浏览器原生通信目录，请检查目录权限后重试。".to_owned()
+        })?;
     }
     let host_exe = create_or_update_native_host_binary(&exe, ff_manifest_path.parent().unwrap())?;
     // Best effort as before; the Settings page reports a failed release.
     let _ = extension::restage();
 
     let ff_manifest = build_firefox_host_manifest(&host_exe);
-    let ff_bytes = serde_json::to_vec_pretty(&ff_manifest).map_err(|e| e.to_string())?;
-    std::fs::write(&ff_manifest_path, ff_bytes)
-        .map_err(|e| format!("写入 Firefox 原生通信清单失败：{e}"))?;
+    let ff_bytes = serde_json::to_vec_pretty(&ff_manifest).map_err(|e| {
+        eprintln!("[bytewarden-bridge] serialize Firefox manifest failed: {e}");
+        "生成浏览器原生通信配置失败，请重试。".to_owned()
+    })?;
+    std::fs::write(&ff_manifest_path, ff_bytes).map_err(|e| {
+        eprintln!("[bytewarden-bridge] write Firefox manifest failed: {e}");
+        "写入 Firefox 原生通信清单失败，请检查目录权限后重试。".to_owned()
+    })?;
 
     let cr_manifest = build_chromium_host_manifest(&host_exe);
-    let cr_bytes = serde_json::to_vec_pretty(&cr_manifest).map_err(|e| e.to_string())?;
-    std::fs::write(&cr_manifest_path, cr_bytes)
-        .map_err(|e| format!("写入 Chromium 原生通信清单失败：{e}"))?;
+    let cr_bytes = serde_json::to_vec_pretty(&cr_manifest).map_err(|e| {
+        eprintln!("[bytewarden-bridge] serialize Chromium manifest failed: {e}");
+        "生成浏览器原生通信配置失败，请重试。".to_owned()
+    })?;
+    std::fs::write(&cr_manifest_path, cr_bytes).map_err(|e| {
+        eprintln!("[bytewarden-bridge] write Chromium manifest failed: {e}");
+        "写入 Chromium 原生通信清单失败，请检查目录权限后重试。".to_owned()
+    })?;
 
     win_pipe::write_firefox_registry_key(&ff_manifest_path)?;
     win_pipe::write_chromium_registry_keys(&cr_manifest_path)?;
@@ -147,27 +166,45 @@ pub fn register_firefox_native_host() -> Result<PathBuf, String> {
 
 #[cfg(unix)]
 pub fn register_firefox_native_host() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
-    let home = user_home_dir().ok_or_else(|| "无法读取 HOME 目录".to_owned())?;
+    let exe = std::env::current_exe().map_err(|e| {
+        eprintln!("[bytewarden-bridge] current_exe failed: {e}");
+        "无法获取当前应用路径，请重试。".to_owned()
+    })?;
+    let home = user_home_dir().ok_or_else(|| "无法定位当前用户主目录。".to_owned())?;
     let shim_dir = home.join(".bytewarden").join("native-messaging");
-    std::fs::create_dir_all(&shim_dir).map_err(|e| format!("无法创建宿主目录：{e}"))?;
+    std::fs::create_dir_all(&shim_dir).map_err(|e| {
+        eprintln!("[bytewarden-bridge] create shim dir failed: {e}");
+        "无法创建浏览器原生通信目录，请检查目录权限后重试。".to_owned()
+    })?;
     let host_exe = create_or_update_native_host_binary(&exe, &shim_dir)?;
     // Best effort as before; the Settings page reports a failed release.
     let _ = extension::restage();
 
-    let ff_bytes = serde_json::to_vec_pretty(&build_firefox_host_manifest(&host_exe))
-        .map_err(|e| e.to_string())?;
-    let cr_bytes = serde_json::to_vec_pretty(&build_chromium_host_manifest(&host_exe))
-        .map_err(|e| e.to_string())?;
+    let ff_bytes =
+        serde_json::to_vec_pretty(&build_firefox_host_manifest(&host_exe)).map_err(|e| {
+            eprintln!("[bytewarden-bridge] serialize Firefox manifest failed: {e}");
+            "生成浏览器原生通信配置失败，请重试。".to_owned()
+        })?;
+    let cr_bytes =
+        serde_json::to_vec_pretty(&build_chromium_host_manifest(&host_exe)).map_err(|e| {
+            eprintln!("[bytewarden-bridge] serialize Chromium manifest failed: {e}");
+            "生成浏览器原生通信配置失败，请重试。".to_owned()
+        })?;
 
     let primary_ff = home
         .join(".mozilla")
         .join("native-messaging-hosts")
         .join(format!("{NATIVE_HOST_NAME}.json"));
     if let Some(p) = primary_ff.parent() {
-        std::fs::create_dir_all(p).map_err(|e| format!("创建 Mozilla 清单目录失败：{e}"))?;
+        std::fs::create_dir_all(p).map_err(|e| {
+            eprintln!("[bytewarden-bridge] create Mozilla manifest dir failed: {e}");
+            "无法创建 Firefox 清单目录，请检查目录权限后重试。".to_owned()
+        })?;
     }
-    std::fs::write(&primary_ff, &ff_bytes).map_err(|e| format!("写入 Firefox 清单失败：{e}"))?;
+    std::fs::write(&primary_ff, &ff_bytes).map_err(|e| {
+        eprintln!("[bytewarden-bridge] write Firefox manifest failed: {e}");
+        "写入 Firefox 原生通信清单失败，请检查目录权限后重试。".to_owned()
+    })?;
 
     let librewolf_root = home.join(".librewolf");
     if librewolf_root.is_dir() {
@@ -217,8 +254,10 @@ fn create_or_update_native_host_binary(
         let _ = std::fs::remove_file(&host_exe);
         // Try zero-disk-space hard link first, falling back to file copy across drives.
         if std::fs::hard_link(current_exe, &host_exe).is_err() {
-            std::fs::copy(current_exe, &host_exe)
-                .map_err(|e| format!("创建原生通信宿主程序失败：{e}"))?;
+            std::fs::copy(current_exe, &host_exe).map_err(|e| {
+                eprintln!("[bytewarden-bridge] copy native host binary failed: {e}");
+                "无法创建原生通信宿主程序，请检查磁盘空间和目录权限后重试。".to_owned()
+            })?;
         }
         #[cfg(unix)]
         {

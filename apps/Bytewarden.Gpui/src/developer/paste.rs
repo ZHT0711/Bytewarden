@@ -199,7 +199,7 @@ impl VaultPreview {
         let source = match source {
             Ok(source) => source,
             Err(message) => {
-                self.client.notice = message;
+                self.client.notice = message.into();
                 cx.notify();
                 return;
             }
@@ -364,7 +364,8 @@ impl VaultPreview {
                 preview.clear_inputs(cx);
                 editor.name.read(cx).focus(window);
                 self.client.notice =
-                    format!("新增 {added} 项，填入 {filled} 个空字段。值已隐藏，保存后生效。");
+                    format!("新增 {added} 项，填入 {filled} 个空字段。值已隐藏，保存后生效。")
+                        .into();
             }
         }
         cx.notify();
