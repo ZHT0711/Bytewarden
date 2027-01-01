@@ -1554,11 +1554,16 @@ impl VaultPreview {
                             this.apply_snapshot(state, cx);
                             this.session_notice();
                             if let Some(error) = sync_error {
-                                this.client.notice =
-                                    format!("已登录，但同步未完成。{}", status_text(&error));
+                                this.set_notice(
+                                    Notice::warning(format!(
+                                        "已登录，但同步未完成。{}",
+                                        status_text(&error)
+                                    ))
+                                    .with_action(NoticeAction::Sync),
+                                );
                             }
                         } else if let Some((Err(e), _)) = state {
-                            this.client.notice = status_text(&e);
+                            this.set_error_notice(&e);
                         }
                     }
                     Ok(status) => {
@@ -1573,7 +1578,7 @@ impl VaultPreview {
                         }
                     }
                     Err(e) => {
-                        this.client.notice = status_text(&e);
+                        this.set_error_notice(&e);
                         this.ui.trigger_auth_shake(this.animate);
                     }
                 }
@@ -1610,7 +1615,7 @@ impl VaultPreview {
                             "请在另一台已登录设备上核对以下指纹词组并批准登录请求。".into();
                     }
                     Err(e) => {
-                        this.client.notice = status_text(&e);
+                        this.set_error_notice(&e);
                         this.ui.trigger_auth_shake(this.animate);
                     }
                 }
@@ -1653,8 +1658,13 @@ impl VaultPreview {
                             this.apply_snapshot(state, cx);
                             this.session_notice();
                             if let Some(error) = sync_error {
-                                this.client.notice =
-                                    format!("已登录，但同步未完成。{}", status_text(&error));
+                                this.set_notice(
+                                    Notice::warning(format!(
+                                        "已登录，但同步未完成。{}",
+                                        status_text(&error)
+                                    ))
+                                    .with_action(NoticeAction::Sync),
+                                );
                             }
                         }
                     }
@@ -1664,7 +1674,7 @@ impl VaultPreview {
                         this.ui.trigger_auth_shake(this.animate);
                     }
                     Err(e) => {
-                        this.client.notice = status_text(&e);
+                        this.set_error_notice(&e);
                         this.ui.trigger_auth_shake(this.animate);
                     }
                 }
@@ -1734,13 +1744,18 @@ impl VaultPreview {
                             this.apply_snapshot(state, cx);
                             this.session_notice();
                             if let Some(error) = sync_error {
-                                this.client.notice =
-                                    format!("已登录，但同步未完成。{}", status_text(&error));
+                                this.set_notice(
+                                    Notice::warning(format!(
+                                        "已登录，但同步未完成。{}",
+                                        status_text(&error)
+                                    ))
+                                    .with_action(NoticeAction::Sync),
+                                );
                             }
                         }
                     }
                     Err(e) => {
-                        this.client.notice = status_text(&e);
+                        this.set_error_notice(&e);
                         this.ui.trigger_auth_shake(this.animate);
                     }
                 }

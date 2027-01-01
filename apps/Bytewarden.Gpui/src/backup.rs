@@ -217,16 +217,16 @@ impl VaultPreview {
             move || request.preview_import(&account, &preview_path, Some(format), &protection),
             move |this, result, cx| match result {
                 Ok(preview) => {
-                    this.client.notice = format!(
+                    this.set_notice(crate::client::Notice::info(format!(
                         "预览完成：将导入 {} 个条目、{} 个文件夹（跳过 {} 项）。确认无误后点击「确认导入」。",
                         preview.items, preview.folders, preview.skipped_records
-                    );
+                    )));
                     this.backup.pending_preview = Some((path, preview));
                     cx.notify();
                 }
                 Err(e) => {
                     this.backup.pending_preview = None;
-                    this.client.notice = crate::client::status_text(&e);
+                    this.set_error_notice(&e);
                     cx.notify();
                 }
             },
