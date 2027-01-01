@@ -887,7 +887,7 @@ impl VaultPreview {
                 self.generator.error = None;
             }
             Err(err) => {
-                self.client.notice = crate::client::status_text(&err);
+                self.set_error_notice(&err);
             }
         }
         cx.notify();
