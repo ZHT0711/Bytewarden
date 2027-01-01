@@ -5,7 +5,10 @@ use std::{
     cell::RefCell,
     ffi::c_void,
     ptr,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering, fence},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicU32, AtomicU64, Ordering, fence},
+    },
 };
 
 use gpui::WindowAppearance;
@@ -16,7 +19,15 @@ use super::{AccentCache, Accents};
 const UI_SETTINGS_3: GUID = GUID::from_u128(0x03021be4_5254_4781_8194_5168f7d06d7b);
 const COLOR_HANDLER: GUID = GUID::from_u128(0x2dbdba9d_20da_519d_9078_09f835bc5bc7);
 const AGILE_OBJECT: GUID = GUID::from_u128(0x94ea2b94_e9cc_49e0_c0ff_ee64ca8f5b90);
+const RPC_E_CHANGED_MODE: i32 = 0x80010106u32 as i32;
 static REVISION: AtomicU64 = AtomicU64::new(0);
+// Serialize UISettings activation/subscription/teardown across threads so
+// Windows.UI.dll's internal ColorValuesChanged listener is never raced.
+static UI_SETTINGS_LOCK: Mutex<()> = Mutex::new(());
+
+fn ui_settings_lock() -> MutexGuard<'static, ()> {
+    UI_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[link(name = "runtimeobject")]
 unsafe extern "system" {
@@ -55,8 +66,10 @@ struct SettingsVtable {
 // Only the delegate's atomic revision counter is touched by a WinRT worker thread.
 struct Settings {
     interface: *mut c_void,
-    cookie: Option<i64>,
+    subscription: Result<i64, i32>,
     initialized: bool,
+    #[cfg(test)]
+    init_hr: i32,
 }
 
 impl Settings {
@@ -64,13 +77,15 @@ impl Settings {
         // GPUI already calls OleInitialize (STA). Balance our own successful
         // RoInitialize, including S_FALSE. An existing MTA is also usable.
         let initialized = unsafe { RoInitialize(0) };
-        if initialized < 0 && initialized != 0x80010106u32 as i32 {
+        if initialized < 0 && initialized != RPC_E_CHANGED_MODE {
             return None;
         }
         let mut settings = Self {
             interface: ptr::null_mut(),
-            cookie: None,
+            subscription: Err(0),
             initialized: initialized >= 0,
+            #[cfg(test)]
+            init_hr: initialized,
         };
         let name = "Windows.UI.ViewManagement.UISettings";
         let mut utf16 = [0u16; 64];
@@ -82,33 +97,43 @@ impl Settings {
         if unsafe { WindowsCreateString(utf16.as_ptr(), name.len() as u32, &mut class) } < 0 {
             return None;
         }
-        let mut instance = ptr::null_mut();
-        let activated = unsafe { RoActivateInstance(class, &mut instance) };
-        unsafe { WindowsDeleteString(class) };
-        if activated < 0 || instance.is_null() {
-            return None;
+        {
+            let _guard = ui_settings_lock();
+            let mut instance = ptr::null_mut();
+            let activated = unsafe { RoActivateInstance(class, &mut instance) };
+            unsafe { WindowsDeleteString(class) };
+            if activated >= 0 && !instance.is_null() {
+                // RoActivateInstance returns IInspectable; its first three slots are IUnknown.
+                let base = unsafe { &**(instance as *const *const IUnknown_Vtbl) };
+                let queried = unsafe {
+                    (base.QueryInterface)(instance, &UI_SETTINGS_3, &mut settings.interface)
+                };
+                unsafe { (base.Release)(instance) };
+                if queried < 0 {
+                    settings.interface = ptr::null_mut();
+                }
+            }
+            if !settings.interface.is_null() {
+                let handler = Box::into_raw(Box::new(ColorChanged {
+                    vtable: &HANDLER_VTABLE,
+                    references: AtomicU32::new(1),
+                }));
+                let mut cookie = 0;
+                // WinRT retains the delegate on success. Release our construction reference
+                // on both paths; subscription removal releases WinRT's reference at shutdown.
+                let subscribed = unsafe {
+                    (settings.vtable().add_changed)(settings.interface, handler.cast(), &mut cookie)
+                };
+                unsafe { release(handler.cast()) };
+                settings.subscription = if subscribed >= 0 {
+                    Ok(cookie)
+                } else {
+                    Err(subscribed)
+                };
+            }
         }
-        // RoActivateInstance returns IInspectable; its first three slots are IUnknown.
-        let base = unsafe { &**(instance as *const *const IUnknown_Vtbl) };
-        let queried =
-            unsafe { (base.QueryInterface)(instance, &UI_SETTINGS_3, &mut settings.interface) };
-        unsafe { (base.Release)(instance) };
-        if queried < 0 || settings.interface.is_null() {
+        if settings.interface.is_null() {
             return None;
-        }
-        let handler = Box::into_raw(Box::new(ColorChanged {
-            vtable: &HANDLER_VTABLE,
-            references: AtomicU32::new(1),
-        }));
-        let mut cookie = 0;
-        // WinRT retains the delegate on success. Release our construction reference
-        // on both paths; subscription removal releases WinRT's reference at shutdown.
-        let subscribed = unsafe {
-            (settings.vtable().add_changed)(settings.interface, handler.cast(), &mut cookie)
-        };
-        unsafe { release(handler.cast()) };
-        if subscribed >= 0 {
-            settings.cookie = Some(cookie);
         }
         Some(settings)
     }
@@ -139,8 +164,9 @@ impl Settings {
 impl Drop for Settings {
     fn drop(&mut self) {
         if !self.interface.is_null() {
+            let _guard = ui_settings_lock();
             let vtable = self.vtable();
-            if let Some(cookie) = self.cookie {
+            if let Ok(cookie) = self.subscription {
                 unsafe { (vtable.remove_changed)(self.interface, cookie) };
             }
             unsafe { (vtable.base.base.Release)(self.interface) };
@@ -263,10 +289,25 @@ mod tests {
 
     #[test]
     fn documented_uisettings_api_reads_opaque_colors_and_subscribes() {
-        let settings = Settings::new().expect("Windows UISettings activation");
-        assert!(settings.cookie.is_some(), "ColorValuesChanged subscription");
-        let accents = settings.accents().expect("opaque Windows accent shades");
-        eprintln!("Windows UISettings accent shades: {accents:06x?}");
+        // Run on a fresh dedicated thread so RoInitialize(0) always enters a clean
+        // STA apartment unaffected by any COM mode on the test runner's thread.
+        let handle = std::thread::Builder::new()
+            .name("uisettings-sta-test".to_string())
+            .spawn(|| {
+                let settings = Settings::new().expect("Windows UISettings activation");
+                if let Err(hr) = settings.subscription {
+                    panic!(
+                        "ColorValuesChanged subscription failed: HRESULT 0x{:08x} (RoInitialize=0x{:08x})",
+                        hr as u32, settings.init_hr as u32
+                    );
+                }
+                let accents = settings.accents().expect("opaque Windows accent shades");
+                eprintln!("Windows UISettings accent shades: {accents:06x?}");
+            })
+            .expect("spawn dedicated STA thread for UISettings test");
+        if let Err(payload) = handle.join() {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     #[test]

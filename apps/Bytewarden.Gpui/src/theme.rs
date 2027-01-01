@@ -466,7 +466,9 @@ pub fn apply(theme: Theme, window: &Window) {
     let appearance = window.appearance();
     let dark = theme.dark(appearance);
     #[cfg(windows)]
-    let accents = if theme == Theme::System {
+    let accents = if theme == Theme::System
+        && raw_window_handle::HasWindowHandle::window_handle(window).is_ok()
+    {
         windows::accents(appearance)
     } else {
         Accents::FALLBACK
