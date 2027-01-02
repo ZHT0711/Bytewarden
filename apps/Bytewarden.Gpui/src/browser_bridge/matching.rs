@@ -211,10 +211,82 @@ pub(super) fn single_login<'a>(items: &'a [Item], page: &str) -> Option<&'a Item
     (!item.reprompt && candidates.next().is_none()).then_some(item)
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
 pub(super) fn secure_page_host(page: &str) -> Option<String> {
     let (scheme, rest) = page.split_once("://")?;
-    if !scheme.eq_ignore_ascii_case("https") || rest.split(['/', '?', '#']).next()?.contains('@') {
+    if rest.split(['/', '?', '#']).next()?.contains('@') {
         return None;
     }
-    extract_url_host(page)
+    let host = extract_url_host(page)?;
+    if scheme.eq_ignore_ascii_case("https")
+        || (scheme.eq_ignore_ascii_case("http") && is_loopback_host(&host))
+    {
+        Some(host)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secure_page_host_allows_https_and_loopback_http_only() {
+        assert_eq!(
+            secure_page_host("https://login.example:8443/").as_deref(),
+            Some("login.example")
+        );
+        assert_eq!(
+            secure_page_host("http://localhost/login").as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(
+            secure_page_host("HTTP://LOCALHOST:3000/login").as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(
+            secure_page_host("http://127.0.0.1:8080/login").as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            secure_page_host("http://[::1]:5173/login").as_deref(),
+            Some("::1")
+        );
+
+        for blocked in [
+            "http://example.com/login",
+            "http://localhost.evil.com/login",
+            "http://127.0.0.2/login",
+            "http://127.0.0.1.evil.com/login",
+            "http://user@localhost/login",
+            "http://user:pass@127.0.0.1:8080/login",
+            "http://user@[::1]:8080/login",
+            "https://user@login.example/",
+            "about:blank",
+            "file:///etc/passwd",
+            "localhost",
+        ] {
+            assert_eq!(secure_page_host(blocked), None, "should reject {blocked}");
+        }
+    }
+
+    #[test]
+    fn loopback_domain_match_score_only_matches_exact_loopback_host() {
+        assert_eq!(domain_match_score("localhost", "localhost", false), 100);
+        assert_eq!(
+            domain_match_score("localhost", "http://localhost:3000", true),
+            105
+        );
+        assert_eq!(
+            domain_match_score("127.0.0.1", "http://127.0.0.1:8080", false),
+            100
+        );
+        assert_eq!(domain_match_score("::1", "http://[::1]:5173", false), 100);
+        assert_eq!(domain_match_score("localhost", "127.0.0.1", false), 0);
+        assert_eq!(domain_match_score("localhost", "example.com", false), 0);
+    }
 }

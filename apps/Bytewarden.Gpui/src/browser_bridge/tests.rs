@@ -222,6 +222,7 @@ fn test_login(id: &str, name: &str, subtitle: &str, host: Option<&str>, favorite
         revision_date: "2026-11-25T00:00:00Z".into(),
         website_host: host.map(str::to_owned),
         has_passkey: false,
+        has_totp: false,
     }
 }
 

@@ -33,8 +33,17 @@
   let fillPermit = null;
   window.addEventListener("pagehide", () => { fillPermit = null; });
 
+  function isLoopbackHost(hostname) {
+    const h = String(hostname || "").toLowerCase();
+    return h === "localhost" || h === "127.0.0.1" || h === "[::1]" || h === "::1";
+  }
+
+  function isSafeAutofillOrigin(protocol, hostname) {
+    return protocol === "https:" || (protocol === "http:" && isLoopbackHost(hostname));
+  }
+
   function safeFillPage() {
-    if (location.protocol !== "https:" || globalThis.origin !== location.origin || document.hidden) return false;
+    if (!isSafeAutofillOrigin(location.protocol, location.hostname) || globalThis.origin !== location.origin || document.hidden) return false;
     try {
       for (let frame = window; frame !== window.top; frame = frame.parent) {
         if (frame.parent.location.origin !== location.origin) return false;

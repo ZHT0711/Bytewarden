@@ -493,6 +493,28 @@ fn browser_release_requires_https_and_respects_narrower_rules() {
     ] {
         assert_eq!(check(saved, 0, url), Foreign);
     }
+
+    // Loopback HTTP origins are allowed when scheme and origin match explicitly.
+    for (saved, page) in [
+        ("http://localhost:3000/login", "http://localhost:3000/app"),
+        ("http://127.0.0.1:8080/login", "http://127.0.0.1:8080/"),
+        ("http://[::1]:5173/login", "http://[::1]:5173/auth"),
+    ] {
+        assert_eq!(check(saved, 0, page), Belongs, "{saved} -> {page}");
+    }
+    assert_eq!(
+        check("https://localhost:3000/login", 0, "http://localhost:3000/"),
+        Foreign
+    );
+    assert_eq!(
+        browser_site_for_uris("http://localhost.evil.com/", &[]),
+        Foreign
+    );
+    assert_eq!(browser_site_for_uris("http://127.0.0.2/", &[]), Foreign);
+    assert_eq!(
+        browser_site_for_uris("http://user@localhost:3000/", &[]),
+        Foreign
+    );
 }
 
 #[test]

@@ -41,35 +41,36 @@
       </div>
     </header>
 
-    <!-- Offline / Unregistered / Disabled State -->
-    <section id="view-offline" class="state-card hidden">
-      <svg class="state-icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4M8 21h8M7.5 10.5h9"/></svg>
-      <h2 id="offline-title">桌面端尚未运行</h2>
-      <p id="offline-desc">浏览器扩展不常驻任何密码库副本，所有加解密均由轻量级原生桌面端实时完成。</p>
-      <button id="btn-launch-desktop" type="button" class="primary-btn">启动 Bytewarden 桌面端</button>
-      <button id="btn-open-desktop-settings" type="button" class="primary-btn hidden">打开 Bytewarden 桌面端</button>
-    </section>
+    <main class="popup-main">
+      <!-- Offline / Unregistered / Disabled State -->
+      <section id="view-offline" class="state-card hidden">
+        <svg class="state-icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4M8 21h8M7.5 10.5h9"/></svg>
+        <h2 id="offline-title">桌面端尚未运行</h2>
+        <p id="offline-desc">浏览器扩展不常驻任何密码库副本，所有加解密均由轻量级原生桌面端实时完成。</p>
+        <button id="btn-launch-desktop" type="button" class="primary-btn">启动 Bytewarden 桌面端</button>
+        <button id="btn-open-desktop-settings" type="button" class="primary-btn hidden">打开 Bytewarden 桌面端</button>
+      </section>
 
-    <!-- Locked / SignedOut State -->
-    <section id="view-locked" class="state-card hidden">
-      <svg class="state-icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 14v3"/></svg>
-      <h2 id="locked-title">保险库已锁定</h2>
-      <p id="locked-desc">解锁桌面端后即可在浏览器一键自动填充与搜索。</p>
+      <!-- Locked / SignedOut State -->
+      <section id="view-locked" class="state-card hidden">
+        <svg class="state-icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 14v3"/></svg>
+        <h2 id="locked-title">保险库已锁定</h2>
+        <p id="locked-desc">解锁桌面端后即可在浏览器一键自动填充与搜索。</p>
 
-      <div id="pin-unlock-box" class="pin-box hidden">
-        <input id="pin-unlock-input" aria-label="本地 PIN 码" type="password" placeholder="输入本地 PIN 码快速解锁…" autocomplete="off" />
-        <button id="btn-pin-unlock" class="primary-btn" type="button">PIN 解锁</button>
-      </div>
-      <div id="pin-unlock-error" class="field-error pin-error hidden" role="alert"></div>
+        <div id="pin-unlock-box" class="pin-box hidden">
+          <input id="pin-unlock-input" aria-label="本地 PIN 码" type="password" placeholder="输入本地 PIN 码快速解锁…" autocomplete="off" />
+          <button id="btn-pin-unlock" class="primary-btn" type="button">PIN 解锁</button>
+        </div>
+        <div id="pin-unlock-error" class="field-error pin-error hidden" role="alert"></div>
 
-      <div class="btn-stack">
-        <button id="btn-hello-unlock" type="button" class="primary-btn hidden">系统生物识别 / Hello 解锁</button>
-        <button id="btn-open-desktop-unlock" type="button" class="secondary-btn">在桌面端输入主密码</button>
-      </div>
-    </section>
+        <div class="btn-stack">
+          <button id="btn-hello-unlock" type="button" class="primary-btn hidden">系统生物识别 / Hello 解锁</button>
+          <button id="btn-open-desktop-unlock" type="button" class="secondary-btn">在桌面端输入主密码</button>
+        </div>
+      </section>
 
-    <!-- Unlocked Workspace -->
-    <main id="view-unlocked" class="workspace hidden">
+      <!-- Unlocked Workspace -->
+      <div id="view-unlocked" class="workspace hidden">
       <div id="workspace-bar" class="workspace-bar">
         <div id="search-wrap" class="search-wrap">
           <svg aria-hidden="true" class="search-icon" viewBox="0 0 16 16" fill="none"><circle cx="7.2" cy="7.2" r="4.6" stroke="currentColor" stroke-width="1.4"/><path d="M10.7 10.7L13.6 13.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
@@ -112,6 +113,12 @@
           </div>
 
           <div id="vault-empty" class="empty-hint hidden">没有找到匹配的登录项</div>
+        </div>
+        <div class="vault-pref-bar">
+          <label class="row-toggle pref-toggle" for="pref-auto-copy-totp">
+            <span>填充时自动复制 TOTP</span>
+            <input id="pref-auto-copy-totp" type="checkbox" />
+          </label>
         </div>
       </section>
 
@@ -202,10 +209,11 @@
           </div>
         </div>
       </section>
+      </div>
     </main>
 
     <footer class="footer">
-      <span id="fill-scope">仅在当前 HTTPS 页面填充</span>
+      <span id="fill-scope">仅在当前 HTTPS 或本地回环页面填充</span>
       <span id="version"></span>
     </footer>
     <div id="toast" role="status" aria-live="polite" aria-atomic="true" class="toast"></div>

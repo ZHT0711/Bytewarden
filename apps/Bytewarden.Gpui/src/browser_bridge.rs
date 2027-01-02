@@ -86,6 +86,7 @@ pub struct BridgeItemSummary {
     pub host: Option<String>,
     pub favorite: bool,
     pub reprompt: bool,
+    pub has_totp: bool,
 }
 
 impl BridgeItemSummary {
@@ -97,6 +98,7 @@ impl BridgeItemSummary {
             host: item.website_host.clone(),
             favorite: item.favorite,
             reprompt: item.reprompt,
+            has_totp: item.has_totp,
         }
     }
 }

@@ -258,9 +258,40 @@ function webOrigin(rawUrl) {
   }
 }
 
+function isLoopbackHost(hostname) {
+  const h = String(hostname || "").toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "[::1]" || h === "::1";
+}
+
+function isSafeAutofillUrl(rawUrl) {
+  try {
+    const url = new URL(rawUrl);
+    if (url.username || url.password) return false;
+    return url.protocol === "https:" || (url.protocol === "http:" && isLoopbackHost(url.hostname));
+  } catch {
+    return false;
+  }
+}
+
+async function isAutoCopyTotpEnabled() {
+  try {
+    if (!browser.storage?.local?.get) return false;
+    const prefs = await Promise.resolve(browser.storage.local.get("autoCopyTotp"));
+    return Boolean(prefs && prefs.autoCopyTotp === true);
+  } catch {
+    return false;
+  }
+}
+
+async function copySecretInBackground(secret, generation = bridgeGeneration) {
+  if (!secret || !bridgeScopeIsCurrent(generation)) return false;
+  const nativeCopy = await sendNative("copy_clipboard", { text: secret }, 2500).catch(() => null);
+  return bridgeScopeIsCurrent(generation) && !!(nativeCopy && nativeCopy.ok);
+}
+
 async function prepareFill(tabId, frameId, expectedUrl) {
   const expectedOrigin = webOrigin(expectedUrl);
-  if (!expectedOrigin.startsWith("https://")) return null;
+  if (!expectedOrigin || !isSafeAutofillUrl(expectedUrl)) return null;
   const opts = { frameId: Number.isInteger(frameId) && frameId >= 0 ? frameId : 0 };
   const ready = await browser.tabs.sendMessage(tabId, {
     type: "bw:prepare_fill", expectedOrigin, expectedUrl,
@@ -274,7 +305,7 @@ async function fillCredentialsInTab(tabId, frameId, itemId, tabUrl, prepared, he
   const target = prepared || await prepareFill(tabId, frameId, tabUrl);
   if (!bridgeScopeIsCurrent(generation)) return { ok: false, error: "sessionChanged" };
   if (!target) {
-    return { ok: false, message: "请在原 HTTPS 页面或同源框架中重新发起填充" };
+    return { ok: false, message: "请在原 HTTPS 或本地回环页面及同源框架中重新发起填充" };
   }
   const { expectedOrigin, opts, ticket } = target;
   const res = await sendNative("get_credentials", {
@@ -305,7 +336,14 @@ async function fillCredentialsInTab(tabId, frameId, itemId, tabUrl, prepared, he
   if (!bridgeScopeIsCurrent(generation)) return { ok: false, error: "sessionChanged" };
   if (!filled || !filled.ok) return { ok: false, message: "目标页面已变更或无法填充" };
 
-  return { ok: true, data: { totpCopied: false } };
+  let totpCopied = false;
+  if (totp && await isAutoCopyTotpEnabled()) {
+    if (!bridgeScopeIsCurrent(generation)) return { ok: false, error: "sessionChanged" };
+    totpCopied = await copySecretInBackground(totp, generation);
+    if (!bridgeScopeIsCurrent(generation)) return { ok: false, error: "sessionChanged" };
+  }
+
+  return { ok: true, data: { totpCopied } };
 }
 
 async function fillProfileInTab(tabId, frameId, itemId, tabUrl) {
@@ -313,7 +351,7 @@ async function fillProfileInTab(tabId, frameId, itemId, tabUrl) {
   const target = await prepareFill(tabId, frameId, tabUrl);
   if (!bridgeScopeIsCurrent(generation)) return { ok: false, error: "sessionChanged" };
   if (!target) {
-    return { ok: false, message: "请在原 HTTPS 页面或同源框架中重新发起填充" };
+    return { ok: false, message: "请在原 HTTPS 或本地回环页面及同源框架中重新发起填充" };
   }
   const { expectedOrigin, opts, ticket } = target;
   const res = await sendNative("get_autofill_profile", {
@@ -422,7 +460,7 @@ browser.contextMenus.onClicked.addListener(async (info, tab) => {
     const generation = bridgeGeneration;
     const target = await prepareFill(tab.id, info.frameId, info.frameUrl || tab.url || "");
     if (!target) {
-      await notifyTabError(tab.id, info.frameId, "仅支持在 HTTPS 页面或同源框架中填入密码");
+      await notifyTabError(tab.id, info.frameId, "仅支持在 HTTPS 或本地回环页面及同源框架中填入密码");
       return;
     }
     if (!bridgeScopeIsCurrent(generation, false)) {
@@ -473,7 +511,7 @@ async function quickFill(tabId, frameId, url) {
   let generation = bridgeGeneration;
   const target = await prepareFill(tabId, frameId, url);
   if (!target) {
-    await notifyTabError(tabId, frameId, "仅支持在 HTTPS 页面或同源框架中自动填充");
+    await notifyTabError(tabId, frameId, "仅支持在 HTTPS 或本地回环页面及同源框架中自动填充");
     return;
   }
   if (!bridgeScopeIsCurrent(generation, false)) {
