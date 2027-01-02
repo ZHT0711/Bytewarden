@@ -869,6 +869,9 @@ mod tests {
 
     #[test]
     fn loopback_callback_terminates_cleanly_on_request_cancellation() {
+        let _guard = super::super::AUTH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

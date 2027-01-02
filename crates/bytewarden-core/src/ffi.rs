@@ -3741,8 +3741,8 @@ mod tests {
         );
 
         crate::auth_request::cancel(request_id);
-        let _ = release_tx.send(());
         let status = login_thread.join().unwrap();
+        let _ = release_tx.send(());
         let _ = server_thread.join();
         assert_eq!(status, super::AUTH_CANCELLED);
     }
