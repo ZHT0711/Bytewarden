@@ -403,7 +403,7 @@ impl VaultPreview {
                             div()
                                 .text_size(px(font::CAPTION))
                                 .text_color(hex(pal.text_secondary))
-                                .child("建议用密码保护 ZIP（含附件）或密码保护 JSON，保存前会解密核对内容。JSON/CSV 不含附件文件，ZIP 包含个人附件；均不含组织保险库和回收站。请单独保管文件密码并定期验证恢复。"),
+                                .child("建议优先使用密码保护 JSON（强 KDF）；需要同时备份个人附件时可选密码保护 ZIP。保存前会解密核对内容。JSON/CSV 不含附件文件，ZIP 包含个人附件；均不含组织保险库和回收站。请单独保管文件密码并定期验证恢复。"),
                         )
                         .child(
                             div().flex().flex_wrap().gap(px(6.)).children(
@@ -582,6 +582,12 @@ impl VaultPreview {
                                 )
                             },
                         )
+                        .when(mode == Mode::Export(ExportFormat::PasswordZip), |el| {
+                            el.child(info_bar(
+                                ToastKind::Warning,
+                                "安全提示：密码保护 ZIP 为兼容标准解压工具使用 WinZip AE-2（AES-256 + PBKDF2-HMAC-SHA1 1,000 次迭代），密钥派生强度显著弱于密码保护 JSON（600,000 次 PBKDF2-SHA256），且 ZIP 目录中的附件文件名以明文存储。请务必使用高强度随机密码；如无需导出附件，建议改用「密码保护 JSON」。",
+                            ))
+                        })
                         .when(plaintext(mode), |el| {
                             el.child(info_bar(
                                 ToastKind::Warning,

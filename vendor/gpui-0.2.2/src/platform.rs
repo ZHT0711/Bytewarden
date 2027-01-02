@@ -1518,6 +1518,10 @@ pub enum ClipboardEntry {
 }
 
 impl ClipboardItem {
+    /// Metadata prefix indicating the clipboard entry contains a concealed secret
+    /// (for example a password or OTP code) that clipboard managers should ignore.
+    pub const CONCEALED_METADATA_PREFIX: &'static str = "bytewarden:concealed:";
+
     /// Create a new ClipboardItem::String with no associated metadata
     pub fn new_string(text: String) -> Self {
         Self {
@@ -1576,6 +1580,14 @@ impl ClipboardItem {
             }
             _ => None,
         }
+    }
+
+    /// Returns true if any string entry in this item is tagged as concealed.
+    pub fn is_concealed(&self) -> bool {
+        self.entries.iter().any(|entry| match entry {
+            ClipboardEntry::String(clipboard_string) => clipboard_string.is_concealed(),
+            ClipboardEntry::Image(_) => false,
+        })
     }
 
     /// Get the item's entries
@@ -1845,6 +1857,13 @@ impl ClipboardString {
         self.metadata
             .as_ref()
             .and_then(|m| serde_json::from_str(m).ok())
+    }
+
+    /// Returns true if this string entry is tagged as a concealed secret.
+    pub fn is_concealed(&self) -> bool {
+        self.metadata
+            .as_deref()
+            .is_some_and(|meta| meta.starts_with(ClipboardItem::CONCEALED_METADATA_PREFIX))
     }
 
     #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]

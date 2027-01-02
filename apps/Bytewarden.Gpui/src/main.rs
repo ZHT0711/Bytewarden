@@ -29,6 +29,8 @@ mod totp_qr;
 mod tray;
 mod ui;
 mod vault_list;
+#[cfg(any(windows, test))]
+mod win_icon;
 #[cfg(all(test, feature = "test-support"))]
 mod workflow_tests;
 

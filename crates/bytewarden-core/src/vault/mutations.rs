@@ -228,14 +228,14 @@ impl VaultCache {
             "trash" => client
                 .vault()
                 .ciphers()
-                .soft_delete_many(ids, None)
+                .soft_delete_many(ids.clone(), None)
                 .await
                 .map_err(|_| self.uncertain())?,
             "restore" => {
                 client
                     .vault()
                     .ciphers()
-                    .restore_many(ids)
+                    .restore_many(ids.clone())
                     .await
                     .map_err(|_| self.uncertain())?;
                 for previous in &previous_ciphers {
@@ -245,17 +245,94 @@ impl VaultCache {
             "delete" => client
                 .vault()
                 .ciphers()
-                .delete_many(ids, None)
+                .delete_many(ids.clone(), None)
                 .await
                 .map_err(|_| self.uncertain())?,
             _ => unreachable!(),
         }
-        self.rebuild_overview(client)
+        if !self.has_overview() {
+            return Err(self.uncertain());
+        }
+        if action == "delete" {
+            for id in &selected {
+                if self
+                    .ciphers
+                    .find(id)
+                    .map_err(|_| self.uncertain())?
+                    .is_some()
+                {
+                    return Err(self.uncertain());
+                }
+            }
+            for id in &selected {
+                self.decryption_failures.remove(id);
+            }
+            let failures = self.base_failures + self.decryption_failures.len();
+            self.with_overview_mut(|overview| {
+                overview.items.retain(|item| !selected.contains(&item.id));
+                overview.failures = failures;
+            })?;
+            self.write_started = false;
+            return Ok(VaultMutationResult::from_delta(
+                VaultMutationDelta {
+                    remove_item_ids: selected.into_iter().collect(),
+                    failures,
+                    ..Default::default()
+                },
+                None,
+            ));
+        }
+
+        let mut updated_ciphers = Vec::with_capacity(ids.len());
+        for id in &ids {
+            updated_ciphers.push(
+                self.find_cipher(&id.to_string())
+                    .map_err(|_| self.uncertain())?,
+            );
+        }
+        let (projected, proj_failures) = Self::project_ciphers(client, updated_ciphers)
             .await
             .map_err(|_| self.uncertain())?;
+        if !proj_failures.is_empty() || projected.len() != ids.len() {
+            return Err(self.uncertain());
+        }
+        for id in &selected {
+            self.decryption_failures.remove(id);
+        }
+        let failures = self.base_failures + self.decryption_failures.len();
+        let upsert_items = projected.clone();
+        let mut by_id: HashMap<String, VaultItem> = projected
+            .into_iter()
+            .map(|item| (item.id.clone(), item))
+            .collect();
+        self.with_overview_mut(|overview| {
+            let mut needs_sort = false;
+            for item in &mut overview.items {
+                if let Some(updated) = by_id.remove(&item.id) {
+                    if item.name != updated.name {
+                        needs_sort = true;
+                    }
+                    *item = updated;
+                }
+            }
+            if !by_id.is_empty() {
+                overview.items.extend(by_id.into_values());
+                needs_sort = true;
+            }
+            if needs_sort {
+                overview
+                    .items
+                    .sort_by_cached_key(|item| item.name.to_lowercase());
+            }
+            overview.failures = failures;
+        })?;
         self.write_started = false;
-        Ok(VaultMutationResult::from_overview(
-            self.with_overview(Clone::clone)?,
+        Ok(VaultMutationResult::from_delta(
+            VaultMutationDelta {
+                upsert_items,
+                failures,
+                ..Default::default()
+            },
             None,
         ))
     }

@@ -18,6 +18,7 @@ use crate::{
 /// Text mime types that we'll offer to other programs.
 pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
     ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+pub(crate) const PASSWORD_MANAGER_HINT_MIME_TYPE: &str = "x-kde-passwordManagerHint";
 pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
 
 /// Text mime types that we'll accept from other programs.
@@ -161,6 +162,14 @@ impl Clipboard {
         self.contents = Some(item);
     }
 
+    pub fn clear(&mut self) {
+        self.contents = None;
+    }
+
+    pub fn flush(&self) {
+        let _ = self.connection.flush();
+    }
+
     pub fn set_primary(&mut self, item: ClipboardItem) {
         self.primary_contents = Some(item);
     }
@@ -179,7 +188,17 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
-    pub fn send(&self, _mime_type: String, fd: OwnedFd) {
+    pub fn send(&self, mime_type: String, fd: OwnedFd) {
+        if mime_type == PASSWORD_MANAGER_HINT_MIME_TYPE {
+            if self
+                .contents
+                .as_ref()
+                .is_some_and(ClipboardItem::is_concealed)
+            {
+                self.send_internal(fd, b"secret".to_vec());
+            }
+            return;
+        }
         if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
             self.send_internal(fd, text.as_bytes().to_owned());
         }

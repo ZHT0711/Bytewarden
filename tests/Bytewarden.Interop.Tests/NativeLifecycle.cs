@@ -370,7 +370,7 @@ internal static class NativeLifecycle
             var retained = RustCore.GetVaultEditor(passkeyId, string.Empty, CancellationToken.None);
             check(retained.Passkeys?.Length == 1, "normal edit keeps the existing passkey");
             RustCore.UpdateVaultItem(retained with { RemoveSavedPasskey = true }, string.Empty, CancellationToken.None);
-            RustCore.SyncVault(CancellationToken.None);
+            currentOverview = RustCore.SyncVault(CancellationToken.None);
             var removed = RustCore.GetVaultDetail(passkeyId, string.Empty, CancellationToken.None);
             check(removed.Passkeys?.Length == 0 && removed.Totp is { Status: "ready" },
                 "saving passkey removal persists through sync and preserves the login TOTP");
@@ -390,18 +390,22 @@ internal static class NativeLifecycle
 
             var noteDraft = new VaultEditorData(
                 null, "Bulk note 1", 2, null, false, false, null, "Synthetic bulk body", [], [], [], true, false, false, false, false);
-            var bulk1 = RustCore.CreateVaultItem(noteDraft, CancellationToken.None).Id ?? throw new Exception("Bulk create 1 returned no id.");
-            var bulk2 = RustCore.CreateVaultItem(noteDraft with { Name = "Bulk note 2" }, CancellationToken.None).Id ?? throw new Exception("Bulk create 2 returned no id.");
+            var bulkCreate1 = RustCore.CreateVaultItem(noteDraft, CancellationToken.None);
+            var bulk1 = bulkCreate1.Id ?? throw new Exception("Bulk create 1 returned no id.");
+            Apply(bulkCreate1);
+            var bulkCreate2 = RustCore.CreateVaultItem(noteDraft with { Name = "Bulk note 2" }, CancellationToken.None);
+            var bulk2 = bulkCreate2.Id ?? throw new Exception("Bulk create 2 returned no id.");
+            Apply(bulkCreate2);
             string[] bulkIds = [bulk1, bulk2];
             var bulkTrashed = RustCore.BulkVaultAction(bulkIds, "trash", string.Empty, CancellationToken.None);
-            check(bulkTrashed.Overview!.Items.Count(candidate => bulkIds.Contains(candidate.Id) && candidate.Deleted) == 2,
+            check(bulkTrashed.Delta is not null && Apply(bulkTrashed).Items.Count(candidate => bulkIds.Contains(candidate.Id) && candidate.Deleted) == 2,
                 "bulk trash moves all selected items to trash");
             var bulkRestored = RustCore.BulkVaultAction(bulkIds, "restore", string.Empty, CancellationToken.None);
-            check(bulkRestored.Overview!.Items.Count(candidate => bulkIds.Contains(candidate.Id) && !candidate.Deleted) == 2,
+            check(bulkRestored.Delta is not null && Apply(bulkRestored).Items.Count(candidate => bulkIds.Contains(candidate.Id) && !candidate.Deleted) == 2,
                 "bulk restore returns all selected items");
-            RustCore.BulkVaultAction(bulkIds, "trash", string.Empty, CancellationToken.None);
+            Apply(RustCore.BulkVaultAction(bulkIds, "trash", string.Empty, CancellationToken.None));
             var bulkDeleted = RustCore.BulkVaultAction(bulkIds, "delete", string.Empty, CancellationToken.None);
-            check(bulkDeleted.Overview!.Items.All(candidate => !bulkIds.Contains(candidate.Id)),
+            check(bulkDeleted.Delta is not null && Apply(bulkDeleted).Items.All(candidate => !bulkIds.Contains(candidate.Id)),
                 "bulk permanent delete removes all selected items");
 
             var accountId = RustCore.GetAccounts().Single().Id;

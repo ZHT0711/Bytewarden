@@ -3,6 +3,15 @@
 //!
 //! Designed to stream decrypted attachment files directly from temporary files into
 //! a staged archive in 64 KiB chunks without buffering all attachments in RAM.
+//!
+//! # Security trade-offs (`PasswordZip` / WinZip AE-2 compatibility)
+//! - Per the WinZip AE-2 specification, key derivation is fixed at `PBKDF2-HMAC-SHA1`
+//!   with 1,000 iterations, which is significantly weaker against offline brute-force
+//!   attacks than Bitwarden `PasswordJson` (PBKDF2-SHA256 600,000+ or Argon2id).
+//! - Standard ZIP local headers and central directory records store entry paths
+//!   (including `attachments/<cipher_id>/<filename>`) in plaintext.
+//! - Users should choose a high-entropy passphrase for `PasswordZip` backups, or use
+//!   `PasswordJson` when attachment export is not required.
 
 use std::{
     collections::HashSet,

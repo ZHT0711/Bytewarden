@@ -90,6 +90,9 @@ x11rb::atom_manager! {
         // This is just some random name for the property on our window, into which
         // the clipboard owner writes the data we requested.
         ARBOARD_CLIPBOARD,
+
+        // Password-manager hint recognized by Klipper and compatible X11 clipboard managers.
+        PASSWORD_MANAGER_HINT: b"x-kde-passwordManagerHint",
     }
 }
 
@@ -981,10 +984,26 @@ impl Clipboard {
         selection: ClipboardKind,
         wait: WaitConfig,
     ) -> Result<()> {
-        let data = vec![ClipboardData {
+        self.set_text_with_concealed(message, selection, wait, false)
+    }
+
+    pub(crate) fn set_text_with_concealed(
+        &self,
+        message: Cow<'_, str>,
+        selection: ClipboardKind,
+        wait: WaitConfig,
+        concealed: bool,
+    ) -> Result<()> {
+        let mut data = vec![ClipboardData {
             bytes: message.into_owned().into_bytes(),
             format: self.inner.atoms.UTF8_STRING,
         }];
+        if concealed {
+            data.push(ClipboardData {
+                bytes: b"secret".to_vec(),
+                format: self.inner.atoms.PASSWORD_MANAGER_HINT,
+            });
+        }
         self.inner.write(data, selection, wait)
     }
 

@@ -31,6 +31,7 @@ use super::{
 use crate::auth_request::{self, RequestError};
 
 const MAX_CALLBACK_REQUEST_BYTES: usize = 16 * 1024;
+const MAX_SSO_TOKEN_RESPONSE_BYTES: usize = 256 * 1024;
 const CALLBACK_PATH: &str = "/callback";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -303,6 +304,10 @@ async fn write_http_response(
          Content-Type: text/html; charset=utf-8\r\n\
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
+         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'\r\n\
+         X-Frame-Options: DENY\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Referrer-Policy: no-referrer\r\n\
          Connection: close\r\n\r\n\
          {body}",
         body.len()
@@ -440,6 +445,7 @@ pub(crate) async fn exchange_sso_code(
     let _ = super::risk_client();
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "network")?;
     let form = [
@@ -453,7 +459,7 @@ pub(crate) async fn exchange_sso_code(
         ("deviceIdentifier", device_identifier),
         ("deviceName", "Bytewarden"),
     ];
-    let resp = http
+    let mut resp = http
         .post(&token_url)
         .form(&form)
         .send()
@@ -466,7 +472,23 @@ pub(crate) async fn exchange_sso_code(
             }
         })?;
     let status = resp.status();
-    let parsed: SsoTokenResponse = resp.json().await.map_err(|_| "serverError")?;
+    if status.is_redirection() {
+        return Err("serverError");
+    }
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_SSO_TOKEN_RESPONSE_BYTES as u64)
+    {
+        return Err("serverError");
+    }
+    let mut raw_body = Zeroizing::new(Vec::new());
+    while let Some(chunk) = resp.chunk().await.map_err(|_| "serverError")? {
+        if raw_body.len().saturating_add(chunk.len()) > MAX_SSO_TOKEN_RESPONSE_BYTES {
+            return Err("serverError");
+        }
+        raw_body.extend_from_slice(&chunk);
+    }
+    let parsed: SsoTokenResponse = serde_json::from_slice(&raw_body).map_err(|_| "serverError")?;
     if parsed.two_factor_providers.is_some() {
         return Ok((
             Zeroizing::new(String::new()),
@@ -795,6 +817,19 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+            assert_eq!(
+                bad.headers()
+                    .get("x-frame-options")
+                    .and_then(|v| v.to_str().ok()),
+                Some("DENY")
+            );
+            assert!(bad
+                .headers()
+                .get("content-security-policy")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(
+                    |v| v.contains("default-src 'none'") && v.contains("frame-ancestors 'none'")
+                ));
 
             // Valid state succeeds with 200 and shuts down listener immediately.
             let ok = client
@@ -803,6 +838,19 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(ok.status(), reqwest::StatusCode::OK);
+            assert_eq!(
+                ok.headers()
+                    .get("x-frame-options")
+                    .and_then(|v| v.to_str().ok()),
+                Some("DENY")
+            );
+            assert!(ok
+                .headers()
+                .get("content-security-policy")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(
+                    |v| v.contains("default-src 'none'") && v.contains("frame-ancestors 'none'")
+                ));
 
             let result = handle.await.unwrap().unwrap();
             assert_eq!(
@@ -821,6 +869,9 @@ mod tests {
 
     #[test]
     fn loopback_callback_terminates_cleanly_on_request_cancellation() {
+        let _guard = super::super::AUTH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -884,6 +935,72 @@ mod tests {
             assert_eq!(expires, 3600);
             assert!(outcome.requires_master_password);
             assert!(!outcome.requires_two_factor);
+        });
+    }
+
+    #[test]
+    fn sso_code_exchange_rejects_redirects_and_oversized_responses() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let redirect_server = wiremock::MockServer::start().await;
+            let target_server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path("/connect/token"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(302)
+                        .insert_header("Location", format!("{}/stolen", target_server.uri())),
+                )
+                .mount(&redirect_server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::any())
+                .respond_with(wiremock::ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&target_server)
+                .await;
+
+            let server = AuthServer {
+                api_url: format!("{}/api", redirect_server.uri()),
+                identity_url: redirect_server.uri(),
+                self_hosted: true,
+            };
+            let err = exchange_sso_code(
+                &server,
+                "auth-code-123",
+                "pkce-verifier-xyz",
+                "http://127.0.0.1:9999/callback",
+                "00000000-0000-0000-0000-000000000000",
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, "serverError");
+            // wiremock verifies target_server received 0 requests on drop.
+
+            let large_server = wiremock::MockServer::start().await;
+            let oversized = "x".repeat(MAX_SSO_TOKEN_RESPONSE_BYTES + 1024);
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path("/connect/token"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(oversized))
+                .mount(&large_server)
+                .await;
+
+            let server = AuthServer {
+                api_url: format!("{}/api", large_server.uri()),
+                identity_url: large_server.uri(),
+                self_hosted: true,
+            };
+            let err = exchange_sso_code(
+                &server,
+                "auth-code-123",
+                "pkce-verifier-xyz",
+                "http://127.0.0.1:9999/callback",
+                "00000000-0000-0000-0000-000000000000",
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, "serverError");
         });
     }
 

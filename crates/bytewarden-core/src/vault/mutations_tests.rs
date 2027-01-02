@@ -1724,10 +1724,13 @@ async fn bulk_action_trashes_restores_and_deletes_with_validation_reprompt_and_p
         .bulk_action(&client, vec![id1, id2], "trash", "asdfasdfasdf")
         .await
         .unwrap();
+    assert!(trashed.overview.is_none());
+    let trashed_delta = trashed.delta.as_ref().unwrap();
+    assert_eq!(trashed_delta.upsert_items.len(), 2);
+    assert!(trashed_delta.upsert_items.iter().all(|i| i.deleted));
     assert_eq!(
-        trashed
-            .overview
-            .as_ref()
+        cache
+            .overview()
             .unwrap()
             .items
             .iter()
@@ -1740,13 +1743,11 @@ async fn bulk_action_trashes_restores_and_deletes_with_validation_reprompt_and_p
         .bulk_action(&client, vec![id1, id2], "restore", "asdfasdfasdf")
         .await
         .unwrap();
-    assert!(restored
-        .overview
-        .as_ref()
-        .unwrap()
-        .items
-        .iter()
-        .all(|i| !i.deleted));
+    assert!(restored.overview.is_none());
+    let restored_delta = restored.delta.as_ref().unwrap();
+    assert_eq!(restored_delta.upsert_items.len(), 2);
+    assert!(restored_delta.upsert_items.iter().all(|i| !i.deleted));
+    assert!(cache.overview().unwrap().items.iter().all(|i| !i.deleted));
 
     cache
         .bulk_action(&client, vec![id1, id2], "trash", "asdfasdfasdf")
@@ -1756,11 +1757,10 @@ async fn bulk_action_trashes_restores_and_deletes_with_validation_reprompt_and_p
         .bulk_action(&client, vec![id1, id2], "delete", "asdfasdfasdf")
         .await
         .unwrap();
-    assert_eq!(deleted.overview.as_ref().unwrap().items.len(), 1);
-    assert_eq!(
-        deleted.overview.as_ref().unwrap().items[0].id,
-        id_ro.to_string()
-    );
+    assert!(deleted.overview.is_none());
+    assert_eq!(deleted.delta.as_ref().unwrap().remove_item_ids.len(), 2);
+    assert_eq!(cache.overview().unwrap().items.len(), 1);
+    assert_eq!(cache.overview().unwrap().items[0].id, id_ro.to_string());
 }
 
 #[tokio::test]

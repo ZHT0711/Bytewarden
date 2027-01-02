@@ -1378,20 +1378,28 @@ pub unsafe extern "C" fn bw_auth_login_with_remember(
         let Some(runtime) = runtime() else {
             return AUTH_FAILED;
         };
-        let mut session = accounts::sessions();
-        if !auth_request::is_current(request_id) {
-            return AUTH_CANCELLED;
-        }
-        if let Err(status) = session.can_login(&server, &request.0.email) {
-            return status;
-        }
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let pending = auth_client_for_server(
+        let mut pending = {
+            let mut session = accounts::sessions();
+            if !auth_request::is_current(request_id) {
+                return AUTH_CANCELLED;
+            }
+            if let Err(status) = session.can_login(&server, &request.0.email) {
+                return status;
+            }
+            auth_client_for_server(
                 &mut session.pending,
                 &server,
                 (&request.0.email, server_mode, server_url.trim()),
                 &device_identifier,
             );
+            session
+                .pending
+                .take()
+                .expect("auth session was initialized")
+        };
+
+        let mut authenticated_ready = false;
+        let result = catch_unwind(AssertUnwindSafe(|| {
             pending.device_login_middleware.arm(&device_otp);
             let mut response = runtime.block_on(auth_request::run(
                 request_id,
@@ -1438,30 +1446,24 @@ pub unsafe extern "C" fn bw_auth_login_with_remember(
                                 }
                             }
                         }
-                        let mut authenticated = session
-                            .pending
-                            .take()
-                            .expect("successful login has a client");
-                        authenticated.two_factor_challenge = None;
-                        authenticated.unlock_data = unlock_data;
-                        authenticated.state = SESSION_UNLOCKED;
+                        pending.two_factor_challenge = None;
+                        pending.unlock_data = unlock_data;
+                        pending.state = SESSION_UNLOCKED;
                         #[cfg(any(windows, unix))]
-                        authenticated.restore_local_vault(runtime);
+                        pending.restore_local_vault(runtime);
                         #[cfg(any(windows, unix))]
-                        persist_session_tokens_with_runtime(&authenticated, runtime);
+                        persist_session_tokens_with_runtime(&pending, runtime);
                         // Cache restoration may take time for large vaults. Do not publish a
                         // session if a lock, account switch or cancellation arrived meanwhile.
                         if !auth_request::is_current(request_id) {
                             return AUTH_CANCELLED;
                         }
-                        session.activate(authenticated);
+                        authenticated_ready = true;
                     } else if let Some(providers) = response.two_factor.as_ref() {
                         remembered_two_factor::clear(&remember_identity);
-                        if let Some(pending) = session.pending.as_mut() {
-                            pending.two_factor_challenge = Some(
-                                browser_auth::TwoFactorChallengeData::from_providers(providers),
-                            );
-                        }
+                        pending.two_factor_challenge = Some(
+                            browser_auth::TwoFactorChallengeData::from_providers(providers),
+                        );
                     }
                     login_status(Ok(response))
                 }
@@ -1472,15 +1474,25 @@ pub unsafe extern "C" fn bw_auth_login_with_remember(
             }
         }))
         .unwrap_or(AUTH_FAILED);
-        if !matches!(
+
+        if authenticated_ready {
+            let mut session = accounts::sessions();
+            if !auth_request::is_current(request_id) {
+                return AUTH_CANCELLED;
+            }
+            if let Err(status) = session.can_login(&server, &request.0.email) {
+                return status;
+            }
+            session.activate(pending);
+        } else if matches!(
             result & 0xff,
-            AUTHENTICATED
-                | TWO_FACTOR_REQUIRED
-                | DEVICE_VERIFICATION_REQUIRED
-                | DEVICE_VERIFICATION_INVALID
-        ) {
-            // Discard partially authenticated state if login failed after setting tokens.
-            session.pending = None;
+            TWO_FACTOR_REQUIRED | DEVICE_VERIFICATION_REQUIRED | DEVICE_VERIFICATION_INVALID
+        ) && auth_request::is_current(request_id)
+        {
+            let mut session = accounts::sessions();
+            if session.pending.is_none() {
+                session.pending = Some(pending);
+            }
         }
         result
     }))
@@ -1521,21 +1533,27 @@ pub unsafe extern "C" fn bw_auth_send_two_factor_email(
 
         let result = catch_unwind(AssertUnwindSafe(|| {
             let runtime = runtime().ok_or(())?;
-            let mut session = accounts::sessions();
-            if let Err(status) = session.can_login(&server, &request.0.email) {
-                return Ok(status as u8);
-            }
-            let device_identifier = session
-                .pending
-                .as_ref()
-                .map(|current| current.device_identifier.clone())
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            let pending = auth_client_for_server(
-                &mut session.pending,
-                &server,
-                (&request.0.email, server_mode, server_url.trim()),
-                &device_identifier,
-            );
+            let pending = {
+                let mut session = accounts::sessions();
+                if let Err(status) = session.can_login(&server, &request.0.email) {
+                    return Ok(status as u8);
+                }
+                let device_identifier = session
+                    .pending
+                    .as_ref()
+                    .map(|current| current.device_identifier.clone())
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                auth_client_for_server(
+                    &mut session.pending,
+                    &server,
+                    (&request.0.email, server_mode, server_url.trim()),
+                    &device_identifier,
+                );
+                session
+                    .pending
+                    .take()
+                    .expect("auth session was initialized")
+            };
             let response = runtime.block_on(auth_request::run(
                 request_id,
                 pending.client.auth().send_two_factor_email(&request.0),
@@ -1554,8 +1572,14 @@ pub unsafe extern "C" fn bw_auth_send_two_factor_email(
                 Err(RequestError::TimedOut) => AUTH_TIMED_OUT as u8,
                 Err(RequestError::Cancelled) => AUTH_CANCELLED as u8,
             };
-            if status == AUTH_TIMED_OUT as u8 || status == AUTH_CANCELLED as u8 {
-                session.pending = None;
+            if status != AUTH_TIMED_OUT as u8
+                && status != AUTH_CANCELLED as u8
+                && auth_request::is_current(request_id)
+            {
+                let mut session = accounts::sessions();
+                if session.pending.is_none() {
+                    session.pending = Some(pending);
+                }
             }
             Ok::<_, ()>(status)
         }));
@@ -1601,16 +1625,22 @@ pub unsafe extern "C" fn bw_auth_resend_new_device_verification(
 
         let result = catch_unwind(AssertUnwindSafe(|| -> Result<u8, ()> {
             let runtime = runtime().ok_or(())?;
-            let mut session = accounts::sessions();
-            if let Err(status) = session.can_login(&server, &email) {
-                return Ok(status as u8);
-            }
-            let pending = auth_client_for_server(
-                &mut session.pending,
-                &server,
-                (&email, server_mode, server_url.trim()),
-                &device_identifier,
-            );
+            let pending = {
+                let mut session = accounts::sessions();
+                if let Err(status) = session.can_login(&server, &email) {
+                    return Ok(status as u8);
+                }
+                auth_client_for_server(
+                    &mut session.pending,
+                    &server,
+                    (&email, server_mode, server_url.trim()),
+                    &device_identifier,
+                );
+                session
+                    .pending
+                    .take()
+                    .expect("auth session was initialized")
+            };
             let kdf = runtime.block_on(auth_request::run(
                 request_id,
                 pending.client.auth().prelogin(email.clone()),
@@ -1619,7 +1649,15 @@ pub unsafe extern "C" fn bw_auth_resend_new_device_verification(
                 Ok(Ok(kdf)) => kdf,
                 Err(RequestError::TimedOut) => return Ok(AUTH_TIMED_OUT as u8),
                 Err(RequestError::Cancelled) => return Ok(AUTH_CANCELLED as u8),
-                Ok(Err(error)) => return Ok(auth_prelogin_error_status(&error) as u8),
+                Ok(Err(error)) => {
+                    if auth_request::is_current(request_id) {
+                        let mut session = accounts::sessions();
+                        if session.pending.is_none() {
+                            session.pending = Some(pending);
+                        }
+                    }
+                    return Ok(auth_prelogin_error_status(&error) as u8);
+                }
             };
             let auth_data = MasterPasswordAuthenticationData::derive(&password, &kdf, &email)
                 .map_err(|_| ())?;
@@ -1646,16 +1684,26 @@ pub unsafe extern "C" fn bw_auth_resend_new_device_verification(
                     email: &email,
                     master_password_hash: &password_hash,
                 });
-            match runtime.block_on(auth_request::run(request_id, request.send())) {
-                Ok(Ok(response)) if response.status().is_success() => Ok(AUTHENTICATED as u8),
-                Ok(Ok(response)) => Ok(auth_http_status(response.status()) as u8),
+            let status = match runtime.block_on(auth_request::run(request_id, request.send())) {
+                Ok(Ok(response)) if response.status().is_success() => AUTHENTICATED as u8,
+                Ok(Ok(response)) => auth_http_status(response.status()) as u8,
                 Ok(Err(reqwest_middleware::Error::Reqwest(error))) => {
-                    Ok(auth_reqwest_error_status(&error) as u8)
+                    auth_reqwest_error_status(&error) as u8
                 }
-                Ok(Err(reqwest_middleware::Error::Middleware(_))) => Ok(AUTH_FAILED as u8),
-                Err(RequestError::TimedOut) => Ok(AUTH_TIMED_OUT as u8),
-                Err(RequestError::Cancelled) => Ok(AUTH_CANCELLED as u8),
+                Ok(Err(reqwest_middleware::Error::Middleware(_))) => AUTH_FAILED as u8,
+                Err(RequestError::TimedOut) => AUTH_TIMED_OUT as u8,
+                Err(RequestError::Cancelled) => AUTH_CANCELLED as u8,
+            };
+            if status != AUTH_TIMED_OUT as u8
+                && status != AUTH_CANCELLED as u8
+                && auth_request::is_current(request_id)
+            {
+                let mut session = accounts::sessions();
+                if session.pending.is_none() {
+                    session.pending = Some(pending);
+                }
             }
+            Ok(status)
         }));
 
         match result {
@@ -3041,9 +3089,8 @@ pub unsafe extern "C" fn bw_string_free(value: *mut c_char) {
     }
 
     let owned = unsafe { CString::from_raw(value) };
-    let length = owned.as_bytes_with_nul().len();
-    unsafe { std::ptr::write_bytes(owned.as_ptr().cast_mut(), 0, length) };
-    drop(owned);
+    let mut bytes = owned.into_bytes_with_nul();
+    bytes.zeroize();
 }
 
 #[cfg(test)]
@@ -3630,5 +3677,73 @@ mod tests {
 
         release_tx.send(()).unwrap();
         holder.join().unwrap();
+    }
+
+    #[test]
+    fn bw_string_free_handles_null_and_heap_strings() {
+        unsafe {
+            super::bw_string_free(std::ptr::null_mut());
+            let raw = std::ffi::CString::new("sensitive-ffi-secret")
+                .unwrap()
+                .into_raw();
+            super::bw_string_free(raw);
+        }
+    }
+
+    #[test]
+    fn bw_auth_login_does_not_hold_sessions_mutex_across_network_io() {
+        let _guard = super::AUTH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        super::accounts::bw_auth_logout();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let server_thread = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                let _ = accepted_tx.send(());
+                let _ = release_rx.recv();
+            }
+        });
+
+        let request_id = crate::auth_request::begin();
+        let email = std::ffi::CString::new("mutex-test@example.invalid").unwrap();
+        let password = std::ffi::CString::new("synthetic-password").unwrap();
+        let empty = std::ffi::CString::new("").unwrap();
+        let server_url = std::ffi::CString::new(format!("http://{addr}")).unwrap();
+        let device_id = std::ffi::CString::new(uuid::Uuid::new_v4().to_string()).unwrap();
+
+        let login_thread = std::thread::spawn(move || unsafe {
+            super::bw_auth_login(
+                email.as_ptr(),
+                password.as_ptr(),
+                0,
+                empty.as_ptr(),
+                2,
+                server_url.as_ptr(),
+                device_id.as_ptr(),
+                empty.as_ptr(),
+                request_id,
+            )
+        });
+
+        accepted_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("login should reach loopback server");
+
+        // The global sessions mutex must NOT be held while login is awaiting network I/O.
+        let lock_acquired = super::auth_client().try_lock().is_ok();
+        assert!(
+            lock_acquired,
+            "accounts::sessions() must not be held across network I/O in bw_auth_login"
+        );
+
+        crate::auth_request::cancel(request_id);
+        let status = login_thread.join().unwrap();
+        let _ = release_tx.send(());
+        let _ = server_thread.join();
+        assert_eq!(status, super::AUTH_CANCELLED);
     }
 }

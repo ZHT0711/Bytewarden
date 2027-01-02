@@ -129,15 +129,12 @@ impl VaultCache {
     }
 }
 
-/// Shared by the importer and the pre-commit verification of password-protected exports.
-pub(super) fn open_portable(doc: &Value, password: &str) -> Result<Zeroizing<String>, VaultError> {
+/// Validates the portable encrypted envelope header and returns `(salt, kdf)`.
+pub(super) fn parse_portable_header(doc: &Value) -> Result<(&str, Kdf), VaultError> {
     if doc.get("encrypted").and_then(Value::as_bool) != Some(true)
         || doc.get("passwordProtected").and_then(Value::as_bool) != Some(true)
     {
         return Err(VaultError::ImportFormat);
-    }
-    if password.is_empty() {
-        return Err(VaultError::ImportPassword);
     }
     let salt = doc
         .get("salt")
@@ -149,18 +146,36 @@ pub(super) fn open_portable(doc: &Value, password: &str) -> Result<Zeroizing<Str
                 .is_ok_and(|bytes| (16..=32).contains(&bytes.len()))
         })
         .ok_or(VaultError::ImportFormat)?;
-    let key = PinKey::derive(password.as_bytes(), salt.as_bytes(), &kdf(doc)?)
-        .map_err(|_| VaultError::ImportPassword)?;
+    let parsed_kdf = kdf(doc)?;
+    Ok((salt, parsed_kdf))
+}
+
+/// Decrypts a validated portable encrypted envelope using an already-derived key.
+pub(super) fn open_portable_with_key(
+    doc: &Value,
+    key: &PinKey,
+) -> Result<Zeroizing<String>, VaultError> {
     let marker: String = enc(doc, "encKeyValidation_DO_NOT_EDIT")?
-        .decrypt_with_key(&key)
+        .decrypt_with_key(key)
         .map_err(|_| VaultError::ImportPassword)?;
     Uuid::parse_str(&marker).map_err(|_| VaultError::ImportPassword)?;
     let clear = Zeroizing::new(
         enc(doc, "data")?
-            .decrypt_with_key(&key)
+            .decrypt_with_key(key)
             .map_err(|_| VaultError::ImportPassword)?,
     );
     Ok(clear)
+}
+
+/// Shared by the importer and the pre-commit verification of password-protected exports.
+pub(super) fn open_portable(doc: &Value, password: &str) -> Result<Zeroizing<String>, VaultError> {
+    let (salt, parsed_kdf) = parse_portable_header(doc)?;
+    if password.is_empty() {
+        return Err(VaultError::ImportPassword);
+    }
+    let key = PinKey::derive(password.as_bytes(), salt.as_bytes(), &parsed_kdf)
+        .map_err(|_| VaultError::ImportPassword)?;
+    open_portable_with_key(doc, &key)
 }
 
 async fn parse_source_doc(
