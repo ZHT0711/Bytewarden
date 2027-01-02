@@ -221,10 +221,102 @@ mod unix_seal {
     const FILE_KEY: u8 = 1;
     const KEYRING_KEY: u8 = 2;
     const KEY_FILE_NAME: &str = ".master.key";
+    const SECRET_TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    const MAX_SECRET_TOOL_STDOUT_BYTES: u64 = 1024;
 
     struct MasterKey {
         source: u8,
         key: Zeroizing<[u8; 32]>,
+    }
+
+    fn run_command_with_timeout(
+        mut command: std::process::Command,
+        stdin_bytes: Option<&[u8]>,
+        capture_stdout: bool,
+        timeout: std::time::Duration,
+    ) -> Option<(std::process::ExitStatus, Zeroizing<Vec<u8>>)> {
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        command
+            .stdin(if stdin_bytes.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(if capture_stdout {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stderr(Stdio::null());
+
+        let mut child = command.spawn().ok()?;
+        let stdout_reader = if capture_stdout {
+            let stdout = child.stdout.take()?;
+            Some(std::thread::spawn(move || {
+                let mut buf = Zeroizing::new(Vec::new());
+                let _ = stdout
+                    .take(MAX_SECRET_TOOL_STDOUT_BYTES)
+                    .read_to_end(&mut buf);
+                buf
+            }))
+        } else {
+            None
+        };
+
+        if let Some(bytes) = stdin_bytes {
+            let Some(mut stdin) = child.stdin.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(reader) = stdout_reader {
+                    let _ = reader.join();
+                }
+                return None;
+            };
+            if stdin.write_all(bytes).is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(reader) = stdout_reader {
+                    let _ = reader.join();
+                }
+                return None;
+            }
+            drop(stdin);
+        }
+
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if let Some(reader) = stdout_reader {
+                            let _ = reader.join();
+                        }
+                        return None;
+                    }
+                    std::thread::sleep((deadline - now).min(Duration::from_millis(15)));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(reader) = stdout_reader {
+                        let _ = reader.join();
+                    }
+                    return None;
+                }
+            }
+        };
+
+        let stdout = match stdout_reader {
+            Some(reader) => reader.join().ok()?,
+            None => Zeroizing::new(Vec::new()),
+        };
+        Some((status, stdout))
     }
 
     #[cfg(not(test))]
@@ -232,7 +324,7 @@ mod unix_seal {
         directory: &Path,
         create: bool,
     ) -> Option<Zeroizing<[u8; 32]>> {
-        use std::process::{Command, Stdio};
+        use std::process::Command;
 
         std::env::var_os("DBUS_SESSION_BUS_ADDRESS")?;
         let mut dir_hash = Sha256::new();
@@ -244,23 +336,18 @@ mod unix_seal {
             .map(|b| format!("{b:02x}"))
             .collect();
 
-        let lookup = Command::new("secret-tool")
-            .args([
-                "lookup",
-                "service",
-                "com.bytewarden.vault-cache",
-                "scope",
-                &scope_hex,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
+        let mut lookup_cmd = Command::new("secret-tool");
+        lookup_cmd.args([
+            "lookup",
+            "service",
+            "com.bytewarden.vault-cache",
+            "scope",
+            &scope_hex,
+        ]);
+        let (lookup_status, lookup_stdout) =
+            run_command_with_timeout(lookup_cmd, None, true, SECRET_TOOL_TIMEOUT)?;
 
-        let lookup_ok = lookup.status.success();
-        let lookup_stdout = Zeroizing::new(lookup.stdout);
-        if lookup_ok {
+        if lookup_status.success() {
             let text = Zeroizing::new(String::from_utf8_lossy(&lookup_stdout).trim().to_owned());
             if text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
                 let mut key = Zeroizing::new([0u8; 32]);
@@ -279,32 +366,21 @@ mod unix_seal {
         OsRng.fill_bytes(&mut *fresh);
         let hex_secret =
             Zeroizing::new(fresh.iter().map(|b| format!("{b:02x}")).collect::<String>());
-        let mut child = Command::new("secret-tool")
-            .args([
-                "store",
-                "--label=Bytewarden Local Cache Key",
-                "service",
-                "com.bytewarden.vault-cache",
-                "scope",
-                &scope_hex,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            if stdin.write_all(hex_secret.as_bytes()).is_err() {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        } else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        let status = child.wait().ok()?;
+        let mut store_cmd = Command::new("secret-tool");
+        store_cmd.args([
+            "store",
+            "--label=Bytewarden Local Cache Key",
+            "service",
+            "com.bytewarden.vault-cache",
+            "scope",
+            &scope_hex,
+        ]);
+        let (status, _) = run_command_with_timeout(
+            store_cmd,
+            Some(hex_secret.as_bytes()),
+            false,
+            SECRET_TOOL_TIMEOUT,
+        )?;
         status.success().then_some(fresh)
     }
 
@@ -405,6 +481,8 @@ mod unix_seal {
                         | "tokens-revoked"
                         | "two-factor"
                         | "two-factor-revoked"
+                        | "forwarders"
+                        | "forwarders-revoked"
                 )
             ) {
                 return Ok(true);

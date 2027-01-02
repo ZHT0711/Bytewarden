@@ -17,9 +17,6 @@ const LOGO_DARK_PNG: &[u8] =
 const LOGO_LIGHT_PNG: &[u8] =
     include_bytes!("../../../Bytewarden.WinUI/Assets/Square44x44Logo.scale-200_theme-light.png");
 
-#[cfg(windows)]
-const APP_ICON_ICO: &[u8] = include_bytes!("../../../Bytewarden.WinUI/Assets/AppIcon.ico");
-
 static DARK_IMAGE: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
 static LIGHT_IMAGE: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
 
@@ -99,72 +96,16 @@ pub fn apply_window_icon(window: &Window) {
 
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn CreateIconFromResourceEx(
-            bits: *const u8,
-            size: u32,
-            is_icon: i32,
-            version: u32,
-            cx: i32,
-            cy: i32,
-            flags: u32,
-        ) -> *mut c_void;
         fn SendMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
     }
 
-    let select_entry = |desired: u16| -> Option<&[u8]> {
-        let data = APP_ICON_ICO;
-        if data.len() < 6
-            || u16::from_le_bytes([data[0], data[1]]) != 0
-            || u16::from_le_bytes([data[2], data[3]]) != 1
-        {
-            return None;
-        }
-        let count = usize::from(u16::from_le_bytes([data[4], data[5]]));
-        let mut best: Option<(u16, &[u8])> = None;
-        for i in 0..count {
-            let entry_offset = 6 + i * 16;
-            let entry = data.get(entry_offset..entry_offset + 16)?;
-            let width = if entry[0] == 0 {
-                256u16
-            } else {
-                u16::from(entry[0])
-            };
-            let size = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
-            let offset = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
-            let slice = data.get(offset..offset.checked_add(size)?)?;
-            if size == 0 {
-                continue;
-            }
-            let diff = width.abs_diff(desired);
-            if best.is_none_or(|(best_diff, _)| diff < best_diff) {
-                best = Some((diff, slice));
-            }
-        }
-        best.map(|(_, slice)| slice)
-    };
-
     let desired_small = ((32.0 * window.scale_factor()).round() as u16).clamp(32, 128);
     unsafe {
-        if let Some(small) = select_entry(desired_small) {
-            let hicon = CreateIconFromResourceEx(
-                small.as_ptr(),
-                small.len() as u32,
-                1,
-                0x0003_0000,
-                0,
-                0,
-                0,
-            );
-            if !hicon.is_null() {
-                SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon as isize);
-            }
+        if let Some(hicon) = crate::win_icon::create_app_icon(desired_small) {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon as isize);
         }
-        if let Some(big) = select_entry(256) {
-            let hicon =
-                CreateIconFromResourceEx(big.as_ptr(), big.len() as u32, 1, 0x0003_0000, 0, 0, 0);
-            if !hicon.is_null() {
-                SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon as isize);
-            }
+        if let Some(hicon) = crate::win_icon::create_app_icon(256) {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon as isize);
         }
     }
 }

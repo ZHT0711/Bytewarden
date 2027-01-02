@@ -85,7 +85,10 @@ use crate::{
         LinuxClient, get_xkb_compose_state, is_within_click_distance, open_uri_internal, read_fd,
         reveal_path_internal,
         wayland::{
-            clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
+            clipboard::{
+                Clipboard, DataOffer, FILE_LIST_MIME_TYPE, PASSWORD_MANAGER_HINT_MIME_TYPE,
+                TEXT_MIME_TYPES,
+            },
             cursor::Cursor,
             serial::{SerialKind, SerialTracker},
             window::WaylandWindow,
@@ -231,6 +234,7 @@ pub(crate) struct WaylandClientState {
     loop_handle: LoopHandle<'static, WaylandClientStatePtr>,
     cursor_style: Option<CursorStyle>,
     clipboard: Clipboard,
+    clipboard_data_source: Option<wl_data_source::WlDataSource>,
     data_offers: Vec<DataOffer<WlDataOffer>>,
     primary_data_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>,
     cursor: Cursor,
@@ -610,6 +614,7 @@ impl WaylandClient {
             enter_token: None,
             cursor_style: None,
             clipboard: Clipboard::new(conn.clone(), handle.clone()),
+            clipboard_data_source: None,
             data_offers: Vec::new(),
             primary_data_offer: None,
             cursor,
@@ -828,14 +833,28 @@ impl LinuxClient for WaylandClient {
             return;
         };
         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
+            let concealed = item.is_concealed();
             state.clipboard.set(item);
             let serial = state.serial_tracker.get(SerialKind::KeyPress);
             let data_source = data_device_manager.create_data_source(&state.globals.qh, ());
             for mime_type in TEXT_MIME_TYPES {
                 data_source.offer(mime_type.to_string());
             }
+            if concealed {
+                data_source.offer(PASSWORD_MANAGER_HINT_MIME_TYPE.to_string());
+            }
             data_source.offer(state.clipboard.self_mime());
             data_device.set_selection(Some(&data_source), serial);
+            state.clipboard_data_source = Some(data_source);
+        } else if item.text().as_deref() == Some("") || item.entries().is_empty() {
+            // Wayland does not allow creating a new selection without window focus,
+            // but destroying our own active wl_data_source instructs the compositor to
+            // unset our selection without disturbing another application's clipboard.
+            state.clipboard.clear();
+            if let Some(data_source) = state.clipboard_data_source.take() {
+                data_source.destroy();
+                state.clipboard.flush();
+            }
         }
     }
 
@@ -2065,6 +2084,14 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for WaylandClientStatePtr {
                 state.clipboard.send(mime_type, fd);
             }
             wl_data_source::Event::Cancelled => {
+                if state
+                    .clipboard_data_source
+                    .as_ref()
+                    .is_some_and(|active| active.id() == data_source.id())
+                {
+                    state.clipboard_data_source = None;
+                    state.clipboard.clear();
+                }
                 data_source.destroy();
             }
             _ => {}

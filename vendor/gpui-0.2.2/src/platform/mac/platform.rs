@@ -165,6 +165,7 @@ pub(crate) struct MacPlatformState {
     pasteboard: id,
     text_hash_pasteboard_type: id,
     metadata_pasteboard_type: id,
+    concealed_pasteboard_type: id,
     reopen: Option<Box<dyn FnMut()>>,
     on_keyboard_layout_change: Option<Box<dyn FnMut()>>,
     quit: Option<Box<dyn FnMut()>>,
@@ -207,6 +208,7 @@ impl MacPlatform {
             pasteboard: unsafe { NSPasteboard::generalPasteboard(nil) },
             text_hash_pasteboard_type: unsafe { ns_string("zed-text-hash") },
             metadata_pasteboard_type: unsafe { ns_string("zed-metadata") },
+            concealed_pasteboard_type: unsafe { ns_string("org.nspasteboard.ConcealedType") },
             reopen: None,
             quit: None,
             menu_command: None,
@@ -1275,6 +1277,13 @@ impl MacPlatform {
         unsafe {
             let state = self.0.lock();
             state.pasteboard.clearContents();
+
+            if string.is_concealed() {
+                let empty_bytes = NSData::dataWithBytes_length_(nil, b"".as_ptr() as *const c_void, 0);
+                state
+                    .pasteboard
+                    .setData_forType(empty_bytes, state.concealed_pasteboard_type);
+            }
 
             let text_bytes = NSData::dataWithBytes_length_(
                 nil,

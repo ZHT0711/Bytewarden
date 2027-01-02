@@ -847,50 +847,8 @@ mod windows {
         unsafe { DefWindowProcW(window, message, wparam, lparam) }
     }
 
-    /// Pick the crispest ICO entry whose width is at least `desired_px` (falling back
-    /// to the largest available entry) so High-DPI Windows 11 system trays and overflow
-    /// flyouts never upscale the tiny 16x16 bitmap.
-    pub(super) fn select_ico_entry(data: &[u8], desired_px: u16) -> Option<(u16, &[u8])> {
-        if data.len() < 6
-            || u16::from_le_bytes([data[0], data[1]]) != 0
-            || u16::from_le_bytes([data[2], data[3]]) != 1
-        {
-            return None;
-        }
-        let count = usize::from(u16::from_le_bytes([data[4], data[5]]));
-        let mut best_ge: Option<(u16, &[u8])> = None;
-        let mut largest: Option<(u16, &[u8])> = None;
-        for i in 0..count {
-            let entry_offset = 6 + i * 16;
-            let entry = data.get(entry_offset..entry_offset + 16)?;
-            let width = if entry[0] == 0 {
-                256u16
-            } else {
-                u16::from(entry[0])
-            };
-            let size = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
-            let offset = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
-            let slice = data.get(offset..offset.checked_add(size)?)?;
-            if size == 0 {
-                continue;
-            }
-            if width >= desired_px && best_ge.is_none_or(|(best_w, _)| width < best_w) {
-                best_ge = Some((width, slice));
-            }
-            if largest.is_none_or(|(max_w, _)| width > max_w) {
-                largest = Some((width, slice));
-            }
-        }
-        best_ge.or(largest)
-    }
-
     unsafe fn app_icon(desired_px: u16) -> Option<Hicon> {
-        let data = include_bytes!("../../Bytewarden.WinUI/Assets/AppIcon.ico");
-        let (_, image) = select_ico_entry(data, desired_px)?;
-        let size = u32::try_from(image.len()).ok()?;
-        let icon =
-            unsafe { CreateIconFromResourceEx(image.as_ptr(), size, 1, 0x0003_0000, 0, 0, 0) };
-        (!icon.is_null()).then_some(icon)
+        unsafe { crate::win_icon::create_app_icon(desired_px) }
     }
 
     #[link(name = "user32")]
@@ -947,15 +905,6 @@ mod windows {
         fn RegisterWindowMessageW(name: *const u16) -> u32;
         fn LoadIconW(instance: Hinstance, name: *const u16) -> Hicon;
         fn DestroyIcon(icon: Hicon) -> i32;
-        fn CreateIconFromResourceEx(
-            data: *const u8,
-            size: u32,
-            icon: i32,
-            version: u32,
-            width: i32,
-            height: i32,
-            flags: u32,
-        ) -> Hicon;
         fn CreatePopupMenu() -> Hmenu;
         fn AppendMenuW(menu: Hmenu, flags: u32, id: usize, label: *const u16) -> i32;
         fn SetMenuDefaultItem(menu: Hmenu, item: u32, by_pos: u32) -> i32;
@@ -1376,12 +1325,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn select_ico_entry_prefers_high_dpi_entry_over_tiny_16px() {
-        let data = include_bytes!("../../Bytewarden.WinUI/Assets/AppIcon.ico");
-        let (w48, bytes48) = super::windows::select_ico_entry(data, 48).expect("48px entry");
+        let data = crate::win_icon::APP_ICON_ICO;
+        let (w48, bytes48) = crate::win_icon::select_ico_entry(data, 48).expect("48px entry");
         assert!(w48 >= 48);
         assert!(bytes48.len() > 1000);
 
-        let (w64, bytes64) = super::windows::select_ico_entry(data, 64).expect("64px entry");
+        let (w64, bytes64) = crate::win_icon::select_ico_entry(data, 64).expect("64px entry");
         assert!(w64 >= 64);
         assert!(bytes64.len() > bytes48.len());
     }

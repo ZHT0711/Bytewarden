@@ -40,6 +40,7 @@ fn missing_key_on_read_does_not_create_a_file_or_keyring_key() {
 fn existing_record_families_block_replacement_keys_and_silent_fallback() {
     for extension in [
         "bin",
+        "journal",
         "pending",
         "revoked",
         "pin",
@@ -50,6 +51,8 @@ fn existing_record_families_block_replacement_keys_and_silent_fallback() {
         "tokens-revoked",
         "two-factor",
         "two-factor-revoked",
+        "forwarders",
+        "forwarders-revoked",
     ] {
         let directory = tempfile::tempdir().unwrap();
         let record = directory.path().join(format!("synthetic.{extension}"));
@@ -350,4 +353,40 @@ fn malformed_ciphertext_does_not_contact_the_keyring() {
             .is_err()
         );
     }
+}
+
+#[test]
+fn command_timeout_returns_output_and_kills_hung_children() {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    assert!(SECRET_TOOL_TIMEOUT >= Duration::from_secs(1));
+
+    let mut echo = Command::new("sh");
+    echo.args(["-c", "printf 'deadbeef'"]);
+    let (status, out) = run_command_with_timeout(echo, None, true, Duration::from_secs(2))
+        .expect("fast command should succeed");
+    assert!(status.success());
+    assert_eq!(out.as_slice(), b"deadbeef");
+
+    let cat = Command::new("cat");
+    let (status, out) = run_command_with_timeout(
+        cat,
+        Some(b"secret-payload"),
+        true,
+        Duration::from_secs(2),
+    )
+    .expect("stdin piped command should succeed");
+    assert!(status.success());
+    assert_eq!(out.as_slice(), b"secret-payload");
+
+    let mut sleeper = Command::new("sleep");
+    sleeper.arg("10");
+    let started = Instant::now();
+    let timed_out = run_command_with_timeout(sleeper, None, false, Duration::from_millis(120));
+    assert!(timed_out.is_none(), "hung command must time out");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "timeout must kill child promptly"
+    );
 }

@@ -179,14 +179,20 @@ jobs:
           if ($packages.Count -ne 1) { throw "Expected one Bytewarden x64 MSIX; found $($packages.Count)." }
           $preview = ./scripts/verify-preview-package.ps1 -Package $packages[0].FullName -Library $library
           if ($preview.LibrarySha256 -ne $testedHash) { throw 'Packaging changed the native DLL after interop tests.' }
+          $msixChecksumPath = Join-Path $packages[0].DirectoryName 'SHA256SUMS'
+          $msixChecksumLine = "$($preview.PackageSha256.ToLowerInvariant())  $($packages[0].Name)`n"
+          [IO.File]::WriteAllText($msixChecksumPath, $msixChecksumLine, (New-Object System.Text.UTF8Encoding($false)))
           @("## Unsigned x64 development preview", "- Package: $($preview.FileName)", "- Version: $($preview.PackageVersion)", "- MSIX SHA-256: $($preview.PackageSha256)", "- Tested native DLL SHA-256: $($preview.LibrarySha256)") |
             Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
           "path=$($packages[0].FullName)" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
+          "checksum=$msixChecksumPath" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
         id: preview
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Bytewarden-unsigned-msix-x64
-          path: ${{ steps.preview.outputs.path }}
+          path: |
+            ${{ steps.preview.outputs.path }}
+            ${{ steps.preview.outputs.checksum }}
           # Zero keeps the repository default on ordinary validation runs.
           retention-days: ${{ inputs.nightly && 7 || 0 }}
           if-no-files-found: error
@@ -296,15 +302,29 @@ jobs:
           $hash = (Get-FileHash -LiteralPath (Join-Path $stage 'Bytewarden-GPUI-Preview.exe') -Algorithm SHA256).Hash
           $size = (Get-Item -LiteralPath (Join-Path $stage 'Bytewarden-GPUI-Preview.exe')).Length
           if ($size -lt 1048576) { throw "Unexpectedly small GPUI executable: $size bytes." }
-          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath 'work/Bytewarden-GPUI-Preview-windows-x64.zip' -CompressionLevel Optimal -Force
-          @('## GPUI Windows x64 preview', "- Executable SHA-256: $hash", "- Executable size: $size bytes", '- Unit tests and strict Clippy completed in this job.') |
+          $zipPath = Join-Path $env:GITHUB_WORKSPACE 'work/Bytewarden-GPUI-Preview-windows-x64.zip'
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zipPath -CompressionLevel Optimal -Force
+          $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $gpuiChecksumPath = Join-Path $env:GITHUB_WORKSPACE 'work/SHA256SUMS'
+          [IO.File]::WriteAllText($gpuiChecksumPath, "$zipHash  Bytewarden-GPUI-Preview-windows-x64.zip`n", (New-Object System.Text.UTF8Encoding($false)))
+          $firefoxZip = Join-Path $env:GITHUB_WORKSPACE 'apps/Bytewarden.Extension/bytewarden-firefox.zip'
+          $chromiumZip = Join-Path $env:GITHUB_WORKSPACE 'apps/Bytewarden.Extension/bytewarden-chromium-unpacked.zip'
+          $firefoxHash = (Get-FileHash -LiteralPath $firefoxZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $chromiumHash = (Get-FileHash -LiteralPath $chromiumZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $browserChecksumPath = Join-Path $env:GITHUB_WORKSPACE 'apps/Bytewarden.Extension/SHA256SUMS'
+          $browserChecksums = "$firefoxHash  bytewarden-firefox.zip`n$chromiumHash  bytewarden-chromium-unpacked.zip`n"
+          [IO.File]::WriteAllText($browserChecksumPath, $browserChecksums, (New-Object System.Text.UTF8Encoding($false)))
+          @('## GPUI Windows x64 preview', "- Archive SHA-256: $zipHash", "- Executable SHA-256: $hash", "- Executable size: $size bytes", "- Firefox extension ZIP SHA-256: $firefoxHash", "- Chromium extension ZIP SHA-256: $chromiumHash", '- Unit tests and strict Clippy completed in this job.') |
             Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-          "path=$env:GITHUB_WORKSPACE\work\Bytewarden-GPUI-Preview-windows-x64.zip" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
+          "path=$zipPath" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
+          "checksum=$gpuiChecksumPath" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
         id: gpui-preview
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Bytewarden-GPUI-Preview-windows-x64
-          path: ${{ steps.gpui-preview.outputs.path }}
+          path: |
+            ${{ steps.gpui-preview.outputs.path }}
+            ${{ steps.gpui-preview.outputs.checksum }}
           # Zero keeps the repository default on ordinary validation runs.
           retention-days: ${{ inputs.nightly && 7 || 0 }}
           if-no-files-found: error
@@ -317,5 +337,6 @@ jobs:
           path: |
             apps/Bytewarden.Extension/bytewarden-firefox.zip
             apps/Bytewarden.Extension/bytewarden-chromium-unpacked.zip
+            apps/Bytewarden.Extension/SHA256SUMS
           retention-days: 7
           if-no-files-found: error

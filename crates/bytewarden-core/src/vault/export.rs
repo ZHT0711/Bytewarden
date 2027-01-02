@@ -69,6 +69,10 @@ pub(crate) enum Format {
     Account,
     Password(Zeroizing<String>),
     PlainZip,
+    /// WinZip AE-2 password-protected ZIP (`PBKDF2-HMAC-SHA1`, 1,000 iterations per the
+    /// WinZip AE-2 specification, with plaintext ZIP entry/attachment filenames).
+    /// Prefer `Format::Password` (JSON with PBKDF2-SHA256/Argon2id) when attachments
+    /// are not required, or use a high-entropy passphrase.
     PasswordZip(Zeroizing<String>),
 }
 
@@ -223,9 +227,10 @@ impl VaultCache {
                     .await
                     .map_err(|_| VaultError::NotAuthenticated)?;
                 let clear = std::str::from_utf8(&bytes).map_err(|_| VaultError::Internal)?;
-                let encrypted = password_envelope(clear, &password, kdf)?;
-                // Verify the serialized envelope against the import path before committing a file.
-                verify_portable(&encrypted, &password, clear)?;
+                let (encrypted, salt, key) = password_envelope_with_key(clear, &password, &kdf)?;
+                // Verify the serialized envelope against the import path using the derived key
+                // without running a redundant second PBKDF2/Argon2id derivation.
+                verify_portable_with_key(&encrypted, &salt, &kdf, &key, clear)?;
                 report.within_import_limits = Some(import::within_import_limits(
                     encrypted.len(),
                     report.items + report.folders,
@@ -438,10 +443,14 @@ fn clear_fields(view: CipherView, item: &mut Map<String, Value>) -> Result<(), V
     Ok(())
 }
 
-fn password_envelope(clear: &str, password: &str, kdf: Kdf) -> Result<String, VaultError> {
+fn password_envelope_with_key(
+    clear: &str,
+    password: &str,
+    kdf: &Kdf,
+) -> Result<(String, String, PinKey), VaultError> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     let salt = STANDARD.encode(generate_random_bytes::<[u8; 16]>());
-    let key = PinKey::derive(password.as_bytes(), salt.as_bytes(), &kdf)
+    let key = PinKey::derive(password.as_bytes(), salt.as_bytes(), kdf)
         .map_err(|_| VaultError::Internal)?;
     let mut doc = json!({ "encrypted": true, "passwordProtected": true, "salt": salt,
         "encKeyValidation_DO_NOT_EDIT": Uuid::new_v4().to_string().encrypt_with_key(&key).map_err(|_| VaultError::Internal)?.to_string(),
@@ -462,9 +471,36 @@ fn password_envelope(clear: &str, password: &str, kdf: Kdf) -> Result<String, Va
             doc["kdfParallelism"] = json!(parallelism);
         }
     }
-    serde_json::to_string_pretty(&doc).map_err(|_| VaultError::Internal)
+    let envelope = serde_json::to_string_pretty(&doc).map_err(|_| VaultError::Internal)?;
+    Ok((envelope, salt, key))
 }
 
+fn verify_portable_with_key(
+    envelope: &str,
+    expected_salt: &str,
+    expected_kdf: &Kdf,
+    key: &PinKey,
+    original: &str,
+) -> Result<(), VaultError> {
+    let doc: Value = serde_json::from_str(envelope).map_err(|_| VaultError::Internal)?;
+    let (parsed_salt, parsed_kdf) =
+        import::parse_portable_header(&doc).map_err(|_| VaultError::Internal)?;
+    if parsed_salt != expected_salt || &parsed_kdf != expected_kdf {
+        return Err(VaultError::Internal);
+    }
+    let recovered = import::open_portable_with_key(&doc, key).map_err(|_| VaultError::Internal)?;
+    if recovered.as_str() != original {
+        return Err(VaultError::Internal);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn password_envelope(clear: &str, password: &str, kdf: Kdf) -> Result<String, VaultError> {
+    password_envelope_with_key(clear, password, &kdf).map(|(envelope, _, _)| envelope)
+}
+
+#[cfg(test)]
 fn verify_portable(envelope: &str, password: &str, original: &str) -> Result<(), VaultError> {
     let doc: Value = serde_json::from_str(envelope).map_err(|_| VaultError::Internal)?;
     let recovered = import::open_portable(&doc, password).map_err(|_| VaultError::Internal)?;

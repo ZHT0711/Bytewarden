@@ -281,7 +281,11 @@ impl Clipboard {
         if cx.compositor_name() == "Wayland" && cx.active_window().is_none() {
             return false;
         }
-        let marker = uuid::Uuid::new_v4().to_string();
+        let marker = format!(
+            "{}{}",
+            gpui::ClipboardItem::CONCEALED_METADATA_PREFIX,
+            uuid::Uuid::new_v4()
+        );
         cx.write_to_clipboard(gpui::ClipboardItem::new_string_with_metadata(
             text.to_owned(),
             marker.clone(),
@@ -298,21 +302,62 @@ impl Clipboard {
         if self.busy {
             return false;
         }
-        if cx.compositor_name() == "Wayland" && cx.active_window().is_none() {
-            // Wayland requires a focused window to replace the selection.
-            return false;
-        }
-        let owns_selection = || {
-            cx.read_from_clipboard()
-                .is_some_and(|item| item.metadata() == Some(marker))
+        let current = cx.read_from_clipboard();
+        let should_clear = match current.as_ref() {
+            Some(item) => item.metadata() == Some(marker),
+            // On Wayland, unfocused apps may receive no current selection offer even while
+            // still owning an active wl_data_source. Writing an empty item tells the Wayland
+            // backend to clear its buffered secret and destroy only our own data source.
+            None => cx.compositor_name() == "Wayland",
         };
-        if owns_selection() {
+        if should_clear {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
-            if owns_selection() {
+            if cx
+                .read_from_clipboard()
+                .is_some_and(|item| item.metadata() == Some(marker))
+            {
                 return false;
             }
         }
         self.marker = None;
         true
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod gpui_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn copy_in_marks_concealed_and_clear_in_clears_without_active_window(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut clipboard = Clipboard::default();
+        cx.update(|cx| {
+            assert!(cx.active_window().is_none());
+            assert!(clipboard.copy_in("super-secret-value", cx));
+
+            let item = cx
+                .read_from_clipboard()
+                .expect("clipboard should contain copied secret");
+            assert_eq!(item.text().as_deref(), Some("super-secret-value"));
+            assert!(
+                item.is_concealed(),
+                "copied secrets must be tagged for platform password-manager hints"
+            );
+
+            assert!(clipboard.clear_in(cx));
+            let cleared = cx.read_from_clipboard();
+            assert_eq!(
+                cleared.as_ref().and_then(|item| item.text()).as_deref(),
+                Some("")
+            );
+            assert!(
+                !cleared
+                    .as_ref()
+                    .is_some_and(gpui::ClipboardItem::is_concealed),
+                "cleared clipboard entry must not remain concealed"
+            );
+        });
     }
 }
