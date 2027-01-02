@@ -283,6 +283,7 @@ fn folder_open_filter_remains_exact_with_descendants_and_duplicate_names() {
             revision_date: String::new(),
             website_host: None,
             has_passkey: false,
+            has_totp: false,
         })
         .collect::<Vec<_>>();
     let mut index = Index::new(&items);

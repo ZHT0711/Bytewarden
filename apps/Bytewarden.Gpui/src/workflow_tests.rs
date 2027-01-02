@@ -160,6 +160,7 @@ fn item(name: &str, archived: bool) -> Item {
         revision_date: "synthetic-revision".into(),
         website_host: None,
         has_passkey: false,
+        has_totp: false,
     }
 }
 

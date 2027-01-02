@@ -7,6 +7,7 @@ const extension = new URL(process.env.BYTEWARDEN_EXTENSION_URL || '../apps/Bytew
 const background = fs.readFileSync(new URL('background.js', extension), 'utf8');
 const content = fs.readFileSync(new URL('content.js', extension), 'utf8');
 const popupSource = fs.readFileSync(new URL('popup.js', extension), 'utf8');
+const popupHtml = fs.readFileSync(new URL('popup.html', extension), 'utf8');
 const event = () => ({ addListener(fn) { this.listener = fn; } });
 
 async function backgroundHarness() {
@@ -203,7 +204,7 @@ test('late status snapshots cannot overwrite a newer account notification', asyn
   assert.equal(result.state.accountId, 'synthetic-two');
 });
 
-function contentHarness({ protocol = 'https:', opaque = false, confirmed = false, frame = 'top' } = {}) {
+function contentHarness({ protocol = 'https:', hostname = 'good.example', port = '', opaque = false, confirmed = false, frame = 'top' } = {}) {
   const inputs = [];
   let layoutReads = 0;
   class Input {
@@ -219,7 +220,8 @@ function contentHarness({ protocol = 'https:', opaque = false, confirmed = false
   const field = new Input();
   const onMessage = event();
   let confirmations = 0;
-  const pageOrigin = `${protocol}//good.example`;
+  const hostPart = port ? `${hostname}:${port}` : hostname;
+  const pageOrigin = `${protocol}//${hostPart}`;
   const frameWindow = { addEventListener() {} };
   frameWindow.top = frame === 'top' ? frameWindow : { location: { origin: pageOrigin } };
   if (frame === 'cross-origin') {
@@ -233,7 +235,7 @@ function contentHarness({ protocol = 'https:', opaque = false, confirmed = false
     confirm() { confirmations++; return confirmed; },
     window: frameWindow, document: { activeElement: field, addEventListener() {}, querySelectorAll() { return inputs; } },
     browser: { runtime: { id: 'test-extension', onMessage } },
-    location: { origin: pageOrigin, protocol, hostname: 'good.example', href: `${pageOrigin}/login` },
+    location: { origin: pageOrigin, protocol, hostname, href: `${pageOrigin}/login` },
     HTMLInputElement: Input, HTMLSelectElement: class {}, Event: class {}, InputEvent: class {},
   });
   vm.runInContext(content, context);
@@ -395,8 +397,8 @@ test('only same-origin embedded frames can fill', () => {
   }
 });
 
-async function popupHarness({ url = 'https://good.example/login', rejectFill = false } = {}) {
-  const page = contentHarness();
+async function popupHarness({ url = 'https://good.example/login', rejectFill = false, pageOptions = {}, storageData = null } = {}) {
+  const page = contentHarness(pageOptions);
   const nodes = new Map();
   const nativeCalls = [], deliveries = [], clipboardWrites = [];
   let ready;
@@ -416,6 +418,12 @@ async function popupHarness({ url = 'https://good.example/login', rejectFill = f
     }
     return nodes.get(id);
   }
+  const storage = storageData ? {
+    local: {
+      get: async key => typeof key === 'string' ? { [key]: storageData[key] } : { ...storageData },
+      set: async patch => { Object.assign(storageData, patch); },
+    },
+  } : undefined;
   const browser = {
     tabs: { query: async () => [{ id: 7, url }],
       sendMessage: async (tabId, message, options) => {
@@ -426,6 +434,7 @@ async function popupHarness({ url = 'https://good.example/login', rejectFill = f
       if (message.type === 'bw:native') nativeCalls.push(message);
       return { ok: true };
     } },
+    ...(storage ? { storage } : {}),
   };
   let created = 0;
   const context = vm.createContext({
@@ -886,4 +895,144 @@ test('background surfaces shortcut and context-menu errors via inline toast or t
   await h.browser.contextMenus.onClicked.listener({ menuItemId: 'bw-generate-fill' }, { id: 7, url: 'file:///private' });
   assert.equal(badgeText, '!');
 });
+
+test('loopback HTTP origins are allowed for autofill while non-loopback HTTP remains blocked', async () => {
+  const allowedLoopback = [
+    { hostname: 'localhost', port: '', url: 'http://localhost/login', origin: 'http://localhost' },
+    { hostname: 'localhost', port: '3000', url: 'http://localhost:3000/login', origin: 'http://localhost:3000' },
+    { hostname: '127.0.0.1', port: '8080', url: 'http://127.0.0.1:8080/login', origin: 'http://127.0.0.1:8080' },
+    { hostname: '[::1]', port: '5173', url: 'http://[::1]:5173/login', origin: 'http://[::1]:5173' },
+  ];
+  const blockedHttp = [
+    { hostname: 'good.example', port: '', url: 'http://good.example/login', origin: 'http://good.example' },
+    { hostname: 'localhost.evil.example', port: '', url: 'http://localhost.evil.example/login', origin: 'http://localhost.evil.example' },
+    { hostname: '127.0.0.2', port: '', url: 'http://127.0.0.2/login', origin: 'http://127.0.0.2' },
+  ];
+
+  // Content script checks
+  for (const target of allowedLoopback) {
+    const h = contentHarness({ protocol: 'http:', hostname: target.hostname, port: target.port });
+    assert.equal(h.send({ type: 'bw:fill_generated_password', expectedOrigin: target.origin, password: 'synthetic' }).ok, true, target.url);
+    assert.equal(h.field.value, 'synthetic', target.url);
+  }
+  for (const target of blockedHttp) {
+    const h = contentHarness({ protocol: 'http:', hostname: target.hostname, port: target.port });
+    assert.equal(h.send({ type: 'bw:fill_generated_password', expectedOrigin: target.origin, password: 'synthetic' }).error, 'unsafePage', target.url);
+    assert.equal(h.field.value, '', target.url);
+  }
+
+  // Background script checks
+  for (const target of allowedLoopback) {
+    const h = await backgroundHarness();
+    const res = await h.send({ type: 'bw:fill_item', itemId: 'synthetic', tabId: 7, tabUrl: target.url }, h.popup);
+    assert.equal(res.ok, true, target.url);
+    assert.equal(h.deliveries[0].message.expectedOrigin, target.origin);
+  }
+  for (const url of [...blockedHttp.map(t => t.url), 'http://user@localhost/login']) {
+    const h = await backgroundHarness();
+    const res = await h.send({ type: 'bw:fill_item', itemId: 'synthetic', tabId: 7, tabUrl: url }, h.popup);
+    assert.equal(res.ok, false, url);
+    assert.equal(h.deliveries.length, 0, url);
+  }
+
+  // Popup checks
+  for (const target of allowedLoopback) {
+    const h = await popupHarness({
+      url: target.url,
+      pageOptions: { protocol: 'http:', hostname: target.hostname, port: target.port },
+    });
+    assert.equal(h.node('btn-gen-fill').disabled, false, target.url);
+    await h.fill();
+    assert.equal(h.page.field.value, 'synthetic-generated', target.url);
+  }
+  for (const target of blockedHttp) {
+    const h = await popupHarness({
+      url: target.url,
+      pageOptions: { protocol: 'http:', hostname: target.hostname, port: target.port },
+    });
+    assert.equal(h.node('btn-gen-fill').disabled, true, target.url);
+    await h.fill();
+    assert.equal(h.page.field.value, '', target.url);
+  }
+});
+
+test('background auto-copies TOTP on fill only when enabled and session stays current', async () => {
+  // Enabled + item has TOTP -> copies TOTP and reports totpCopied: true
+  const h = await backgroundHarness();
+  h.browser.storage = { local: { get: async () => ({ autoCopyTotp: true }) } };
+  const res = await h.send({ type: 'bw:fill_item', itemId: 'synthetic' });
+  assert.equal(res.ok, true);
+  assert.equal(res.data.totpCopied, true);
+  const copyCall = h.nativeCalls.find(r => r.type === 'copy_clipboard');
+  assert.ok(copyCall);
+  assert.equal(copyCall.payload.text, '123456');
+
+  // Enabled + item has no TOTP -> never calls copy_clipboard
+  const hNoTotp = await backgroundHarness();
+  hNoTotp.browser.storage = { local: { get: async () => ({ autoCopyTotp: true }) } };
+  hNoTotp.port.responseFor = req => req.type === 'get_credentials'
+    ? { username: 'u', password: 'p' } : undefined;
+  const resNoTotp = await hNoTotp.send({ type: 'bw:fill_item', itemId: 'synthetic' });
+  assert.equal(resNoTotp.ok, true);
+  assert.equal(resNoTotp.data.totpCopied, false);
+  assert.equal(hNoTotp.nativeCalls.some(r => r.type === 'copy_clipboard'), false);
+
+  // Enabled + session changes during copy_clipboard -> returns sessionChanged
+  const hSwitched = await backgroundHarness();
+  hSwitched.browser.storage = { local: { get: async () => ({ autoCopyTotp: true }) } };
+  hSwitched.port.beforeReply = req => {
+    if (req.type === 'copy_clipboard') {
+      hSwitched.context.applyBridgeState({ accountId: 'synthetic-two' });
+    }
+  };
+  const resSwitched = await hSwitched.send({ type: 'bw:fill_item', itemId: 'synthetic' });
+  assert.equal(resSwitched.ok, false);
+  assert.equal(resSwitched.error, 'sessionChanged');
+});
+
+test('popup conditionally renders TOTP copy button only for items with TOTP and persists auto-copy toggle', async () => {
+  const storageData = { autoCopyTotp: true };
+  const h = await popupHarness({ storageData });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.node('pref-auto-copy-totp').checked, true);
+
+  h.node('pref-auto-copy-totp').checked = false;
+  await h.node('pref-auto-copy-totp').handlers.change();
+  assert.equal(storageData.autoCopyTotp, false);
+
+  h.state(popupUnlocked);
+  h.browser.runtime.sendMessage = async (msg) => {
+    if (msg.command === 'query_logins') {
+      return {
+        ok: true,
+        data: {
+          tabMatches: [],
+          results: [
+            { id: 'with-totp', name: 'With TOTP', username: 'alice', hasTotp: true },
+            { id: 'no-totp', name: 'Without TOTP', username: 'bob', hasTotp: false },
+            { id: 'legacy', name: 'Legacy Item', username: 'carol' },
+          ],
+        },
+      };
+    }
+    return { ok: true };
+  };
+  await h.context.refreshVaultList();
+  const rows = h.node('list-results').children;
+  assert.equal(rows.length, 3);
+  const buttonTitles = row => row.children[2].children.map(btn => btn.title);
+  assert.ok(buttonTitles(rows[0]).includes('复制 TOTP 动态验证码'));
+  assert.equal(buttonTitles(rows[1]).includes('复制 TOTP 动态验证码'), false);
+  assert.equal(buttonTitles(rows[2]).includes('复制 TOTP 动态验证码'), false);
+});
+
+test('popup.html wraps offline, locked, and unlocked views inside a single <main> landmark', () => {
+  const mainMatches = popupHtml.match(/<main\b[^>]*>[\s\S]*<\/main>/g) || [];
+  assert.equal(mainMatches.length, 1);
+  const mainContent = mainMatches[0];
+  assert.ok(mainContent.includes('id="view-offline"'));
+  assert.ok(mainContent.includes('id="view-locked"'));
+  assert.ok(mainContent.includes('id="view-unlocked"'));
+});
+
 

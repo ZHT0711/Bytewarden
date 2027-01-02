@@ -784,6 +784,7 @@ mod tests {
             revision_date: "2026-11-25T00:00:00Z".into(),
             website_host: None,
             has_passkey: false,
+            has_totp: false,
         }
     }
 

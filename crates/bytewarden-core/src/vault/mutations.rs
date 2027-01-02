@@ -1233,9 +1233,15 @@ pub enum BrowserSite {
 
 fn browser_site_for_uris(page: &str, uris: &[LoginUriView]) -> BrowserSite {
     use bitwarden_vault::UriMatchType;
+    let is_loopback = |u: &url::Url| {
+        matches!(
+            u.host_str().map(str::to_ascii_lowercase).as_deref(),
+            Some("localhost" | "127.0.0.1" | "[::1]")
+        )
+    };
     let secure = |raw: &str| {
         url::Url::parse(raw).ok().filter(|u| {
-            u.scheme() == "https"
+            (u.scheme() == "https" || (u.scheme() == "http" && is_loopback(u)))
                 && u.host().is_some()
                 && u.username().is_empty()
                 && u.password().is_none()

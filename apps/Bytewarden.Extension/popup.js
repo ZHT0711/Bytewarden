@@ -33,6 +33,16 @@ let displayedQuery = null;
 let canFillPage = false;
 let popupApp = null;
 
+function isLoopbackHost(hostname) {
+  const h = String(hostname || "").toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "[::1]" || h === "::1";
+}
+
+function isSafeAutofillUrl(url) {
+  if (!url || url.username || url.password) return false;
+  return url.protocol === "https:" || (url.protocol === "http:" && isLoopbackHost(url.hostname));
+}
+
 function renderPageContext(tab) {
   let url;
   try {
@@ -41,15 +51,17 @@ function renderPageContext(tab) {
     // Browser-internal pages may not expose a URL.
   }
   const web = url?.protocol === "https:" || url?.protocol === "http:";
-  canFillPage = url?.protocol === "https:" && tab?.id != null;
+  const isHttps = url?.protocol === "https:" && !url.username && !url.password;
+  const isLoopback = url?.protocol === "http:" && !url.username && !url.password && isLoopbackHost(url.hostname);
+  canFillPage = (isHttps || isLoopback) && tab?.id != null;
   // Show the origin only, never credentials, paths, queries or fragments.
   // Host matching does not replace the origin and ticket checks during fill.
   const origin = web ? url.origin : "当前页面不支持填充";
   $("page-host").textContent = origin;
   $("page-host").title = origin;
   $("page-origin").classList.toggle("secure", canFillPage);
-  $("page-protocol").textContent = canFillPage ? "HTTPS" : "不可填充";
-  $("fill-scope").textContent = canFillPage ? "仅在当前页面授权填充" : "仅支持在 HTTPS 页面填充";
+  $("page-protocol").textContent = isHttps ? "HTTPS" : isLoopback ? "本地回环" : "不可填充";
+  $("fill-scope").textContent = canFillPage ? "仅在当前页面授权填充" : "仅支持在 HTTPS 或本地回环页面填充";
   $("version").textContent = browser.runtime.getManifest?.().version || "";
   $("btn-gen-fill").disabled = !canFillPage;
 }
@@ -344,7 +356,7 @@ function createVaultRow(item, match = false) {
   const main = document.createElement("button");
   main.type = "button";
   main.className = "row-main";
-  main.title = canFillPage ? "填充到当前网页" : "仅支持在 HTTPS 页面填充";
+  main.title = canFillPage ? "填充到当前网页" : "仅支持在 HTTPS 或本地回环页面填充";
   const title = document.createElement("span");
   title.className = "row-title";
   title.textContent = item.name || "未命名条目";
@@ -355,7 +367,7 @@ function createVaultRow(item, match = false) {
   main.appendChild(sub);
 
   const doFill = async () => {
-    if (!canFillPage) return showToast("仅支持在 HTTPS 页面填充");
+    if (!canFillPage) return showToast("仅支持在 HTTPS 或本地回环页面填充");
     const res = await browser.runtime.sendMessage({
       type: "bw:fill_item",
       tabId: activeTab.id,
@@ -378,7 +390,7 @@ function createVaultRow(item, match = false) {
   fillBtn.type = "button";
   fillBtn.className = "fill-pill";
   setButtonContent(fillBtn, match ? "一键填充" : "填充", "fill");
-  fillBtn.title = canFillPage ? "一键填充到当前网页" : "仅支持在 HTTPS 页面填充";
+  fillBtn.title = canFillPage ? "一键填充到当前网页" : "仅支持在 HTTPS 或本地回环页面填充";
   fillBtn.ariaLabel = fillBtn.title;
   fillBtn.disabled = !canFillPage;
   fillBtn.addEventListener("click", doFill);
@@ -421,27 +433,33 @@ function createVaultRow(item, match = false) {
     }
   });
 
-  const copyTotpBtn = document.createElement("button");
-  copyTotpBtn.type = "button";
-  copyTotpBtn.className = "mini-btn";
-  copyTotpBtn.title = "复制 TOTP 动态验证码";
-  setButtonContent(copyTotpBtn, "TOTP", "clock", true);
-  copyTotpBtn.addEventListener("click", async () => {
-    const res = await nativeCall("get_credentials", {
-      id: item.id,
-      tabUrl: (activeTab && activeTab.url) || "",
-      action: "copy_totp",
+  const actionBtns = [fillBtn];
+  if (item.hasTotp) {
+    const copyTotpBtn = document.createElement("button");
+    copyTotpBtn.type = "button";
+    copyTotpBtn.className = "mini-btn";
+    copyTotpBtn.title = "复制 TOTP 动态验证码";
+    copyTotpBtn.ariaLabel = copyTotpBtn.title;
+    setButtonContent(copyTotpBtn, "TOTP", "clock", true);
+    copyTotpBtn.addEventListener("click", async () => {
+      const res = await nativeCall("get_credentials", {
+        id: item.id,
+        tabUrl: (activeTab && activeTab.url) || "",
+        action: "copy_totp",
+      });
+      if (res && res.ok && res.data && res.data.totp) {
+        const copied = await copySecret(res.data.totp);
+        showToast(copied ? "已复制验证码" : "安全复制失败，请检查桌面端连接");
+      } else {
+        showToast((res && res.message) || "该条目未配置 TOTP 验证码");
+      }
     });
-    if (res && res.ok && res.data && res.data.totp) {
-      const copied = await copySecret(res.data.totp);
-      showToast(copied ? "已复制验证码" : "安全复制失败，请检查桌面端连接");
-    } else {
-      showToast((res && res.message) || "该条目未配置 TOTP 验证码");
-    }
-  });
+    actionBtns.push(copyTotpBtn);
+  }
 
-  for (const btn of [copyUserBtn, copyPassBtn, copyTotpBtn]) btn.ariaLabel = btn.title;
-  btns.append(fillBtn, copyTotpBtn, copyUserBtn, copyPassBtn);
+  for (const btn of [copyUserBtn, copyPassBtn]) btn.ariaLabel = btn.title;
+  actionBtns.push(copyUserBtn, copyPassBtn);
+  btns.append(...actionBtns);
   row.append(main, itemTile(title.textContent), btns);
   return row;
 }
@@ -454,7 +472,7 @@ function createProfileRow(item, kind) {
   const main = document.createElement("button");
   main.type = "button";
   main.className = "row-main";
-  main.title = canFillPage ? "填表到当前网页" : "仅支持在 HTTPS 页面填充";
+  main.title = canFillPage ? "填表到当前网页" : "仅支持在 HTTPS 或本地回环页面填充";
   const title = document.createElement("span");
   title.className = "row-title";
   title.textContent = item.name || (kind === "card" ? "未命名银行卡" : "未命名身份");
@@ -464,7 +482,7 @@ function createProfileRow(item, kind) {
   main.append(title, sub);
 
   const doFill = async () => {
-    if (!canFillPage) return showToast("仅支持在 HTTPS 页面填充");
+    if (!canFillPage) return showToast("仅支持在 HTTPS 或本地回环页面填充");
     const res = await browser.runtime.sendMessage({
       type: "bw:fill_profile",
       tabId: activeTab.id,
@@ -486,7 +504,7 @@ function createProfileRow(item, kind) {
   fillBtn.type = "button";
   fillBtn.className = "fill-pill";
   setButtonContent(fillBtn, "填表", "fill");
-  fillBtn.title = canFillPage ? "一键填表到当前网页" : "仅支持在 HTTPS 页面填充";
+  fillBtn.title = canFillPage ? "一键填表到当前网页" : "仅支持在 HTTPS 或本地回环页面填充";
   fillBtn.ariaLabel = fillBtn.title;
   fillBtn.disabled = !canFillPage;
   fillBtn.addEventListener("click", doFill);
@@ -674,6 +692,24 @@ document.addEventListener("DOMContentLoaded", async () => {
   const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
   activeTab = tab || null;
   renderPageContext(activeTab);
+
+  const autoCopyTotpToggle = $("pref-auto-copy-totp");
+  if (autoCopyTotpToggle) {
+    if (browser.storage?.local?.get) {
+      Promise.resolve(browser.storage.local.get("autoCopyTotp"))
+        .then((prefs) => {
+          autoCopyTotpToggle.checked = Boolean(prefs && prefs.autoCopyTotp === true);
+        })
+        .catch(() => {});
+    }
+    autoCopyTotpToggle.addEventListener("change", async () => {
+      const enabled = Boolean(autoCopyTotpToggle.checked);
+      if (browser.storage?.local?.set) {
+        await Promise.resolve(browser.storage.local.set({ autoCopyTotp: enabled })).catch(() => {});
+      }
+      showToast(enabled ? "已开启填充时自动复制 TOTP" : "已关闭填充时自动复制 TOTP");
+    });
+  }
 
   function navigate(panel) {
     showPanel(panel);
@@ -918,7 +954,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (activeTab && activeTab.id != null && text) {
       let target;
       try { target = new URL(activeTab.url); } catch { return; }
-      if (target.protocol !== "https:") return showToast("仅支持 HTTPS 页面填充");
+      if (!isSafeAutofillUrl(target)) return showToast("仅支持在 HTTPS 或本地回环页面填充");
       const ready = await browser.tabs.sendMessage(activeTab.id, {
         type: "bw:prepare_fill", expectedOrigin: target.origin, expectedUrl: target.href,
       }, { frameId: 0 }).catch(() => null);

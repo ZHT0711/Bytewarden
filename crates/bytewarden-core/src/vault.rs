@@ -132,6 +132,9 @@ pub struct VaultItem {
     /// unchanged and never copy a credential into display metadata.
     #[serde(skip)]
     pub has_passkey: bool,
+    /// In-process list indicator only. Indicates whether the login item has TOTP configured.
+    #[serde(skip)]
+    pub has_totp: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -865,6 +868,17 @@ impl VaultCache {
             .iter()
             .filter_map(|cipher| cipher.id.map(|id| (id, cipher.r#type as u8)))
             .collect();
+        let has_totp_ids: HashSet<_> = ciphers
+            .iter()
+            .filter_map(|cipher| {
+                let id = cipher.id?;
+                let has_totp = cipher
+                    .login
+                    .as_ref()
+                    .is_some_and(|login| login.totp.is_some());
+                has_totp.then_some(id)
+            })
+            .collect();
         let result = client
             .vault()
             .ciphers()
@@ -915,6 +929,7 @@ impl VaultCache {
                 website_host,
                 has_passkey: !view.partial
                     && matches!(&view.r#type, CipherListViewType::Login(login) if login.has_fido2),
+                has_totp: !view.partial && has_totp_ids.contains(&id),
             });
         }
         items.sort_by_cached_key(|item| item.name.to_lowercase());

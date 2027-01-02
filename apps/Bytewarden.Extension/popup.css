@@ -175,6 +175,7 @@ h1, h2, p { margin: 0; }
   min-height: 0 !important;
   max-height: none !important;
 }
+.app.is-measuring .popup-main,
 .app.is-measuring .workspace,
 .app.is-measuring .tab-pane,
 .app.is-measuring .state-card,
@@ -259,7 +260,8 @@ h1, h2, p { margin: 0; }
 #btn-sync { margin-left: 3px; }
 #btn-lock { margin-left: 1px; }
 
-.workspace, .tab-pane, .list-scroll, .btn-stack { display: flex; flex-direction: column; }
+.popup-main, .workspace, .tab-pane, .list-scroll, .btn-stack { display: flex; flex-direction: column; }
+.popup-main { flex: 1; min-height: 0; overflow: hidden; }
 .workspace { flex: 1; min-height: 0; overflow: hidden; padding: 10px 12px 12px; background: var(--body); }
 .tab-pane {
   flex: 1;
@@ -270,7 +272,17 @@ h1, h2, p { margin: 0; }
   scrollbar-color: var(--scroll-thumb) transparent;
 }
 #tab-vault, #tab-profiles { overflow: hidden; }
-#tab-vault { padding: 3px; margin: -3px; }
+#tab-vault { padding: 3px; margin: -3px; gap: 8px; }
+.vault-pref-bar {
+  flex: none;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.pref-toggle {
+  font-size: 12px;
+  color: var(--text-sec);
+  padding: 2px 2px;
+}
 .workspace-bar { flex: none; gap: 7px; margin-bottom: 10px; }
 .subpage-head { flex: 1; min-width: 0; gap: 6px; margin-left: -4px; }
 .subpage-head > .icon-btn { width: 26px; height: 26px; }
