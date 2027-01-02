@@ -62,3 +62,19 @@ Priority: optional
 Description: Bytewarden GPUI desktop preview
  A native Bitwarden-compatible password vault client.
 
+Package: bytewarden-gpui
+Version: 0.2.0+nightly.20270102.3102fb4
+Architecture: amd64
+Maintainer: Bytewarden contributors <189448288+ZHT0711@users.noreply.github.com>
+Depends: libc6 (>= 2.39), libfontconfig1, libfreetype6, libgcc-s1, libvulkan1, libwayland-client0, libxcb1, libxkbcommon0, libxkbcommon-x11-0
+Recommends: fonts-dejavu-core, fonts-noto-cjk, mesa-vulkan-drivers
+Filename: pool/nightly/b/bytewarden-gpui/bytewarden-gpui_0.2.0+nightly.20270102.3102fb4_amd64.deb
+Size: 15165076
+MD5sum: f436512f5f92f2de206750a226022c41
+SHA1: 1b4cda2eb4c974b016bebec1b175b3e2df7d639b
+SHA256: 0f20cae29e68228c66f3917e6cfea38374a7329e44028e2998f9cca6abd28f6f
+Section: utils
+Priority: optional
+Description: Bytewarden GPUI desktop preview
+ A native Bitwarden-compatible password vault client.
+
